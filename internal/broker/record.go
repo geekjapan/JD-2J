@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -96,6 +97,7 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 	for i, sample := range samples {
 		req, res := sample.Request, sample.Response
 		if req == nil || req.URL == nil || req.Method != http.MethodGet || req.Body != nil && req.Body != http.NoBody ||
+			req.ContentLength != 0 || len(req.Trailer) != 0 || len(req.TransferEncoding) != 0 ||
 			req.Host != "" && req.Host != req.URL.Host || !headers(req.Header, "Cookie", "User-Agent", "Accept-Encoding") {
 			return nil, api.Denied
 		}
@@ -113,8 +115,9 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 			if res != nil {
 				return nil, api.Invalid
 			}
+			var timeout net.Error
 			switch {
-			case errors.Is(sample.Err, context.DeadlineExceeded):
+			case errors.Is(sample.Err, context.DeadlineExceeded) || errors.As(sample.Err, &timeout) && timeout.Timeout():
 				step.Failure = "timeout"
 			case errors.Is(sample.Err, network.ErrUnavailable):
 				step.Failure = "connection"
@@ -123,7 +126,8 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 			}
 		} else {
 			if res == nil || !headers(res.Header, "Set-Cookie", "Location", "Content-Length", "Date", "Retry-After") ||
-				res.Body != nil && res.Body != http.NoBody || res.ContentLength > 0 {
+				res.Body != nil && res.Body != http.NoBody || res.ContentLength > 0 || len(res.Trailer) != 0 || len(res.TransferEncoding) != 0 ||
+				res.Header.Get("Content-Length") != "" && res.Header.Get("Content-Length") != "0" {
 				return nil, api.Denied
 			}
 			step.Code = res.StatusCode

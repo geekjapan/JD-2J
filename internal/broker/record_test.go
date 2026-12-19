@@ -64,11 +64,16 @@ func (sequence) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Resu
 	if err != nil || res.Status != 429 {
 		return empty, api.Invalid
 	}
-	if err = h.Sleep(ctx, 3000); err != nil || h.NowMS() != fixtureEpoch+3000 {
+	for _, delay := range []int64{0, 1000, 0, 2000} {
+		if err := h.Sleep(ctx, delay); err != nil {
+			return empty, err
+		}
+	}
+	if h.NowMS() != fixtureEpoch+3000 {
 		return empty, api.Invalid
 	}
 	f.URL = fixtureOrigin + "/item/2"
-	for _, want := range []error{api.Limit, api.Unavailable, nil} {
+	for _, want := range []error{api.Unavailable, api.Unavailable, nil} {
 		res, err = h.Fetch(ctx, f)
 		if err != want {
 			return empty, api.Invalid
@@ -100,7 +105,7 @@ func TestSanitizedRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 	script, err := OpenRecording(saved)
-	if err != nil || len(script.Steps) != 5 || script.Steps[0].Location != script.Steps[1].URL || script.Steps[1].Cookie != "sid=c1" {
+	if err != nil || len(script.Steps) != 5 || script.Steps[2].Failure != "timeout" || script.Steps[3].Failure != "connection" || script.Steps[0].Location != script.Steps[1].URL || script.Steps[1].Cookie != "sid=c1" {
 		t.Fatal(err)
 	}
 	r := api.Request{API: api.Version, Method: api.CrawlLinks, URL: script.Steps[0].URL}
@@ -160,6 +165,44 @@ func TestRefuseUnsafeCapture(t *testing.T) {
 		if err == nil || data != nil || bytes.Contains([]byte(err.Error()), []byte(marker)) {
 			t.Fatal("unsafe recording")
 		}
+	}
+}
+
+func TestTransportTimeout(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.Transport.(*http.Transport).ResponseHeaderTimeout = 60 * time.Millisecond
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/item/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, cause := client.Transport.RoundTrip(req)
+	if cause == nil || res != nil || req.Context().Err() != nil {
+		t.Fatal("expected transport timeout")
+	}
+	data, err := Record(server.URL, []Sample{{Request: req, Err: cause}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := OpenRecording(data)
+	if err != nil || script.Steps[0].Failure != "timeout" {
+		t.Fatal(err)
+	}
+	m := sequence{}.Manifest()
+	live, c := newHost(m, func() api.Grant { return api.Grant{} })
+	defer c.CloseIdleConnections()
+	live.transport = client.Transport
+	if _, err := live.get(t.Context(), req.URL, false); err != api.Unavailable {
+		t.Fatal("live", err)
+	}
+	p := &playback{host: live, script: script}
+	live.transport = p
+	target, _ := network.Parse(script.Steps[0].URL)
+	if _, err := live.get(t.Context(), target, false); err != api.Unavailable || len(p.events) != 1 {
+		t.Fatal("replay", err)
 	}
 }
 

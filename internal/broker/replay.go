@@ -44,7 +44,7 @@ type playback struct {
 	*host
 	script Replay
 	events [][3]any
-	waited bool
+	waited int64
 	guard  sync.Mutex
 }
 
@@ -60,12 +60,15 @@ func (h *playback) Sleep(ctx context.Context, ms int64) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if ms == 0 {
+		return nil
+	}
 	i := len(h.events)
-	if h.waited || i >= len(h.script.Steps) || ms <= 0 || ms != h.script.Steps[i].WaitMS {
+	if i >= len(h.script.Steps) || ms < 0 || ms > h.script.Steps[i].WaitMS-h.waited {
 		h.mismatch = "requests"
 		return api.Denied
 	}
-	h.waited = true
+	h.waited += ms
 	h.script.Clock += ms
 	return nil
 }
@@ -73,12 +76,7 @@ func (h *playback) Sleep(ctx context.Context, ms int64) error {
 func (h *playback) Fetch(ctx context.Context, f api.Fetch) (api.Response, error) {
 	h.guard.Lock()
 	defer h.guard.Unlock()
-	previous := len(h.events)
-	out, err := h.host.Fetch(ctx, f)
-	if err == api.Unavailable && len(h.events) > previous && h.script.Steps[len(h.events)-1].Failure == "timeout" {
-		return api.Response{}, api.Limit
-	}
-	return out, err
+	return h.host.Fetch(ctx, f)
 }
 
 func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -88,17 +86,20 @@ func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, network.ErrDenied
 	}
 	step := h.script.Steps[i]
-	if (step.WaitMS > 0) != h.waited {
+	if step.WaitMS != h.waited {
 		h.mismatch = "requests"
 		return nil, network.ErrDenied
 	}
-	h.waited = false
+	h.waited = 0
 	if req.Header.Get("Cookie") != step.Cookie {
 		h.mismatch = "cookie"
 		return nil, network.ErrDenied
 	}
 	h.events = append(h.events, [3]any{req.Method, req.URL.RequestURI(), step.Cookie != ""})
-	if step.Failure != "" {
+	if step.Failure == "timeout" {
+		return nil, context.DeadlineExceeded
+	}
+	if step.Failure == "connection" {
 		return nil, network.ErrUnavailable
 	}
 	header := make(http.Header)

@@ -1,24 +1,36 @@
+from base64 import b64decode
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from compiler import repair
 from compiler.batch import assessment
+from compiler.driver import ROOT, build, invoke, wasm
 from compiler.lower import Rejected
 from compiler.review import Approval, fingerprint, intervention, propose, select
 
 HEAD = 'a' * 40
-SOURCE = 'b' * 64
+PLUGIN = 'direct-example'
+DIRECT = (ROOT / 'plugins/examples/direct.yaml').read_bytes()
+SOURCE = sha256((ROOT / 'plugins/examples/recipe.md').read_bytes()).hexdigest()
 CASES = ['one', 'two']
 CHECKS = frozenset({'linux', 'windows', 'macos'})
 
 
-def verified(payload, version='1.0.0', runtime='dsl'):
-    artifact = dict(version=version, api='1.0', hashes={runtime: sha256(payload).hexdigest()})
+def verified(payload, manifest, runtime='dsl'):
+    version = manifest['version']
+    artifact = dict(
+        version=version, api='1.0', manifest=manifest, hashes={runtime: sha256(payload).hexdigest()}
+    )
     states = {name: dict(status='equal', differences=[]) for name in CASES}
     return dict(
         source=dict(revision=1, sha256=SOURCE),
-        scope=dict(cases=CASES),
+        scope=dict(cases=CASES, feature='prepare_download'),
         full_class='verified',
         gaps=[],
         redistribution='ALLOW',
@@ -27,11 +39,17 @@ def verified(payload, version='1.0.0', runtime='dsl'):
 
 
 def receipt(row, payload, runtime='dsl'):
-    proof = fingerprint('local', runtime, HEAD, row, payload)
+    proof = fingerprint(PLUGIN, runtime, HEAD, row, payload)
     return Approval(proof, 1, 'author', 'review', CHECKS, frozenset(CASES), 'ALLOW', True)
 
 
 class Review(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.compiler, cls.inspector = build(Path(folder.name).resolve())
+
     def test_only_draft(self):
         requests = []
 
@@ -65,19 +83,50 @@ class Review(unittest.TestCase):
                 propose(dict(status=reason), head, grants, capture)
         self.assertEqual(len(requests), 1)
 
+    def test_failed_batch_to_draft(self):
+        branch = 'repair/' + HEAD[:12]
+        failed = assessment(None, 'private-reason', {'private-case': dict(status='unsupported')})
+        data = dict(schema='1.0', records={'private-owner': dict(variants=dict(wasm=failed))})
+        commit = dict(object=dict(type='commit', sha=HEAD))
+        pr = dict(
+            number=2, draft=True, head=dict(repo=dict(full_name=repair.REPO), sha=HEAD), base=dict(ref='main')
+        )
+        with TemporaryDirectory() as tmp, patch.object(repair, 'github') as send:
+            index = Path(tmp) / 'index.json'
+            index.write_text(json.dumps(data))
+            args = (index, 'private-owner', 'wasm', HEAD)
+            request = repair.draft(*args)
+            self.assertIs(request['draft'], True)
+            self.assertNotIn('private', str(request))
+            send.assert_not_called()
+            send.return_value = dict(object=dict(type='commit', sha='b' * 40))
+            with self.assertRaisesRegex(Rejected, 'unapproved_branch'):
+                repair.draft(*args, submit=True)
+            send.assert_called_once_with('git/ref/heads/' + branch)
+            send.reset_mock()
+            send.side_effect = [commit, pr]
+            self.assertEqual(repair.draft(*args, submit=True), dict(number=2, draft=True))
+            self.assertEqual(send.call_count, 2)
+            send.assert_called_with('pulls', request)
+            self.assertNotIn('private', str(send.call_args_list))
+            send.side_effect = [commit, dict(pr, draft=False)]
+            with self.assertRaisesRegex(Rejected, 'inspect_draft'):
+                repair.draft(*args, submit=True)
+
     def test_keep_validated_version(self):
-        good = verified(b'old')
-        old = select(None, 'local', 'dsl', HEAD, good, b'old', receipt(good, b'old'))
+        first = json.loads(invoke(self.inspector, DIRECT, '-check-dsl'))
+        good = verified(DIRECT, first)
+        old = select(None, PLUGIN, 'dsl', HEAD, good, DIRECT, receipt(good, DIRECT), inspector=self.inspector)
         self.assertEqual(old.version, (1, 0, 0))
-        payload = b'new'
-        new = verified(payload, '1.0.1')
+        payload = DIRECT.replace(b'1.0.0', b'1.0.1')
+        new = verified(payload, dict(first, version='1.0.1'))
         proof = receipt(new, payload)
         attempts = 0
 
         def check(row=new, review=proof, data=payload, head=HEAD):
             nonlocal attempts
             attempts += 1
-            self.assertIs(select(old, 'local', 'dsl', head, row, data, review), old)
+            self.assertIs(select(old, PLUGIN, 'dsl', head, row, data, review, inspector=self.inspector), old)
 
         for changes in (
             dict(merged=False),
@@ -94,7 +143,7 @@ class Review(unittest.TestCase):
         check(head='c' * 40)
         check(data=b'replaced')
         check(review=receipt(new, b'replaced'), data=b'replaced')
-        self.assertIsNone(select(None, 'local', 'dsl', HEAD, new, payload, None))
+        self.assertIsNone(select(None, PLUGIN, 'dsl', HEAD, new, payload, None, inspector=self.inspector))
         for mutate in (
             lambda r, v: r.update(redistribution='HOLD'),
             lambda r, v: r.update(gaps=['other-functions-not-tested']),
@@ -116,12 +165,51 @@ class Review(unittest.TestCase):
             copy = deepcopy(new)
             mutate(copy, copy['variants']['dsl'])
             check(copy, receipt(copy, payload))
-        self.assertEqual(attempts, 28)
-        chosen = select(old, 'local', 'dsl', HEAD, new, payload, proof)
+        for invalid in (
+            b'broken',
+            payload.replace(b'direct-example', b'wrong-plugin'),
+            payload.replace(b'1.0.1', b'1.0.2'),
+            payload.replace(b'local', b'external'),
+        ):
+            row = verified(invalid, dict(first, version='1.0.1'))
+            check(row, receipt(row, invalid), invalid)
+        for mutate in (
+            lambda r: r['source'].update(revision=2),
+            lambda r: r['source'].update(sha256='f' * 64),
+            lambda r: r['scope'].update(feature='crawl_links'),
+            lambda r: r['variants']['dsl']['artifact'].update(version='1.2.3'),
+        ):
+            row = deepcopy(new)
+            mutate(row)
+            check(row, receipt(row, payload))
+        self.assertEqual(attempts, 36)
+        chosen = select(old, PLUGIN, 'dsl', HEAD, new, payload, proof, inspector=self.inspector)
         self.assertEqual(chosen.version, (1, 0, 1))
         self.assertEqual(chosen.digest, sha256(payload).hexdigest())
-        self.assertEqual(old.digest, sha256(b'old').hexdigest())
-        print(f'promotion: refused={attempts} unexpected=0 approved=1')
+        self.assertEqual(old.digest, sha256(DIRECT).hexdigest())
+        raw = b64decode(json.loads(invoke(self.compiler, DIRECT))['ir'])
+        module = wasm(self.compiler, raw)
+        manifest = dict(first, runtime='wasm')
+        item = verified(module, manifest, 'wasm')
+        approval = receipt(item, module, 'wasm')
+        selected = select(None, PLUGIN, 'wasm', HEAD, item, module, approval, inspector=self.inspector)
+        self.assertEqual(selected.digest, sha256(module).hexdigest())
+        for invalid in (b'invalid', module[:-1], DIRECT):
+            row = verified(invalid, manifest, 'wasm')
+            self.assertIsNone(
+                select(
+                    None,
+                    PLUGIN,
+                    'wasm',
+                    HEAD,
+                    row,
+                    invalid,
+                    receipt(row, invalid, 'wasm'),
+                    inspector=self.inspector,
+                )
+            )
+            attempts += 1
+        print(f'promotion: refused={attempts} unexpected=0 approved=2')
 
     def test_update_counts(self):
         self.assertEqual(

@@ -121,7 +121,29 @@ def product(folder, runtime, owner, record):
         or manifest['methods'] != [record['scope']['feature']]
     ):
         raise Rejected('product_mismatch')
-    return dict(version=manifest['version'], api=manifest['api'], hashes=hashes)
+    return dict(
+        version=manifest['version'],
+        api=manifest['api'],
+        hashes=hashes,
+        manifest=dict(manifest, runtime=runtime),
+    )
+
+
+def oracle(folder):
+    if digest(folder / 'java.json') != read(DATA / 'comparison.json')['hashes']['java.json']:
+        raise Rejected('reference_mismatch')
+    expected = read(folder / 'java.json')
+    for name, case in lab.replay.CASES.items():
+        if case['job'] != 'host':
+            continue
+        plan = expected[name]['plan']
+        expected[name]['metadata'] = dict(
+            name=plan['filename'] if plan else None, size=plan['size'] if plan else None
+        )
+    raw = (folder / 'java-observed.json').read_bytes()
+    if raw != (json.dumps(expected, sort_keys=True, indent=2) + '\n').encode():
+        raise Rejected('reference_mismatch')
+    return expected
 
 
 def evaluate(runtime, folder, records):
@@ -139,19 +161,9 @@ def evaluate(runtime, folder, records):
     ):
         raise Rejected('comparison_mismatch')
     if (folder / 'observed.json').exists():
-        if digest(folder / 'java.json') != read(DATA / 'comparison.json')['hashes']['java.json']:
-            raise Rejected('reference_mismatch')
-        reference = read(folder / 'java-observed.json')
+        reference = oracle(folder)
         observed = read(folder / 'observed.json')
-        diff = lab.differential.compare(reference, observed, metadata=True)
-        for name, fields in errors.items():
-            if (
-                name not in observed
-                and fields in (['requests'], ['cookie'])
-                and lab.differential.complete(name, reference.get(name), metadata=True)
-            ):
-                diff[name] = fields
-        if diff != errors:
+        if lab.differences(reference, observed) != errors:
             raise Rejected('observation_mismatch')
     elif any(
         errors.get(name) != ['unsupported' if case['job'] in rejected else 'not-run']

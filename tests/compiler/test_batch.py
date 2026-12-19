@@ -126,6 +126,76 @@ class Batch(unittest.TestCase):
         self.assertEqual(summary['variants']['wasm']['cases'], {'equal': 8})
         self.assertEqual(summary['variants']['wasm']['classes'], {'equal': 3, 'not-run': 1})
 
+    def test_pinned_observations(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            pinned = {
+                name: dict(plan=dict(filename='item', size=1) if name != 'missing' else None)
+                for name in lab.replay.CASES
+            }
+            detailed = deepcopy(pinned)
+            for name in ('metadata', 'existing', 'missing'):
+                detailed[name]['metadata'] = (
+                    dict(name='item', size=1) if name != 'missing' else dict(name=None, size=None)
+                )
+            (folder / 'java.json').write_text(json.dumps(pinned))
+            expected = batch.read(batch.DATA / 'comparison.json')['hashes']['java.json']
+            with patch.object(batch, 'digest', return_value=expected):
+
+                def save(value):
+                    (folder / 'java-observed.json').write_bytes(
+                        (json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
+                    )
+
+                save(detailed)
+                self.assertEqual(batch.oracle(folder), detailed)
+                for change in (
+                    lambda d: d['existing'].update(plan=None),
+                    lambda d: d['missing']['metadata'].update(size=0),
+                    lambda d: d['metadata']['metadata'].update(name='different'),
+                    lambda d: d.pop('rate-limit'),
+                ):
+                    item = deepcopy(detailed)
+                    change(item)
+                    save(item)
+                    with self.assertRaisesRegex(Rejected, 'reference_mismatch'):
+                        batch.oracle(folder)
+
+    def test_runtime_disagreement(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / 'converted' / 'retry'
+            target.mkdir(parents=True)
+            (target / 'plugin.yaml').write_text('{"manifest":{"methods":["check_availability"]}}')
+            response = dict(cookie=True, requests=[], error=None, retry_ms=None)
+            reference = dict.fromkeys(lab.replay.CASES, response)
+            (root / 'java-observed.json').write_text(json.dumps(reference))
+            skipped = {'host': 'unsupported', 'crawl': 'unsupported'}
+            with patch.object(lab, 'invoke', side_effect=[Rejected('denied'), Rejected('limit')]):
+                failures, negative = lab.compare(root, None, skipped, 'dsl')
+            with redirect_stdout(StringIO()), self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+                lab.record(root, [], skipped, failures, negative, 'dsl')
+            rows = batch.inventory(*inventory())
+            with (
+                patch.object(batch, 'oracle', return_value=reference),
+                patch.object(
+                    batch,
+                    'product',
+                    side_effect=lambda folder, rt, owner, row: (
+                        dict(version='1.0.0') if 'rate-limit' in row['scope']['cases'] else None
+                    ),
+                ),
+            ):
+                batch.evaluate('dsl', root, rows)
+            for row in rows.values():
+                if row['scope']:
+                    row['variants']['wasm'] = row['variants']['dsl']
+            stats = batch.summarize(rows)['variants']['dsl']
+            self.assertEqual(stats['executed'], 2)
+            self.assertEqual(stats['cases'], {'unsupported': 6, 'different': 2})
+            self.assertEqual(failures['rate-limit'], ['denied'])
+            self.assertEqual(failures['after-redirect'], ['limit'])
+
     def test_mismatched_results(self):
         rows = batch.inventory(*inventory())
         with TemporaryDirectory() as temp:
@@ -142,9 +212,8 @@ class Batch(unittest.TestCase):
                 lab.record(root, [], {}, {}, {}, 'dsl')
             with self.assertRaisesRegex(Rejected, 'reference_mismatch'):
                 batch.evaluate('dsl', root, rows)
-            expected = batch.read(batch.DATA / 'comparison.json')['hashes']['java.json']
             with (
-                patch.object(batch, 'digest', return_value=expected),
+                patch.object(batch, 'oracle', return_value=obs),
                 self.assertRaisesRegex(Rejected, 'observation_mismatch'),
             ):
                 batch.evaluate('dsl', root, rows)

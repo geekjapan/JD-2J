@@ -53,8 +53,30 @@ func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
 	return json.NewEncoder(writer).Encode(out)
 }
 
+func execute(args []string, reader io.Reader, writer io.Writer) error {
+	if len(args) == 0 {
+		return run(context.Background(), reader, writer)
+	}
+	if len(args) != 1 || args[0] != "-check-dsl" && args[0] != "-check-wasm" {
+		return api.Invalid
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, api.MaxDocument+1))
+	if err != nil || len(data) > api.MaxDocument {
+		return api.Limit
+	}
+	load := dsl.Load
+	if args[0] == "-check-wasm" {
+		load = wasm.Load
+	}
+	p, err := load(data)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(writer).Encode(p.Manifest())
+}
+
 func main() {
-	if err := run(context.Background(), os.Stdin, os.Stdout); err != nil {
+	if err := execute(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		if mismatch, ok := err.(broker.Mismatch); ok {
 			fmt.Fprintln(os.Stderr, mismatch)
 		} else {

@@ -183,11 +183,38 @@ def convert(job, obs):
     return out
 
 
+FAULTS = {
+    'different_cookie',
+    'different_requests',
+    'denied',
+    'limit',
+    'invalid',
+    'unavailable',
+    'expired',
+    'cancelled',
+    'retry_unsafe',
+    'intent_conflict',
+    'unknown_operation',
+    'needs_reconciliation',
+}
+
+
+def differences(java, native):
+    failures = differential.compare(java, native, metadata=True)
+    for name, result in native.items():
+        if name not in replay.CASES or not isinstance(result, dict) or result.keys() != {'fault'}:
+            continue
+        fault = result['fault']
+        if fault in FAULTS and differential.complete(name, java.get(name), metadata=True):
+            failures[name] = [fault.removeprefix('different_')]
+    return failures
+
+
 def compare(folder, exe, rejected, runtime):
     java = json.loads((folder / 'java-observed.json').read_bytes())
     if not isinstance(java, dict):
         raise Rejected('invalid_oracle')
-    native, mismatches = {}, {}
+    native = {}
     for name, case in replay.CASES.items():
         job = case['job']
         if job in rejected:
@@ -203,15 +230,13 @@ def compare(folder, exe, rejected, runtime):
         except (OSError, subprocess.SubprocessError):
             continue
         except Rejected as error:
-            if error.reason in ('different_cookie', 'different_requests') and differential.complete(
-                name, java.get(name), metadata=True
-            ):
-                mismatches[name] = [error.reason.removeprefix('different_')]
+            if error.reason in FAULTS:
+                native[name] = dict(fault=error.reason)
             elif error.reason != 'backend_failure':
                 native[name] = None
         except (KeyError, TypeError, ValueError):
             native[name] = None
-    failures = differential.compare(java, native, metadata=True) | mismatches
+    failures = differences(java, native)
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
     if failures:
         return failures, {}

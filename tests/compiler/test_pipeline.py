@@ -108,10 +108,11 @@ class Pipeline(unittest.TestCase):
                 version=manifest['version'],
                 api=manifest['api'],
                 hashes={runtime: sha256(payload).hexdigest()},
+                manifest=dict(manifest, runtime=runtime),
             )
             record = dict(
                 source=dict(sha256=source['sha256'], revision=1),
-                scope=dict(cases=sorted(states)),
+                scope=dict(cases=sorted(states), feature='normalize_url'),
                 variants={runtime: batch.assessment(artifact, None, states)},
                 redistribution='ALLOW',
                 full_class='verified',
@@ -129,11 +130,13 @@ class Pipeline(unittest.TestCase):
                 'ALLOW',
                 True,
             )
-            candidate = review.select(None, manifest['id'], runtime, head, record, payload, simulated)
-            self.assertEqual(candidate.digest, sha256(payload).hexdigest())
             self.assertIsNone(
-                review.select(None, manifest['id'], runtime, head, record, payload[:-1], simulated)
+                review.select(
+                    None, manifest['id'], runtime, head, record, payload, simulated, inspector=self.observer
+                )
             )
+            with self.assertRaisesRegex(Rejected, 'unknown_version'):
+                invoke(self.observer, payload, '-check-' + runtime)
         with self.assertRaisesRegex(Rejected, 'source_mismatch'):
             translate(ast, data + b' ', *config)
         obj['functions'][0]['body'][0]['op'] = 'command'

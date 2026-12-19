@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
+import subprocess
 
+from compiler.driver import invoke
 from compiler.lower import Rejected
 
 
@@ -66,7 +68,7 @@ def fingerprint(plugin, runtime, head, row, payload):
     ).hexdigest()
 
 
-def select(current, plugin, runtime, head, row, payload, approval):
+def select(current, plugin, runtime, head, row, payload, approval, *, inspector):
     """Return the last known good candidate unchanged on any incomplete update."""
     try:
         if (
@@ -117,8 +119,25 @@ def select(current, plugin, runtime, head, row, payload, approval):
         version = tuple(map(int, artifact['version'].split('.')))
         if current and ((current.plugin, current.runtime) != (plugin, runtime) or version <= current.version):
             return current
+        # Only the normal runtime may attest to the bytes. Observation-only IR cannot be installed.
+        if not inspector or not inspector.is_absolute():
+            return current
+        manifest = json.loads(invoke(inspector, payload, '-check-' + runtime))
+        source = manifest['source']
+        revision = str(row['source']['revision'])
+        if (
+            manifest != artifact['manifest']
+            or manifest['id'] != plugin
+            or manifest['runtime'] != runtime
+            or manifest['api'] != artifact['api']
+            or manifest['version'] != artifact['version']
+            or manifest['methods'] != [row['scope']['feature']]
+            or source['sha256'] != row['source']['sha256']
+            or source['revision'] not in (revision, 'r' + revision)
+        ):
+            return current
         return Candidate(plugin, runtime, version, digest, proof)
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         return current
 
 
