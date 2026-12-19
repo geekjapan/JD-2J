@@ -494,15 +494,14 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 	}
 	active := make(map[string]bool)
 	results := make(chan result, e.opt.Jobs)
+	ctx, cancel := context.WithCancelCause(ctx)
 	if shutdown != nil {
 		shutdown = sync.OnceFunc(shutdown)
 		unregister := context.AfterFunc(ctx, shutdown)
 		defer unregister()
 	}
-	ctx, cancel := context.WithCancel(ctx)
 	defer func() {
-		cancel()
-		// A fatal worker error must close admission before waiting for other workers too.
+		cancel(nil)
 		if shutdown != nil {
 			shutdown()
 		}
@@ -520,14 +519,21 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 			key := ids[0]
 			ids = ids[1:]
 			active[key] = true
-			go func() { results <- result{key, e.runJob(ctx, key)} }()
+			go func() {
+				err := e.runJob(ctx, key)
+				// Stop admission even if the scheduler is waiting for the database.
+				if poll != nil && errors.Is(err, ErrDisk) {
+					cancel(err)
+				}
+				results <- result{key, err}
+			}()
 		}
 		if poll == nil && len(active) == 0 {
 			return first
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-poll:
 			// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
 			if len(ids) == 0 && len(active) < e.opt.Jobs {
@@ -548,13 +554,16 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 				}
 				continue
 			}
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 			job, err := e.Get(done.id)
-			if err != nil || job.State == "publishing" || errors.Is(done.err, ErrDisk) {
+			if err != nil || job.State == "publishing" {
 				return done.err
 			}
 		}
 	}
-	return ctx.Err()
+	return context.Cause(ctx)
 }
 
 func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc, done chan<- struct{}) {

@@ -337,6 +337,19 @@ func watchShutdown(t *testing.T, fatal bool) {
 				close(entered)
 				<-hold
 			case 4:
+				// Keep the only connection busy until admission has stopped.
+				conn, err := e.db.Conn(ctx)
+				if err != nil {
+					t.Error(err)
+				} else {
+					go func() {
+						select {
+						case <-stopping:
+						case <-ctx.Done():
+						}
+						conn.Close()
+					}()
+				}
 				return ErrDisk
 			}
 		}

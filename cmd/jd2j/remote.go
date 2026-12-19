@@ -162,7 +162,10 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (r
 	end()
 	wait.Stop()
 	scan := bufio.NewScanner(input)
-	for scan.Scan() {
+	for {
+		if ok, err := readCommand(ctx, scan); !ok {
+			return err
+		}
 		action, arg, _ := strings.Cut(strings.TrimSpace(scan.Text()), " ")
 		var path, body string
 		switch action {
@@ -204,7 +207,6 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (r
 			return err
 		}
 	}
-	return scan.Err()
 }
 
 func safeText(value string) bool {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -82,6 +83,56 @@ func TestRemoteIsolation(t *testing.T) {
 	}
 	if seen.Load() != 0 {
 		t.Fatal("followed redirect")
+	}
+}
+
+func TestIdleInputCancellation(t *testing.T) {
+	var left atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/pair":
+			io.WriteString(w, `{"token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","code":"ABCDEFGHIJ"}`)
+		case "/v1/session":
+			io.WriteString(w, `{"role":"operator"}`)
+		case "/v1/leave":
+			if r.Header.Get("Authorization") == "Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
+				left.Add(1)
+			}
+			io.WriteString(w, "{}")
+		default:
+			t.Error("unexpected operation")
+		}
+	}))
+	defer s.Close()
+	for _, mode := range []string{"batch", "remote"} {
+		t.Run(mode, func(t *testing.T) {
+			input, writer := io.Pipe()
+			defer writer.Close()
+			defer input.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				if mode == "remote" {
+					done <- remote(ctx, s.URL, input, io.Discard)
+				} else {
+					done <- batches(ctx, nil, input, io.Discard, func() error { return nil })
+				}
+			}()
+			// The partial line must reach the scanner, but stdin stays open.
+			go func() {
+				_, _ = io.WriteString(writer, "r")
+				cancel()
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) || mode == "remote" && left.Load() != 1 {
+					t.Fatal("interrupted input did not unwind cleanly", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waiting for input")
+			}
+		})
 	}
 }
 
