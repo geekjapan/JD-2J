@@ -201,6 +201,9 @@ func TestPortableInspection(t *testing.T) {
 	const base = "https://files.example/doc"
 	const token = "test=demo"
 	check := func(method string, steps ...object) object {
+		if steps == nil {
+			steps = []object{}
+		}
 		return object{"method": method, "url": in, "replay": object{"clock_ms": 1, "steps": steps}}
 	}
 	for _, rt := range []string{"dsl", "wasm"} {
@@ -287,7 +290,13 @@ func TestPortableInspection(t *testing.T) {
 				t.Fatal("replay mismatch was not reported safely")
 			}
 		}
-		t.Logf("portable-inspect runtime=%s cases=%d/8 transfer=0 mismatch=2/2", rt, calls)
+		const local = "http://127.0.0.1:1"
+		ambiguous := object{"url": local + "/in", "method": "check_availability", "replay": nil}
+		reason := command(t, "pluginctl", ambiguous, false, "inspect", "-runtime", rt, "-live", local)
+		if string(bytes.TrimSpace(reason)) != "invalid" {
+			t.Fatal("null replay was not rejected at input")
+		}
+		t.Logf("portable-inspect runtime=%s cases=%d/8 transfer=0 mismatch=2/2 null-replay=invalid", rt, calls)
 	}
 	for _, mode := range []string{"dsl", "wasm", "legacy"} {
 		command(t, "pluginctl", object{"url": in, "method": "check_availability"}, false, "inspect", "-runtime", mode)

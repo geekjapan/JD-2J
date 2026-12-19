@@ -38,8 +38,9 @@ def check(case, base):
             name=case['directname'],
             size=case['directsize'],
             previous_name=case.get('filename', ''),
-            previous_size=case.get('size'),
         )
+        if case.get('size') is not None:
+            request['file']['previous_size'] = case['size']
     return request
 
 

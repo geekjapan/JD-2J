@@ -46,6 +46,7 @@ func TestInspectionCLI(t *testing.T) {
 		strings.Replace(query, `"code":200`, `"code":200,"code":500`, 1),
 		strings.Replace(query, `"replay"`, `"REPLAY"`, 1),
 		strings.Replace(query, `"steps"`, `"ſteps"`, 1),
+		strings.Replace(query, `"code":200`, `"code":200,"cookie":null`, 1),
 		strings.Replace(strings.Replace(query, "/in", `/\ud800`, 1), "/in", "/�", 1),
 		query + strings.Repeat(" ", api.MaxDocument),
 		"\xff" + query,
@@ -56,6 +57,16 @@ func TestInspectionCLI(t *testing.T) {
 	}
 	if err := call(query, "-live", "https://source.example"); !errors.Is(err, api.Denied) || out.Len() != 0 {
 		t.Fatal("ambiguous network mode", err)
+	}
+	const local = "http://127.0.0.1:1"
+	const ambiguous = `{"method":"check_availability","url":"http://127.0.0.1:1/in","re\u0070lay":null}`
+	if err := call(ambiguous, "-live", local); !errors.Is(err, api.Invalid) || out.Len() != 0 {
+		t.Fatal("null replay with live mode", err)
+	}
+	for _, args := range [][]string{{"-live", ""}, {"-live", local, "-live", local}} {
+		if err := call(query, args...); !errors.Is(err, api.Invalid) || out.Len() != 0 {
+			t.Fatal("invalid live origin flags", err)
+		}
 	}
 	if err := call(query, "-runtime", "legacy"); !errors.Is(err, api.Unsupported) || out.Len() != 0 {
 		t.Fatal("runtime fallback", err)

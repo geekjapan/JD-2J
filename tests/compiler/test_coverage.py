@@ -116,6 +116,8 @@ class Coverage(unittest.TestCase):
             self.assertEqual(req['replay'], lab.exchanges(case))
             if case['job'] == 'host':
                 self.assertEqual(req['file']['object'] == '', name == 'missing')
+                self.assertEqual(req['file'].get('previous_size'), case.get('size'))
+                self.assertNotIn(None, req['file'].values())
         with patch('compiler.coverage.subprocess.run') as call:
             call.return_value = subprocess.CompletedProcess([], 0, b'{"transfer_allowed":true,"replay":true}')
             self.assertEqual(coverage.execute('inspector', 'dsl', req), {'fault': 'runtime_unsafe_result'})

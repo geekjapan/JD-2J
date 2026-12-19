@@ -41,10 +41,10 @@ func pairedSurrogates(raw []byte) bool {
 	return !high
 }
 
-// The typed decoder accepts duplicate and case-folded names, including replay and url.
+// The typed decoder accepts duplicate and case-folded names and treats replay:null as absent.
 func uniqueFields(dec *json.Decoder, depth int) bool {
 	token, err := dec.Token()
-	if err != nil || depth > 4 {
+	if err != nil || token == nil || depth > 4 {
 		return false
 	}
 	open, ok := token.(json.Delim)
@@ -73,7 +73,14 @@ func inspectLink(ctx context.Context, args []string, in io.Reader, out io.Writer
 	flags := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	rt := flags.String("runtime", "dsl", "dsl or wasm")
-	origin := flags.String("live", "", "allow live GET at this origin instead of replay")
+	var origin string
+	flags.Func("live", "allow live GET at this origin instead of replay", func(value string) error {
+		if origin != "" || value == "" {
+			return api.Invalid
+		}
+		origin = value
+		return nil
+	})
 	if flags.Parse(args) != nil || flags.NArg() != 0 {
 		return api.Invalid
 	}
@@ -87,7 +94,7 @@ func inspectLink(ctx context.Context, args []string, in io.Reader, out io.Writer
 	if decoder.Decode(&c) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF || !uniqueFields(json.NewDecoder(bytes.NewReader(raw)), 0) {
 		return api.Invalid
 	}
-	report, err := inspect.Run(ctx, c, *rt, *origin)
+	report, err := inspect.Run(ctx, c, *rt, origin)
 	if err != nil {
 		return err
 	}
