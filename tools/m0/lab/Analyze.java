@@ -49,22 +49,29 @@ public final class Analyze extends TreePathScanner<Void, Void> {
     }
 
     private void edge(String kind, String target, String method, TypeElement type) {
-        Tree at = getCurrentPath().getLeaf();
+        edge(getCurrentPath().getLeaf(), kind, target, method, type);
+    }
+
+    private void edge(Tree at, String kind, String target, String method, TypeElement type) {
         if (owner != null && trees.getSourcePositions().getEndPosition(unit, at) >= 0)
             row(edges, owner, kind, target, method, position(at),
                     type == null ? "UNRESOLVED" : type.getKind().name());
+    }
+
+    private void parent(Tree clause, String kind) {
+        var mirror = trees.getTypeMirror(new TreePath(getCurrentPath(), clause));
+        if (mirror != null && mirror.getKind() == TypeKind.DECLARED && types.asElement(mirror) instanceof TypeElement t)
+            edge(clause, kind, qualified(t), "", t);
+        else edge(clause, "unresolved-" + kind, clause.toString(), "", null);
     }
 
     @Override public Void visitClass(ClassTree node, Void unused) {
         if (owner != null) return super.visitClass(node, unused);
         owner = unit.getPackageName() + "." + node.getSimpleName();
         branches = 0;
-        if (node.getExtendsClause() != null) {
-            var parent = trees.getElement(new TreePath(getCurrentPath(), node.getExtendsClause()));
-            if (parent instanceof TypeElement t && t.asType().getKind() != TypeKind.ERROR)
-                edge("extends", qualified(t), "", t);
-            else edge("unresolved-parent", node.getExtendsClause().toString(), "", null);
-        }
+        if (node.getExtendsClause() != null) parent(node.getExtendsClause(), "extends");
+        for (Tree clause : node.getImplementsClause())
+            parent(clause, node.getKind() == Tree.Kind.INTERFACE ? "extends" : "implements");
         String registration = "none";
         for (var annotation : node.getModifiers().getAnnotations()) {
             String marker = annotation.getAnnotationType().toString();

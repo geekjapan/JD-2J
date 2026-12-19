@@ -2,7 +2,8 @@
   "candidates": 1782,
   "edges": {
     "call": 204539,
-    "extends": 1843,
+    "extends": 2039,
+    "implements": 75,
     "new": 27926,
     "reference": 6,
     "type": 247681
@@ -24,6 +25,12 @@
       "direct": 1540,
       "subclasses": 0,
       "total": 1772
+    },
+    "jd.plugins.DownloadConnectionVerifier": {
+      "descendants": 204,
+      "direct": 1,
+      "subclasses": 1,
+      "total": 392
     },
     "jd.plugins.PluginForDecrypt": {
       "descendants": 658,
@@ -115,7 +122,7 @@
     "dependency:AppWork": {
       "classes": 1541,
       "sample": "jd/plugins/hoster/ARDMediathek.java:123:36",
-      "sites": 40143
+      "sites": 40144
     },
     "dependency:JDBrowser": {
       "classes": 1567,
@@ -129,8 +136,8 @@
     },
     "dependency:JDownloader": {
       "classes": 1782,
-      "sample": "jd/plugins/hoster/ARDMediathek.java:74:1",
-      "sites": 163826
+      "sample": "jd/plugins/hoster/ARDMediathek.java:75:35",
+      "sites": 163830
     },
     "dependency:other": {
       "classes": 15,
@@ -294,12 +301,12 @@
   "scanned": 1798,
   "sha256": {
     "candidates.tsv": "b3eae3b9e5452d3a52e5bfdf2793dfe1c7f7107335c072329b303014e104d02f",
-    "edges.tsv": "4cfe5d61a8bd3538dcd80b87c479d92ebab42b72d0685730074618ad8ba5a180",
+    "edges.tsv": "52d1c7e8e8dd6f1b79d924e48344e66e317910f96cfd616d6eaa62e94f6ef6fa",
     "errors.tsv": "7e68aeb9341d120ef22d73f52878bbe3e006f397558ed0fd564b789ce1ee2982",
-    "graph-nodes.json": "41de93e0f6fc2a5f7133f7f4565c212ef43222e2844f7cc26e1bb5fc807f841a",
-    "inheritance.json": "6cc0024d6a6be0f5d64b6652eb0d4f0beece9e64302ee8f066eea2781a3945cd",
+    "graph-nodes.json": "dc3b7c571274e8d78b7f0d7c4ed924990453a00f5a4f5412056e5748a120dc3d",
+    "inheritance.json": "972bfa13120cdda156df0f0576f9330deb151203185b595ce95fc2ec0bc86140",
     "inventory.jsonl": "f13b933b1001128f712ca5fdcb97080fe5179cfc01433d0881e8f1afa8ffe194",
-    "metrics.json": "4fd48761c38855553b0a5b560d5e3dcce7ead731fe41c5bcc96d3c54455bc507",
+    "metrics.json": "94e80b6f58c1da14fdd948a31f67fd7c2f94f19d6bee1bda3265542a717ee7ac",
     "nodes.tsv": "94220121f7abcbf1b9a90c17002787f5ff33d824cf1f2ac2d5f7ffdf3c17903e",
     "registry.tsv": "eae24e346e8483a739f05b428d852f972ef226f4d47e8ac5ff9a469c8b9a9d5c",
     "reverse.json": "d85d21dd8ae8b706c6903c8443a1a25b32db58f1cfc54d1e5fc16fe45fe0bad4",

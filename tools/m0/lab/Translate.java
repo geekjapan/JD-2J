@@ -179,6 +179,10 @@ public final class Translate {
             }
             case MemberSelectTree field -> {
                 var e = trees.getElement(path);
+                var qualifier = trees.getElement(new TreePath(path, field.getExpression()));
+                if (!(qualifier instanceof TypeElement) || e == null || !e.getModifiers().contains(Modifier.STATIC)
+                        || !qualifier.equals(e.getEnclosingElement()))
+                    throw reject(field, "unsupported constant qualifier");
                 node.add(switch (e.getEnclosingElement() + "." + e.getSimpleName()) {
                     case "jd.plugins.LinkStatus.ERROR_TEMPORARILY_UNAVAILABLE" -> "temporary";
                     case "jd.plugins.LinkStatus.ERROR_FILE_NOT_FOUND" -> "not-found";

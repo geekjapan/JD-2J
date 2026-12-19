@@ -104,6 +104,31 @@ class Lost { void visit() { Absent.invoke(); } }
             self.assertEqual((m['sites'], m['classes']), (1, 1))
             self.assertIn(f':{line}:', m['sample'])
 
+    def test_interface_and_class_inheritance(self):
+        src = self.root / 'inheritance'
+        hosts = src / 'jd/plugins/hoster'
+        hosts.mkdir(parents=True)
+        (src / 'jd/plugins/decrypter').mkdir()
+        (hosts / 'Types.java').write_text("""package jd.plugins.hoster;
+interface Parent<T> {}
+interface Marker {}
+interface Child extends Parent<String>, Marker {}
+class Outer { interface Nested {} }
+class Base implements Child, Outer.Nested {}
+class Sub extends Base {}
+class Unknown implements Missing {}
+""")
+        subprocess.run([*self.compiler, 'Analyze', src, src, self.root], check=True)
+        nodes = index(rows(src / 'nodes.tsv'))
+        counts, tags, parents, _, _, _ = analyze(rows(src / 'edges.tsv'), set(nodes), nodes)
+        prefix = 'jd.plugins.hoster.'
+        self.assertEqual((counts['extends'], counts['implements'], counts['unresolved-implements']), (3, 2, 1))
+        for name in ('Parent', 'Marker'):
+            self.assertEqual(impact(parents, prefix + name), {prefix + n for n in ('Child', 'Base', 'Sub')})
+        self.assertEqual(parents[prefix + 'Outer.Nested'], {prefix + 'Base'})
+        self.assertFalse(parents.get(prefix + 'Outer'))
+        self.assertIn('unresolved', tags[prefix + 'Unknown'])
+
     def test_cycles_missing_and_precedence(self):
         reverse = {'A': {'B'}, 'B': {'A', 'C'}}
         self.assertEqual(impact(reverse, 'A'), {'B', 'C'})
@@ -152,6 +177,23 @@ class Lost { void visit() { Absent.invoke(); } }
                 self.assertNotEqual(attempt.returncode, 0)
                 self.assertEqual(attempt.stdout, b'')
                 self.assertRegex(attempt.stderr.decode(), reason + r'.* at 3:\d+')
+
+    def test_constant_qualifier_cannot_drop_a_call(self):
+        source = self.root / 'LinkStatus.java'
+        source.write_text("""package jd.plugins;
+class LinkStatus {
+    static final int ERROR_FILE_NOT_FOUND = 3;
+    static LinkStatus prepare() { throw new IllegalStateException(); }
+    int map() { return prepare().ERROR_FILE_NOT_FOUND; }
+}
+""")
+        result = subprocess.run(
+            [*self.compiler, 'Translate', source, self.root, 'r1', 'jd.plugins.LinkStatus', 'map'],
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+        self.assertIn(b'unsupported constant qualifier at 5:', result.stderr)
 
     def test_other_property_receiver_is_not_the_link(self):
         package = self.root / 'jd/config'

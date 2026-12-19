@@ -27,6 +27,7 @@ API = (
     'jd.controlling.ProgressController',
 )
 CALL = {'call', 'new', 'reference'}
+PARENT = {'extends', 'implements'}
 DOMAIN = re.compile(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 
 
@@ -165,10 +166,10 @@ def analyze(edges, candidates, nodes):
         resolved = symbols[target]['owner']
         if resolved != src:
             dependents[resolved].add(src)
-            if kind == 'extends':
-                parents[resolved].add(src)
             if resolved in candidates:
                 tags[src].add('inter-plugin')
+        if kind in PARENT:
+            parents[target].add(src)
         detected = set(features(target, method))
         tags[src].update(detected)
         if src not in candidates:
@@ -176,7 +177,7 @@ def analyze(edges, candidates, nodes):
         metrics = ['dependency:' + component(target)] + ['feature:' + key for key in detected]
         if kind in CALL:
             metrics.extend(['owner:' + target, 'api:' + target + '#' + method])
-        if kind == 'extends':
+        if kind in PARENT:
             metrics.append('parent:' + target)
         for metric in metrics:
             sites[metric] += 1
@@ -255,6 +256,7 @@ def report(analysis, registry, ledger, candidate_file, dest):
     for name in [
         'jd.plugins.PluginForHost',
         'jd.plugins.PluginForDecrypt',
+        'jd.plugins.DownloadConnectionVerifier',
         'org.jdownloader.plugins.components.XFileSharingProBasic',
         'jd.http.Browser',
     ]:
