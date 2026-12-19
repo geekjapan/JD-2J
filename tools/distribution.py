@@ -229,6 +229,8 @@ def draft(directory, signed, tag, head, *, verifier, public, reviewer):
     verify(directory, approvals)
     if any(row['review_commit'] != head for row in approvals.values()):
         raise ValueError('different reviewed commit')
+    if any(row['license'] not in ('MIT', 'Apache-2.0') for row in approvals.values()):
+        raise ValueError('unsupported distribution license')
     assets = []
     for target in ('darwin', 'linux', 'windows'):
         names = list(directory.glob(f'jd2j-{target}-*.zip'))

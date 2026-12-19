@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from unittest.mock import patch
 import json
 from pathlib import Path
@@ -79,24 +80,11 @@ def trial(root, lab):
 
     def export(remote, revision, source):
         cache = root / f'cache-{revision}'
-        cache.mkdir(mode=0o700)
-        for name in ['full', 'replica', 'checkouts', 'lists']:
-            (cache / name).mkdir()
-        first, second, wc = [cache / tag / 'trunk' for tag in ['full', 'replica', 'checkouts']]
-        rev = str(revision)
+        first, second = [cache / tag / 'trunk' for tag in ['full', 'replica']]
         entries = files(source)
         pin = dict(url=remote, uuid=uuid, revision=revision, sha256=tree_digest(entries), files=len(entries))
         if head(pin) != revision:
             raise RuntimeError('unexpected SVN version')
-        svn('export', '--ignore-externals', '--ignore-keywords', '-r', rev, remote + '@' + rev, first)
-        svn('checkout', '--ignore-externals', '-r', rev, remote + '@' + rev, wc)
-        svn('export', '--ignore-externals', '--ignore-keywords', '-r', 'BASE', wc, second)
-        for suffix, cmd in [
-            ('', ('list', '-R', '--xml', '-r', rev, remote + '@' + rev)),
-            ('-wc', ('info', '--xml', '-R', wc)),
-            ('-local-externals', ('propget', '--xml', '-R', 'svn:externals', wc)),
-        ]:
-            (cache / 'lists' / ('trunk' + suffix + '.xml')).write_text(svn(*cmd), encoding='utf-8')
         return Snapshot(first, second, pin)
 
     a, b = [fixture(root / str(i), i) for i in (1, 2)]
@@ -125,12 +113,11 @@ def trial(root, lab):
 
         def compare(first, second):
             before, after = first.source.parents[1], second.source.parents[1]
-            scratch = root / f'trial-{second.pin["revision"]}'
-            scratch.mkdir(mode=0o700)
+            scratch = Path(tempfile.mkdtemp(dir=root))
             recipes = {
                 MAPPER: approved(scratch, second.pin['sha256'], 2, parent_version=second.pin['revision'])
             }
-            with patch('compiler.track.PINS', pins):
+            with patch('compiler.track.PINS', pins), patch('tools.m0.acquire.source', return_value=remote):
                 if lab is not None:
                     result = follow(lab, before, after, first.pin, second.pin, lab / (uuid + '.git'), recipes)
                     if 'image' not in result['environment'] or not result['poll_started']:
@@ -145,7 +132,30 @@ def trial(root, lab):
                     changed_at=change_time(second.pin),
                 )
 
+        def record(result):
+            start, end = result['upstream_at'], result['finished_at']
+            elapsed = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            if elapsed // timedelta(milliseconds=1) != result['tracking_ms']:
+                raise RuntimeError('inconsistent tracking latency')
+            print(f'svn-clock upstream_at={start} finished_at={end}', flush=True)
+
+        original = subprocess.check_output
+
+        def interrupted(args, **kwargs):
+            if 'checkout' in args:
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+            return original(args, **kwargs)
+
+        with patch('tools.m0.acquire.subprocess.check_output', side_effect=interrupted):
+            try:
+                compare(old, new)
+            except subprocess.TimeoutExpired:
+                if old.source.parents[1].exists():
+                    raise RuntimeError('incomplete cache committed')
+            else:
+                raise RuntimeError('interruption not propagated')
         report = compare(old, new)
+        record(report)
         ok = [k for k, v in report['results'].items() if v['status'] == 'tested']
         if (
             ok != [MAPPER]
@@ -167,6 +177,7 @@ def trial(root, lab):
         svn('commit', wc, '-m', 'parent only')
         latest = export(remote, 3, changed)
         update = compare(new, latest)
+        record(update)
         child = update['results'][MAPPER]
         if (
             update['modified'] != ['jd.plugins.Parent']

@@ -6,7 +6,7 @@
 
 1. 私有の開発環境で `python3 -m compiler.track trunk` を実行し、[固定版](../upstream/manifests/snapshots.json)との版差を確認します。1回の照会で終了します。認証情報を保存しません。SVN の応答だけで版を信頼せず、取得元・UUID・リビジョン・件数・全ファイルの集約 SHA-256 を独立に確認します。
 2. [M0 の隔離環境](verification/M0-LAB.md)にある固定版の依存関係を使います。新旧の版ごとに、checkout の外にある所有者専用の別ディレクトリを用意します。初回は取得先をまだ作成せず、信頼した制御プロセスから `compiler.track.follow(lab, before, after, old_pin, new_pin, store, recipes)` を呼びます。`lab` は固定環境のルート、`store` はその直下のリモートなしの bare Git です。パスは `pathlib.Path`。新旧の pin には `url`、`uuid`、`revision`、`files`、`sha256` を渡します。既存の `git` と `ref` があれば一緒に照合します。
-3. 直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。固定した隔離環境の javac で `jd/plugins/` と `org/jdownloader/plugins/` の Java ファイル（ide・test・tests ディレクトリを除く）を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
+3. 初回の各 SVN コマンドには15分の上限を設けています。すべての照合が済んだ時点で一時ディレクトリを取得先へ移すため、中断時には同じ引数で再試行できます。直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。固定した隔離環境の javac で `jd/plugins/` と `org/jdownloader/plugins/` の Java ファイル（ide・test・tests ディレクトリを除く）を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
 4. `recipes` はクラス名から [Recipe](../compiler/crawler.py) への対応です。信頼した側で、対象の全ツリー、権利、クラス全体の対象範囲、Java の比較結果を固定します。更新対象は `normalize(String)` で同一 HTTPS 配信元のリンクを1件返す Crawler に限定しています。選んだクラスの型付き構文木も同じ隔離環境で抽出し、DSL と WASM を通常の実行環境に読み込んで各入力を比較します。未審査や不一致は保留です。取得物から認可やテストの期待値を生成しません。
 5. 結果には非公開のパスや生成物が含まれます。記録は隔離領域に限定し、公開用の集計を分けます。照会開始からの所要時間と、SVN の `svn:date` から検証済み更新の生成までの追従時間を区別します。後者はサーバーと端末の時計に依存します。時刻が逆転した場合や生成成功が0件の場合は未測定です。検知や変換だけでは署名できません。
 
@@ -37,7 +37,7 @@ set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://f
 将来、公開が許可された場合も以下の審査を経る必要があります。
 
 1. 依存関係と ZIP 内の全ファイルを審査し、公開条件を満たす別ビルドに切り替えます。内部検証用の ZIP は公開用の審査で拒否します。ビルド署名者は `ZIP.sha256` に用途を付けて署名し、64バイトの `ZIP.sha256.sig` を作ります。別経路で信頼した検証ツールで `pluginctl verify -key "$BUILD_PUBLIC_HEX" "$ZIP"` を実行してから展開します。
-2. 独立した審査者は、タグ、コミット、ビルド公開鍵、3 OS の ZIP・チェックサム・署名の計9ファイルを照合します。承認記録は `tag`、`head`、`key`、`files` を含み、各ファイル名に `sha256`、`review_commit`、`license`、`decision` を対応付けます。[実装](../tools/distribution.py)の `encoded` による JSON の前に、審査専用の64バイトの署名を付けます。
+2. 独立した審査者は、タグ、コミット、ビルド公開鍵、3 OS の ZIP・チェックサム・署名の計9ファイルを照合します。承認記録は `tag`、`head`、`key`、`files` を含み、各ファイル名に `sha256`、`review_commit`、`license`、`decision` を対応付けます。現時点で配布案の検査が扱う識別子は[新規 Core の候補](LICENSE_POLICY.md)の `MIT` と `Apache-2.0` に限ります。これらの採用や公開許諾は未決定です。[実装](../tools/distribution.py)の `encoded` による JSON の前に、審査専用の64バイトの署名を付けます。
 3. ローカルで審査対象タグを確認し、下記で [GitHub CLI](https://cli.github.com/manual/gh_release_create) の引数案だけを出力します。タグ作成、登録、アップロードは実行しません。実行前には、リモートタグが審査済みコミットを指すこと、専用ディレクトリが不変であることを確認します。実際の掲載は別途承認を受け、非公開の下書きの資産を照合してから行います。
 
 ```sh

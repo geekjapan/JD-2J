@@ -11,6 +11,7 @@ import uuid
 from compiler.batch import assessment
 from compiler.driver import ROOT, build, diagnose, generate, invoke, wasm
 from compiler.lower import Rejected, translate
+from tools.m0.release_gate import known_license
 from tools.m0.run_lab import launch
 
 
@@ -93,7 +94,7 @@ class Crawlers:
             or not all(recipe.cases)
             or not recipe.copyright.strip()
             or not recipe.terms.strip()
-            or recipe.license.strip() in ('', 'NOASSERTION', 'NONE')
+            or not known_license(recipe.license)
         ):
             raise Rejected('manual_review')
         inventory = snapshot.checked_files()

@@ -155,6 +155,7 @@ class Tracking(unittest.TestCase):
             ('manual_review', replace(self.recipe, redistribution='HOLD')),
             ('manual_review', replace(self.recipe, full_class=False)),
             ('manual_review', replace(self.recipe, license='NONE')),
+            ('manual_review', replace(self.recipe, license='Unknown')),
             (
                 'differential_failure',
                 replace(self.recipe, cases={'x': (ORIGIN + '/old/a', ORIGIN + '/bad')}),

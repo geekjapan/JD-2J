@@ -168,10 +168,10 @@ def rehearsal(folder, verifier):
             checks.append(receipt)
         return sign(checks)
 
-    def review(key):
+    def review(key, license_id='MIT'):
         # Only inert synthetic files are approved here.
         rows = {
-            name: dict(sha256=digest, review_commit=head, license='LicenseRef-Project', decision='ALLOW')
+            name: dict(sha256=digest, review_commit=head, license=license_id, decision='ALLOW')
             for name, digest in files(folder).items()
         }
         raw = encoded(dict(tag='v0.0.0', head=head, key=key, files=rows))
@@ -206,6 +206,8 @@ def rehearsal(folder, verifier):
         incomplete = samples(head, omit=field)
         rejects(incomplete, review(incomplete))
     key = samples(head)
+    for unresolved in ('UNKNOWN', ' noassertion ', 'None', None, '', 'unreviewed'):
+        rejects(key, review(key, unresolved))
     record = review(key)
     cmd = simulate(key, record)
     rejects(key, record, 'v0.0.1')

@@ -4,6 +4,7 @@ import argparse
 import datetime
 import json
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -12,67 +13,62 @@ from tools.m0.mirror import files, tree_digest, versions
 PINS = Path(__file__).resolve().parents[2] / 'upstream/manifests/snapshots.json'
 
 
+def source(name):
+    if name == 'utils':
+        return 'svn://svn.appwork.org/utils'
+    return 'svn://svn.jdownloader.org/jdownloader/' + name
+
+
 def acquire(dest, pins):
+    dest = dest.resolve()
     if dest.is_relative_to(PINS.parents[2]):
         raise ValueError('place upstream sources outside this checkout')
-    dest.mkdir(mode=0o700, exist_ok=False)
+    if dest.exists():
+        raise FileExistsError(dest)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        staging = Path(tmp) / 'checkout'
+        collect(staging, pins)
+        staging.rename(dest)
+
+
+def collect(dest, pins):
+    dest.mkdir(mode=0o700)
     (dest / 'lists').mkdir()
     for name, pin in pins.items():
         url, rev = pin['url'], str(pin['revision'])
         if name not in ('trunk', 'browser', 'MyJDownloaderClient', 'utils') or not rev.isdecimal():
             raise ValueError('unexpected project or revision')
-        if url != (
-            'svn://svn.appwork.org/utils' if name == 'utils' else 'svn://svn.jdownloader.org/jdownloader/' + name
-        ):
+        if url != source(name):
             raise ValueError('unexpected source')
         target = url + '@' + rev
-        svn = ['svn', '--config-dir', str(dest / 'client'), '--non-interactive', '--no-auth-cache']
-        info = subprocess.check_output([*svn, 'info', '--xml', '-r', rev, target])
+
+        def svn(*args, cwd=None):
+            return subprocess.check_output(
+                ['svn', '--config-dir', dest / 'client', '--non-interactive', '--no-auth-cache', *args],
+                timeout=900,
+                cwd=cwd,
+            )
+
+        info = svn('info', '--xml', '-r', rev, target)
         if ET.fromstring(info).findtext('entry/repository/uuid') != pin['uuid']:
             raise ValueError('unexpected repository UUID')
         (dest / f'{name}.xml').write_bytes(info)
-        listing = subprocess.check_output([*svn, 'list', '-R', '--xml', '-r', rev, target])
+        listing = svn('list', '-R', '--xml', '-r', rev, target)
         (dest / 'lists' / f'{name}.xml').write_bytes(listing)
         wc = dest / 'checkouts' / name
         for directory in ('full', 'checkouts', 'replica'):
             (dest / directory).mkdir(exist_ok=True)
-        subprocess.run(
-            [
-                *svn,
-                'export',
-                '-q',
-                '--ignore-externals',
-                '--ignore-keywords',
-                '-r',
-                rev,
-                target,
-                dest / 'full' / name,
-            ],
-            check=True,
-        )
-        subprocess.run([*svn, 'checkout', '-q', '--ignore-externals', '-r', rev, target, wc], check=True)
-        (dest / 'lists' / f'{name}-wc.xml').write_bytes(
-            subprocess.check_output([*svn, 'info', '--xml', '-R', wc])
-        )
-        externals = subprocess.check_output([*svn, 'propget', '--xml', '-R', 'svn:externals', wc])
+        export = ('export', '-q', '--ignore-externals', '--ignore-keywords', '-r')
+        svn(*export, rev, target, dest / 'full' / name)
+        svn('checkout', '-q', '--ignore-externals', '-r', rev, target, wc)
+        (dest / 'lists' / f'{name}-wc.xml').write_bytes(svn('info', '--xml', '-R', '.', cwd=wc))
+        externals = svn('propget', '--xml', '-R', 'svn:externals', wc)
         (dest / 'lists' / f'{name}-local-externals.xml').write_bytes(externals)
-        subprocess.run(
-            [
-                *svn,
-                'export',
-                '-q',
-                '--ignore-externals',
-                '--ignore-keywords',
-                '-r',
-                'BASE',
-                wc,
-                dest / 'replica' / name,
-            ],
-            check=True,
-        )
+        svn(*export, 'BASE', wc, dest / 'replica' / name)
         manifest = files(dest / 'full' / name)
         if (
             manifest != files(dest / 'replica' / name)
+            or len(manifest) != pin['files']
             or tree_digest(manifest) != pin['sha256']
             or manifest.keys() != versions(dest, name, pin).keys()
         ):

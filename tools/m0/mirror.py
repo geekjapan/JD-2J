@@ -36,8 +36,9 @@ def tree_digest(manifest):
 
 def versions(cache, project, pin):
     listings = cache / 'lists'
-    source = cache / 'checkouts' / project
     local = ET.parse(listings / f'{project}-wc.xml')
+    # Older inventories recorded absolute checkout paths. New ones survive the atomic rename.
+    source = Path('.') if local.find('entry').get('path') == '.' else cache / 'checkouts' / project
     remote = ET.parse(listings / f'{project}.xml')
     if remote.find('list').get('path') != pin['url'] or local.findtext('entry/url') != pin['url']:
         raise ValueError('SVN metadata refers to a different path')
