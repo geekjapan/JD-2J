@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -35,7 +36,7 @@ func (s fixtures) RoundTrip(r *http.Request) (*http.Response, error) {
 func client(t *testing.T, origins ...string) fixtures {
 	f := fixtures{}
 	for _, origin := range origins {
-		c := network.Client(network.Policy{FixtureOrigin: origin})
+		c := network.Client(network.Policy{FixtureOrigin: origin, Reauthorize: func(*url.URL) bool { return true }})
 		t.Cleanup(c.CloseIdleConnections)
 		f[origin] = c
 	}
