@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+from compiler import lab
 from compiler.driver import ROOT, build, diagnose, generate, invoke
 from compiler.lower import Rejected, translate
 
@@ -38,7 +39,9 @@ class Pipeline(unittest.TestCase):
 
     def resolve(self, file, owner='fixture.Local'):
         proc = subprocess.run(
-            [*self.java, 'Translate', file, self.root, 'r1', owner, 'normalize'], capture_output=True, timeout=30
+            [*self.java, 'Translate', file, self.root, 'r1', owner, 'normalize'],
+            capture_output=True,
+            timeout=30,
         )
         if proc.returncode:
             self.assertNotIn(str(file).encode(), proc.stderr)
@@ -92,6 +95,59 @@ class Pipeline(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, 'unsupported at 5:'):
             generate(self.compiler, obj)
 
+    def test_live_observation_differences(self):
+        src = self.file.read_bytes()
+        source = dict(
+            repository='local',
+            revision='r1',
+            file='tests/fixtures/fixture/Local.java',
+            sha256=sha256(src).hexdigest(),
+            license='LicenseRef-Project',
+            copyright='JD-2J contributors',
+        )
+        program, _ = translate(
+            self.resolve(self.file),
+            src,
+            source,
+            ['https://files.example'],
+            r'https://files\.example/old/.*',
+            'local-difference',
+        )
+        program['manifest'].update(kind='hoster', methods=['fetch_metadata'])
+        program['manifest']['permissions']['features'] = ['metadata']
+        fn = program['functions'][0]
+        fn['method'] = 'fetch_metadata'
+        at = dict(line=5, column=1)
+        mark = dict(op='available', type='void', at=at)
+        candidate = dict(op='candidate', type='void', at=at, args=[dict(op='input', type='string', at=at)])
+
+        def observe(*body):
+            fn['body'] = body
+            _, dsl, _ = generate(self.compiler, program)
+            payload = dict(
+                dsl=b64encode(dsl).decode(),
+                request=dict(api='1.0', url='https://files.example/old/a', method='fetch_metadata'),
+                input=dict(name='a.bin', size=1),
+                replay=dict(clock_ms=946684800000, steps=[]),
+            )
+            return dict(metadata=lab.convert('host', json.loads(invoke(self.observer, payload))))
+
+        success = observe(mark, candidate)
+        for actual, fields in [
+            (observe(mark), ['plan']),
+            (observe(candidate), ['available']),
+            (observe(dict(op='not.found', type='void', at=at)), ['available', 'error', 'plan']),
+        ]:
+            self.assertEqual(lab.differential.compare(success, actual)['metadata'], fields)
+
+    def test_abstract_method(self):
+        file = self.root / 'Abstract.java'
+        file.write_text(
+            'package fixture;\nabstract class Abstract {\nabstract String normalize(String v);\n}'
+        )
+        with self.assertRaisesRegex(Rejected, 'unsupported_syntax at 3:'):
+            self.resolve(file, 'fixture.Abstract')
+
     def test_nonportable_java(self):
         file = self.root / 'Bad.java'
         samples = [
@@ -102,6 +158,7 @@ class Pipeline(unittest.TestCase):
             ('return v.replaceAll("x","y");', 'semantic_mismatch'),
             ('if (v == "x") return "y"; return v;', 'semantic_mismatch'),
             ('while(v==null){} return v;', 'unsupported_syntax'),
+            ('String unused; return v;', 'unsupported_syntax'),
             ('return v.replace("", "x");', 'semantic_mismatch'),
         ]
         for snippet, reason in samples:

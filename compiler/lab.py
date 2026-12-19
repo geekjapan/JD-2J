@@ -129,7 +129,7 @@ def packet(case, dsl):
 
 def convert(job, obs):
     result = obs['result']
-    if result.get('plan') is not None or result['status'] not in ('ok', 'not-found', 'temporary'):
+    if not isinstance(result, dict) or result.get('plan') is not None or result['status'] not in ('ok', 'not-found', 'temporary'):
         raise ValueError('invalid observation')
     out = dict(
         error=None if result['status'] == 'ok' else result['status'],
@@ -137,13 +137,17 @@ def convert(job, obs):
         requests=obs['requests'],
     )
     if job == 'host':
-        out.update(normalized=result['url'], follow=obs['follow'], exclusive=obs['exclusive'], plan=None)
+        if type(obs['available']) is not bool:
+            raise ValueError('invalid availability')
+        out.update(normalized=result.get('url', ''), follow=obs['follow'], exclusive=obs['exclusive'], plan=None)
         if obs['available']:
             out['available'] = 'TRUE'
         if 'candidate' in obs:
             metadata = result['metadata']
+            if not isinstance(metadata, dict):
+                raise ValueError('invalid metadata')
             out['plan'] = dict(
-                url=obs['candidate'], filename=metadata['name'], size=metadata['size'], transfer_allowed=False
+                url=obs['candidate'], filename=metadata.get('name'), size=metadata.get('size'), transfer_allowed=False
             )
     else:
         out['cookie'] = obs['cookie']
@@ -193,7 +197,10 @@ def failure(folder):
     path = folder / 'translation-error'
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024:
         return {}
-    target, _, message = path.read_bytes().partition(b'\n')
+    lines = path.read_bytes().splitlines()
+    if len(lines) != 2:
+        return {}
+    target, message = lines
     for owner, (job, _) in ENTRIES.items():
         if target == '/'.join(owner.split('.')[-2:]).encode():
             error = diagnose(message)
@@ -258,6 +265,8 @@ def experiment(cache, rows, folder):
                     rejected[ENTRIES[owner][0]] = str(error)
             failures, negative = compare(folder, observer, rejected)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        if not folder.exists():
+            folder.mkdir(mode=0o700)
         if not folder.is_dir() or folder.is_symlink():
             raise Rejected('lab_unavailable') from None
         rejected.update(failure(folder))

@@ -24,13 +24,19 @@ class Outcomes(unittest.TestCase):
         self.assertNotIn('sentinel', output.getvalue())
         return summary
 
+    def test_missing_container_runtime(self):
+        with TemporaryDirectory() as temp, patch.object(lab, 'launch', side_effect=FileNotFoundError('sentinel')):
+            summary = self.failed_run(Path(temp) / 'fresh')
+            self.assertEqual(summary['counts']['not-run'], 8)
+            self.assertFalse(summary['rejected'])
+
     def test_oracle_and_translation_exit(self):
         for message in ('', 'sentinel unsupported JVM', 'JD2J_REJECT unsupported syntax at 3:2'):
             translation = message.startswith('JD2J_REJECT')
             with TemporaryDirectory() as temp, patch.object(lab, 'launch', side_effect=RuntimeError('sentinel')):
                 folder = Path(temp)
                 if message:
-                    (folder / 'translation-error').write_text(f'decrypter/PinterestComShorturl\n{message}\n')
+                    (folder / 'translation-error').write_bytes(f'decrypter/PinterestComShorturl\r\n{message}\r\n'.encode())
                 summary = self.failed_run(folder)
                 self.assertEqual(summary['counts']['not-run'], 5 if translation else 8)
                 if translation:
@@ -70,6 +76,21 @@ class Outcomes(unittest.TestCase):
             self.assertEqual(summary['outcomes']['metadata'], 'unsupported')
             self.assertEqual(summary['outcomes']['missing'], 'unsupported')
             self.assertEqual(summary['cases'], ['after-redirect'])
+
+    def test_host_outcome_changes(self):
+        common = dict(requests=[], follow=False, exclusive=True, normalized='https://files.example/a')
+        plan = dict(url='https://files.example/b', filename='a.bin', size=1, transfer_allowed=False)
+        success = dict(common, error=None, available='TRUE', plan=plan, retry_ms=None)
+        absent = dict(common, error='not-found', plan=None, retry_ms=None)
+        later = dict(common, error='temporary', plan=None, retry_ms=0)
+        expected = dict(metadata=success, existing=success, missing=absent)
+        changed = dict(metadata=absent, existing=later, missing=success)
+        failures = lab.differential.compare(expected, changed)
+        for case in ('metadata', 'missing'):
+            self.assertEqual(failures[case], ['available', 'error', 'plan'])
+        self.assertEqual(failures['existing'], ['available', 'error', 'plan', 'retry_ms'])
+        changed['metadata']['plan'] = {}
+        self.assertEqual(lab.differential.compare(expected, changed)['metadata'], ['unsupported'])
 
     def test_replay_differences(self):
         oracle = dict(cookie=True, requests=[], error='temporary', retry_ms=0)

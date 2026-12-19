@@ -100,7 +100,7 @@ public final class Translate {
         switch (tree) {
             case BlockTree block -> block.getStatements().forEach(s -> node.add(lower(path, s)));
             case VariableTree v -> {
-                if (v.getInitializer() == null) throw reject(tree, "uninitialized local");
+                if (v.getInitializer() == null) throw reject(tree, "unsupported syntax: uninitialized local");
                 node.add(v.getName().toString());
                 node.add(lower(path, v.getInitializer()));
             }
@@ -220,7 +220,7 @@ public final class Translate {
                         && m.getName().contentEquals(name)).toList();
                 if (matches.size() != 1) throw reject(type, "unsupported method selection");
                 var method = (MethodTree)matches.getFirst();
-                if (method.getBody() == null) throw reject(method, "no method body");
+                if (method.getBody() == null) throw reject(method, "unsupported syntax: no method body");
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
                 var path = TreePath.getPath(unit, method);
                 dependencies.clear();
