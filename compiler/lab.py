@@ -12,7 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from compiler.driver import ROOT, build, diagnose, generate, invoke
+from compiler.driver import ROOT, build, diagnose, generate, invoke, wasm
 from compiler.lower import Rejected, translate
 from tools.m0.run_lab import launch
 from tools.m0.lab.evaluate import ENTRIES
@@ -74,7 +74,7 @@ def inputs(job):
     return origins, '|'.join(map(re.escape, sorted(matches)))
 
 
-def lower(cache, folder, owner, rights, exe):
+def lower(cache, folder, owner, rights, exe, runtime):
     job, _ = ENTRIES[owner]
     src = (cache / 'full/trunk' / rights['file']).read_bytes()
     name = Path(*owner.split('.')[-2:])
@@ -91,6 +91,10 @@ def lower(cache, folder, owner, rights, exe):
     artifacts.mkdir(parents=True, mode=0o700)
     for path, data in [('plugin.ir.json', raw), ('plugin.yaml', dsl)]:
         (artifacts / path).write_bytes(data)
+    if runtime == 'wasm':
+        module = wasm(exe, raw)
+        (artifacts / 'plugin.wasm').write_bytes(module)
+        report['wasm'] = sha256(module).hexdigest()
     report.update(
         folds=folds or [],
         ir=sha256(raw).hexdigest(),
@@ -179,7 +183,7 @@ def convert(job, obs):
     return out
 
 
-def compare(folder, exe, rejected):
+def compare(folder, exe, rejected, runtime):
     java = json.loads((folder / 'java-observed.json').read_bytes())
     if not isinstance(java, dict):
         raise Rejected('invalid_oracle')
@@ -190,7 +194,11 @@ def compare(folder, exe, rejected):
             native[name] = None
             continue
         try:
-            data = packet(case, (folder / 'converted' / job / 'plugin.yaml').read_bytes())
+            artifacts = folder / 'converted' / job
+            data = packet(case, (artifacts / 'plugin.yaml').read_bytes())
+            if runtime == 'wasm':
+                del data['dsl']
+                data['wasm'] = b64encode((artifacts / 'plugin.wasm').read_bytes()).decode()
             native[name] = convert(job, json.loads(invoke(exe, data)))
         except (OSError, subprocess.SubprocessError):
             continue
@@ -233,7 +241,7 @@ def failure(folder):
     return {}
 
 
-def record(folder, reports, rejected, failures, negative):
+def record(folder, reports, rejected, failures, negative, runtime):
     methods = [m for r in reports for m in r['methods']]
     counts = dict(equal=0, different=0, unsupported=0, **{'not-run': 0})
     outcomes = {}
@@ -245,6 +253,7 @@ def record(folder, reports, rejected, failures, negative):
         counts[state] += 1
         outcomes[name] = state
     summary = dict(
+        runtime=runtime,
         targets=dict(
             classes=len(ENTRIES), methods=sum(len(v[1]) for v in ENTRIES.values()), cases=len(outcomes)
         ),
@@ -270,7 +279,7 @@ def record(folder, reports, rejected, failures, negative):
         raise Rejected('incomplete_comparison')
 
 
-def run(cache, ledger, folder):
+def run(cache, ledger, folder, runtime='dsl'):
     os.umask(0o077)
     if (
         cache.is_relative_to(ROOT)
@@ -279,10 +288,12 @@ def run(cache, ledger, folder):
         or cache.stat().st_mode & 0o077
     ):
         raise ValueError('private fresh folder required')
-    experiment(cache, sources(cache, ledger), folder)
+    experiment(cache, sources(cache, ledger), folder, runtime)
 
 
-def experiment(cache, rows, folder):
+def experiment(cache, rows, folder, runtime='dsl'):
+    if runtime not in ('dsl', 'wasm'):
+        raise Rejected('unsupported_runtime')
     reports, rejected = [], {}
     try:
         launch(cache, 'diff', folder)
@@ -290,12 +301,12 @@ def experiment(cache, rows, folder):
             compiler, observer = build(Path(tmp))
             for owner, rights in rows.items():
                 try:
-                    reports.append(lower(cache, folder, owner, rights, compiler))
+                    reports.append(lower(cache, folder, owner, rights, compiler, runtime))
                 except Rejected as error:
                     if error.reason == 'backend_failure':
                         continue
                     rejected[ENTRIES[owner][0]] = str(error)
-            failures, negative = compare(folder, observer, rejected)
+            failures, negative = compare(folder, observer, rejected, runtime)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         if not folder.exists():
             folder.mkdir(mode=0o700)
@@ -307,7 +318,7 @@ def experiment(cache, rows, folder):
             for name, case in replay.CASES.items()
         }
         negative = {}
-    record(folder, reports, rejected, failures, negative)
+    record(folder, reports, rejected, failures, negative, runtime)
 
 
 if __name__ == '__main__':
@@ -315,8 +326,9 @@ if __name__ == '__main__':
     parser.add_argument('cache', type=Path)
     parser.add_argument('ledger', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--runtime', choices=('dsl', 'wasm'), default='dsl')
     args = parser.parse_args()
     try:
-        run(args.cache.resolve(), args.ledger.absolute(), args.output.resolve())
+        run(args.cache.resolve(), args.ledger.absolute(), args.output.resolve(), args.runtime)
     except Rejected as error:
         sys.exit(str(error))

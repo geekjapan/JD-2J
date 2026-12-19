@@ -1,4 +1,4 @@
-package dsl
+package machine
 
 import (
 	"encoding/json"
