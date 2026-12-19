@@ -398,3 +398,32 @@ func TestConcurrentOpenAndControl(t *testing.T) {
 	}
 	state(t, e, j.ID, "queued")
 }
+
+func TestControlBusy(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	first := openTest(t, dir, srv, Options{})
+	other := openTest(t, dir, srv, Options{})
+	j := add(t, first, Spec{URL: srv.URL, Name: "blocked"})
+	if _, err := other.db.Exec("PRAGMA busy_timeout=1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_, err := first.db.Exec("ROLLBACK")
+		release <- err
+	}()
+	paused, err := other.Control(j.ID, "pause")
+	if rollback := <-release; rollback != nil {
+		t.Fatal(rollback)
+	}
+	if err != nil || paused.State != "paused" {
+		t.Fatal("control lost during a brief lock", err)
+	}
+	state(t, first, j.ID, "paused")
+}

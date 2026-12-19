@@ -61,6 +61,7 @@ class Profile(unittest.TestCase):
                 self.assertIn(flag, args)
             mounts = [arg for arg in args if arg.startswith('type=bind,')]
             self.assertEqual(len(mounts), 3)
+            self.assertIn('org.jd2j.session=' + name, args)
             self.assertTrue(all(arg.endswith(',readonly') for arg in mounts))
             base.chmod(0o755)
             with self.assertRaises(ValueError):

@@ -3,22 +3,16 @@
 package legacy
 
 import (
-	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
-
-type offlineHost struct{}
-
-func (offlineHost) NowMS() int64                       { return 946684800000 }
-func (offlineHost) Sleep(context.Context, int64) error { return api.Denied }
-func (offlineHost) Fetch(context.Context, api.Fetch) (api.Response, error) {
-	return api.Response{}, api.Denied
-}
 
 func TestOffline(t *testing.T) {
 	repo, err := filepath.Abs("../..")
@@ -89,6 +83,7 @@ func TestOffline(t *testing.T) {
 				t.Fatal("unexpected metadata")
 			}
 			if tc.id == "after-redirect" {
+				testLifecycle(t, supervisor, m, req, current)
 				req.URL = base + "/unsupported"
 				if _, err := supervisor.Execute(t.Context(), "fixture", m, req, offlineHost{}, current); err != api.Unsupported {
 					t.Fatal("unsupported API", err)
@@ -96,4 +91,69 @@ func TestOffline(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testLifecycle(t *testing.T, s *Supervisor, m api.Manifest, r api.Request, current func() api.Grant) {
+	t.Helper()
+	worker := func() (string, string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.worker == nil {
+			return "", ""
+		}
+		args := s.worker.cmd.Args
+		id := args[len(args)-1]
+		if !containerID.MatchString(id) || !strings.HasPrefix(args[2], "unix:///") {
+			t.Fatal("unexpected Docker process")
+		}
+		return args[2], id
+	}
+	host, original := worker()
+	absent := func(id string) {
+		if !containerID.MatchString(id) {
+			t.Fatal("missing worker")
+		}
+		out, err := exec.CommandContext(t.Context(), "docker", "--host", host, "ps", "-aq", "--filter", "id="+id).Output()
+		if err != nil || len(out) != 0 {
+			t.Fatal("container remained after shutdown")
+		}
+	}
+	call := func(want error) {
+		t.Helper()
+		result, err := s.Execute(t.Context(), "another", m, r, offlineHost{}, current)
+		if err != want || err == nil && result.Status != "ok" {
+			t.Fatalf("restart expected %v, got %v", want, err)
+		}
+	}
+	call(nil)
+	_, second := worker()
+	if original == second || second == "" {
+		t.Fatal("principal reuse")
+	}
+	absent(original)
+	if err := exec.CommandContext(t.Context(), "docker", "--host", host, "kill", second).Run(); err != nil {
+		t.Fatal(err)
+	}
+	call(api.Unavailable)
+	absent(second)
+	call(nil)
+	_, third := worker()
+	until := time.Now().Add(12 * time.Second)
+	for {
+		if _, id := worker(); id == "" {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("idle timeout exceeded")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	absent(third)
+	call(nil)
+	unsupported := r
+	unsupported.Method = api.Authenticate
+	if _, err := s.Execute(t.Context(), "another", m, unsupported, offlineHost{}, current); err != api.Unsupported {
+		t.Fatal(err)
+	}
+	t.Log("real adapter: separate principal, terminated container, fresh restart, idle reap, unsupported method PASS")
 }

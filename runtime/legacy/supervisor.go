@@ -3,6 +3,7 @@ package legacy
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"os/exec"
 	"strconv"
@@ -128,6 +129,10 @@ func (s *Supervisor) call(ctx context.Context, binding scope, r api.Request) (ap
 	if s.worker == nil {
 		worker, err := s.launch(ctx)
 		if err != nil {
+			if errors.Is(err, errCleanup) {
+				s.closed, s.failed = true, true
+				return empty, api.Unavailable
+			}
 			return empty, api.Public(err)
 		}
 		s.worker = worker
@@ -191,16 +196,18 @@ type adapter struct {
 func (a adapter) Manifest() api.Manifest { return a.manifest }
 
 func (a adapter) Invoke(ctx context.Context, r api.Request, _ api.Host) (api.Result, error) {
-	return a.supervisor.call(ctx, a.binding, r)
+	result, err := a.supervisor.call(ctx, a.binding, r)
+	if err != nil {
+		return api.Result{}, err
+	}
+	return observation(r.Method, result)
 }
 
 func (s *Supervisor) Execute(ctx context.Context, principal string, m api.Manifest, r api.Request, host api.Host, grant func() api.Grant) (api.Result, error) {
 	if !api.Identifier(principal) || m.Runtime != "legacy" || r.AccountRef != "" || r.OperationID != "" {
 		return api.Result{}, api.Denied
 	}
-	switch r.Method {
-	case api.FetchMetadata, api.CrawlLinks, api.CheckAvailability:
-	default:
+	if !allowedCase(r) {
 		return api.Result{}, api.Unsupported
 	}
 	a := adapter{s, scope{principal, m.Digest()}, m}

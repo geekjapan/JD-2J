@@ -6,10 +6,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -27,45 +25,19 @@ func Offline(repo, cache string) *Supervisor {
 			return nil, api.Denied
 		}
 		host := args[1]
-		// Let create finish independently of request cancellation so the new ID can be reaped.
-		setup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		created, err := exec.CommandContext(setup, "docker", args...).Output()
-		id := strings.TrimSpace(string(created))
-		if err != nil || !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(id) {
-			return nil, api.Unavailable
+		run := func(ctx context.Context, cmd ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, "docker", append([]string{"--host", host}, cmd...)...).Output()
 		}
-		remove := func() error {
-			limit, done := context.WithTimeout(context.Background(), 15*time.Second)
-			defer done()
-			// --rm also removes containers that exit before the supervisor asks them to stop.
-			exec.CommandContext(limit, "docker", "--host", host, "rm", "--force", id).Run()
-			for limit.Err() == nil {
-				remaining, err := exec.CommandContext(limit, "docker", "--host", host, "ps", "-aq", "--no-trunc", "--filter", "id="+id).Output()
-				if err != nil {
-					return api.Unavailable
-				}
-				if len(remaining) == 0 {
-					return nil
-				}
-				time.Sleep(30 * time.Millisecond)
+		return launchContainer(ctx, name, args[2:], run, func(id string) (*process, error) {
+			life, stop := context.WithTimeout(context.Background(), 135*time.Second)
+			p, err := start(exec.CommandContext(life, "docker", "--host", host, "start", "-ai", id))
+			if err != nil {
+				stop()
+				return nil, err
 			}
-			return api.Unavailable
-		}
-		if ctx.Err() != nil {
-			return nil, errors.Join(api.Public(ctx.Err()), remove())
-		}
-		life, stop := context.WithTimeout(context.Background(), 135*time.Second)
-		p, err := start(exec.CommandContext(life, "docker", "--host", host, "start", "-ai", id))
-		if err != nil {
-			stop()
-			return nil, errors.Join(err, remove())
-		}
-		// The daemon owns the process tree. Remove the container before closing the local attachment.
-		p.kill = func() error {
-			defer stop()
-			return remove()
-		}
-		return p, nil
+			// The daemon owns the process tree. Only close the local attachment after container cleanup.
+			p.kill = func() error { stop(); return nil }
+			return p, nil
+		})
 	}}
 }

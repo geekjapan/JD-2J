@@ -39,6 +39,8 @@ def arguments(cache, name, stress=False):
         '--init',
         '--name',
         name,
+        '--label',
+        'org.jd2j.session=' + name,
         '--pull=never',
         '--network=none',
         '--read-only',

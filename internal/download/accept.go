@@ -139,12 +139,11 @@ func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
 		return Receipt{}, err
 	}
 	ticket := api.Sum([]byte(key))
-	tx, err := e.db.Begin()
+	tx, err := e.beginWrite()
 	if err != nil {
 		return Receipt{}, ErrDisk
 	}
 	defer tx.Rollback()
-	// Take SQLite's writer lock before reading the receipt, including on concurrent retries.
 	r, err := tx.Exec(`UPDATE operations SET state='accepted'
  WHERE principal=? AND ticket=? AND intent=? AND state='reserved'`, principal, ticket, data)
 	if err != nil {
