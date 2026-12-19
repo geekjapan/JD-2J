@@ -10,6 +10,25 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestMissingStageACL(t *testing.T) {
+	dir := private(t)
+	name := filepath.Join(dir, "gone.part")
+	if err := os.WriteFile(name, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	err = checkPath(name, info, true)
+	if !errors.Is(err, ErrDisk) || stageError(err) != ErrIntegrity {
+		t.Fatal("lost path classification", err)
+	}
+}
+
 func TestJournalInspectionNeedsNoFileData(t *testing.T) {
 	dir := private(t)
 	s, err := openStorage(dir)
@@ -81,7 +100,7 @@ func TestPrivateAccessList(t *testing.T) {
 	for _, file := range []string{privateDir, filepath.Join(privateDir, "queue.db")} {
 		name := filepath.Join(safe, file)
 		stat, err := os.Lstat(name)
-		if err != nil || !trustedPath(name, stat, true) {
+		if err != nil || checkPath(name, stat, true) != nil {
 			t.Fatal("missing private ACL", err)
 		}
 	}

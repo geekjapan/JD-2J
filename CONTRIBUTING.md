@@ -16,9 +16,12 @@ git clone https://github.com/geekjapan/JD-2J.git
 cd JD-2J
 python3 scripts/test/core.py --bench
 python3 scripts/test/check.py
+python3 scripts/test/interface.py
 ```
 
 Windows は `python3` を `python` に置き換える。PR 検証では対象のブランチまたは SHA を選んでから実行する。初回は Go のモジュールとチェックサムの取得が必要。取得後は環境変数 `GOPROXY=off` で再試験できる。
+
+[画面試験](scripts/test/interface.py) は [デスクトップ版のビルド環境](docs/CONSOLE.md)、Chrome または Chromium とグラフィカルセッションが必要。Ubuntu の仮想ディスプレイでは `xvfb-run -a python3 scripts/test/interface.py` を使う。専用の一時領域とループバックの合成配信元で CLI、ブラウザー、デスクトップを動かす。試験中はウィンドウが開閉する。常駐量の測定中は他の WebView を起動しない。
 
 [Core の検証](scripts/test/core.py) は Java を使わずにビルドし、合成配信元で CLI を別プロセスから操作する。短時間の検査は `--bench` を外す。CGO 対応環境では `CGO_ENABLED=1 go test -race ./...` で競合も調べる。
 

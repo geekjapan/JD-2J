@@ -39,8 +39,11 @@ func openStorage(dir string) (*storage, error) {
 		return nil, ErrName
 	}
 	info, err := os.Lstat(abs)
-	if err != nil || !info.IsDir() || !trustedPath(abs, info, false) {
+	if err != nil || !info.IsDir() {
 		return nil, ErrName
+	}
+	if err = checkPath(abs, info, false); err != nil {
+		return nil, err
 	}
 	root, err := os.OpenRoot(abs)
 	if err != nil {
@@ -59,8 +62,11 @@ func openStorage(dir string) (*storage, error) {
 		return nil, ErrDisk
 	}
 	meta, e := root.Lstat(privateDir)
-	if e != nil || !meta.IsDir() || !trustedPath(filepath.Join(abs, privateDir), meta, true) {
+	if e != nil || !meta.IsDir() {
 		return nil, ErrName
+	}
+	if e = checkPath(filepath.Join(abs, privateDir), meta, true); e != nil {
+		return nil, e
 	}
 	ok = true
 	return &storage{root, abs}, nil
@@ -80,6 +86,25 @@ func (s *storage) free(name string) error {
 
 func stageName(id string) string { return filepath.Join(privateDir, id+".part") }
 
+// Absence is fatal for shared metadata. Losing one job's working file only invalidates that job.
+func pathError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(ErrDisk, fs.ErrNotExist)
+	}
+	return ErrDisk
+}
+
+func stageError(err error) error {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return ErrIntegrity
+	case errors.Is(err, ErrName):
+		return ErrName
+	default:
+		return ErrDisk
+	}
+}
+
 func (s *storage) openStage(id string, write bool) (*os.File, error) {
 	if !filename.Valid(id) {
 		return nil, ErrName
@@ -93,12 +118,18 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		}
 		if err := s.checkFile(f, path); err != nil {
 			f.Close()
-			return nil, err
+			return nil, stageError(err)
 		}
 		return f, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || !trustedPath(filepath.Join(s.dir, path), info, true) {
+	if err != nil {
+		return nil, stageError(err)
+	}
+	if !info.Mode().IsRegular() {
 		return nil, ErrName
+	}
+	if err = checkPath(filepath.Join(s.dir, path), info, true); err != nil {
+		return nil, stageError(err)
 	}
 	flags := os.O_RDONLY
 	if write {
@@ -106,12 +137,19 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 	}
 	f, err := s.root.OpenFile(path, flags, 0)
 	if err != nil {
-		return nil, ErrDisk
+		return nil, stageError(err)
 	}
 	actual, err := f.Stat()
-	if err != nil || !os.SameFile(info, actual) || write && !singleLink(f, actual) {
+	if err != nil {
+		err = ErrDisk
+	} else if !os.SameFile(info, actual) {
+		err = ErrName
+	} else if write {
+		err = checkLinks(f, actual)
+	}
+	if err != nil {
 		f.Close()
-		return nil, ErrName
+		return nil, stageError(err)
 	}
 	return f, nil
 }
@@ -119,10 +157,19 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 func (s *storage) checkFile(f *os.File, path string) error {
 	actual, err := f.Stat()
 	named, ne := s.root.Lstat(path)
-	if err != nil || ne != nil || !actual.Mode().IsRegular() || !os.SameFile(actual, named) || !singleLink(f, actual) || !trustedPath(filepath.Join(s.dir, path), named, true) {
+	if err != nil {
+		return ErrDisk
+	}
+	if ne != nil {
+		return pathError(ne)
+	}
+	if !actual.Mode().IsRegular() || !os.SameFile(actual, named) {
 		return ErrName
 	}
-	return nil
+	if err := checkLinks(f, actual); err != nil {
+		return err
+	}
+	return checkPath(filepath.Join(s.dir, path), named, true)
 }
 
 func digest(ctx context.Context, f io.ReaderAt, off, length int64) (string, error) {
@@ -134,7 +181,10 @@ func digest(ctx context.Context, f io.ReaderAt, off, length int64) (string, erro
 		}
 		n, err := io.CopyN(h, r, min(length, 1<<20))
 		if err != nil {
-			return "", ErrIntegrity
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return "", ErrIntegrity
+			}
+			return "", ErrDisk
 		}
 		length -= n
 	}
@@ -182,16 +232,19 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 	pin := stageName(id) + ".verified"
 	err = s.root.Link(stageName(id), pin)
 	if err != nil && !errors.Is(err, fs.ErrExist) {
-		return ErrDisk
+		return stageError(err)
 	}
 	pinned, pe := s.root.Lstat(pin)
 	same := pe == nil && pinned.Mode().IsRegular() && os.SameFile(expected, pinned)
 	if err == nil || same {
 		defer func() {
-			if s.root.Remove(pin) != nil && result == nil {
+			if err := s.root.Remove(pin); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				result = ErrDisk
 			}
 		}()
+	}
+	if pe != nil {
+		return stageError(pe)
 	}
 	if !same {
 		return ErrName
@@ -204,10 +257,13 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 	}
 	// Only a surviving hard link proves this publication belongs to the interrupted job.
 	if err = s.root.Link(pin, name); err != nil && !errors.Is(err, fs.ErrExist) {
-		return ErrDisk
+		return stageError(err)
 	}
 	final, err := s.root.Lstat(name)
-	if err != nil || !final.Mode().IsRegular() || !os.SameFile(expected, final) {
+	if err != nil {
+		return stageError(err)
+	}
+	if !final.Mode().IsRegular() || !os.SameFile(expected, final) {
 		return ErrCollision
 	}
 	return syncDestination(s.root)

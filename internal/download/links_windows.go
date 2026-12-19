@@ -26,50 +26,59 @@ func mkdirPrivate(_ *os.Root, dir string) error {
 	return windows.CreateDirectory(p, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd})
 }
 
-func trustedPath(path string, info os.FileInfo, private bool) bool {
+func checkPath(path string, info os.FileInfo, private bool) error {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-	return err == nil && trustedACL(sd, info, private)
+	if err != nil {
+		return pathError(err)
+	}
+	return checkACL(sd, info, private)
 }
 
-func trustedACL(sd *windows.SECURITY_DESCRIPTOR, info os.FileInfo, private bool) bool {
+func checkACL(sd *windows.SECURITY_DESCRIPTOR, info os.FileInfo, private bool) error {
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	if !ok || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return false
+		return ErrName
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return false
+		return ErrDisk
 	}
 	trusted := func(s *windows.SID) bool {
 		return s.Equals(user.User.Sid) || s.IsWellKnown(windows.WinLocalSystemSid) || s.IsWellKnown(windows.WinBuiltinAdministratorsSid)
 	}
 	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !trusted(owner) {
-		return false
+	if err != nil {
+		return ErrDisk
+	}
+	if owner == nil || !trusted(owner) {
+		return ErrName
 	}
 	dacl, _, err := sd.DACL()
-	if err != nil || dacl == nil {
-		return false
+	if err != nil {
+		return ErrDisk
+	}
+	if dacl == nil {
+		return ErrName
 	}
 	const deleteChild = 0x40
 	const writes = windows.GENERIC_ALL | windows.GENERIC_WRITE | windows.WRITE_DAC | windows.WRITE_OWNER | windows.DELETE | windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | windows.FILE_WRITE_ATTRIBUTES | windows.FILE_WRITE_EA | deleteChild
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if windows.GetAce(dacl, i, &ace) != nil {
-			return false
+			return ErrDisk
 		}
 		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE || ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
 		}
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			return false
+			return ErrName
 		}
 		who := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		if (private || ace.Mask&writes != 0) && !trusted(who) && !who.IsWellKnown(windows.WinCreatorOwnerRightsSid) {
-			return false
+			return ErrName
 		}
 	}
-	return true
+	return nil
 }
 
 // Windows does not expose directory fsync. Reconcile process interruption by file identity.
@@ -96,15 +105,24 @@ func (s *storage) privateFile(name string) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || !trustedACL(sd, info, true) || !singleLink(f, info) {
+	if !info.Mode().IsRegular() {
+		return ErrName
+	}
+	if err := checkACL(sd, info, true); err != nil {
+		return err
+	}
+	return checkLinks(f, info)
+}
+
+func checkLinks(f *os.File, _ os.FileInfo) error {
+	var info windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info) != nil {
+		return ErrDisk
+	}
+	if info.NumberOfLinks != 1 {
 		return ErrName
 	}
 	return nil
-}
-
-func singleLink(f *os.File, _ os.FileInfo) bool {
-	var info windows.ByHandleFileInformation
-	return windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info) == nil && info.NumberOfLinks == 1
 }
 func lockFile(f *os.File) error {
 	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})

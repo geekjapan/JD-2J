@@ -18,6 +18,12 @@ __pycache__/
 .jd2j/
 /jd2j
 /jd2j.exe
+/desktop
+/desktop.exe
+/daemon
+/daemon.exe
+/frontend/desktop/desktop
+/frontend/desktop/desktop.exe
 /upstream/metadata/*.tsv
 /upstream/metadata/*.jsonl
 /upstream/metadata/*.xml

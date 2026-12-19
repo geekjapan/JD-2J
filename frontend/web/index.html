@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>JD-2J ダウンロード</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg aria-hidden="true" width="0" height="0" class="icons" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <rect width="32" height="32" rx="9" fill="#ff8059" stroke="none"/>
+      <path d="M16 7v12m-6-6 6 6 6-6M8 22v2h16v-2" stroke="#182331" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </symbol>
+    <symbol id="inbox" viewBox="0 0 24 24"><path d="M12 3v11m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 6-6"/></symbol>
+    <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h5m4 0h9M3 17h10m4 0h4"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+    <symbol id="history" viewBox="0 0 24 24"><path d="M4 7v5h5M4 12a8.5 8.5 0 1 1 2 6M12 7v5l3 2"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4"/></symbol>
+    <symbol id="plug" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></symbol>
+  </svg>
+  <a href="#main" class="skip" hidden>本文へ</a>
+  <div id="notice" role="status" aria-live="polite"></div>
+  <div id="error" role="alert"></div>
+  <main id="pairing" aria-labelledby="welcome">
+    <section class="intro">
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>JD-2J</div>
+      <h1 id="welcome">ダウンロードを管理</h1>
+      <p>デーモンが動作している端末で接続を承認します。ファイルはその端末に保存されます。</p>
+      <button class="primary" id="connect" type="button">接続をリクエスト</button>
+      <div id="challenge" hidden>
+        <p id="pair-help">デーモンの端末に次のコマンドを入力してください。</p>
+        <code id="grant" tabindex="0"></code>
+        <p id="pair-roles">有効時間は2分間です。閲覧だけなら最後を <code>reader</code> に変更してください。設定を変更する場合は <code>admin</code> を使います。</p>
+        <div id="pair-status" class="dot" role="status">承認待ち</div>
+        <button id="withdraw" type="button">接続申請を取り消す</button>
+      </div>
+      <small>表示元 <span id="address"></span></small>
+    </section>
+  </main>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>JD-2J</div>
+      <nav aria-label="メイン">
+        <button data-page="queue" aria-current="page"><svg aria-hidden="true"><use href="#inbox"/></svg>キュー<span id="count"></span></button>
+        <button data-page="done"><svg aria-hidden="true"><use href="#check"/></svg>完了<span id="finished"></span></button>
+        <button data-page="plugins"><svg aria-hidden="true"><use href="#plug"/></svg>プラグイン</button>
+        <button data-page="settings" hidden><svg aria-hidden="true"><use href="#adjust"/></svg>設定</button>
+        <button data-page="history" hidden><svg aria-hidden="true"><use href="#history"/></svg>操作ログ</button>
+      </nav>
+      <div class="profile">
+        <span id="connection" class="dot">接続中</span>
+        <span id="identity"></span>
+        <button id="leave" type="button">接続を終了</button>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <p id="revoke" role="alert" hidden></p>
+      <header>
+        <div><span class="eyebrow">JD-2J / TRANSFERS</span><h1 id="title">ダウンロードキュー</h1></div>
+        <button id="add" class="primary" aria-controls="composer" aria-expanded="false">＋ リンクを追加</button>
+      </header>
+      <form id="composer" class="card" hidden autocomplete="off">
+        <h2>新しいダウンロード</h2>
+        <label>リンク先（入力内容は非表示）<input name="url" type="password" autocomplete="off" inputmode="url" maxlength="8192" placeholder="https://example.com/file.zip" required spellcheck="false"></label>
+        <label>リンクの処理<select name="plugin"><option value="">直接ダウンロード</option></select></label>
+        <label id="use-site" hidden>取得先のアカウント参照<select name="site"></select></label>
+        <label>保存するファイル名 <input name="name" maxlength="240" placeholder="file.zip" required spellcheck="false"></label>
+        <label>SHA-256（任意）<input name="sha256" pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false" placeholder="64桁のハッシュ"></label>
+        <div class="actions"><button type="button" id="dismiss">閉じる</button><button class="primary" type="submit">キューに追加</button></div>
+      </form>
+      <section id="transfers" aria-label="転送一覧">
+        <div id="totals"></div>
+        <div class="empty" id="empty">
+          <svg aria-hidden="true" class="illustration" viewBox="0 0 148 118">
+            <circle cx="74" cy="58" r="56" fill="#ecefeb" stroke="none"/>
+            <path d="M36 50V29a6 6 0 0 1 6-6h33l15 15v35" fill="#fff" stroke-width="2.4"/>
+            <path d="M75 23v16h15M46 36h18M46 45h12"/>
+            <path d="M25 66h28l9 10h24l9-10h28v28H25z" fill="#fff" stroke-width="2.4"/>
+            <path d="M25 66l9-13h18M123 66l-9-13h-13M74 47v21m-9-9 9 9 9-9" stroke-width="3"/>
+            <circle cx="108" cy="28" r="10" fill="#ff8059" stroke="none"/>
+            <path d="M108 23v10m-5-5h10"/>
+          </svg>
+          <h2 id="empty-title">キューは空です</h2>
+          <p id="empty-text">リンクを追加すると、ここで進捗を確認できます。</p>
+        </div>
+        <ul id="jobs"></ul>
+      </section>
+      <section id="plugins" hidden>
+        <p>許可した配信元の /item/識別子 を /file/識別子 に変換します。リンク追加時に選択してください。files.example は試行専用です。</p>
+        <div id="plugin-list"></div>
+      </section>
+      <section id="settings" hidden>
+        <form id="defaults" class="card">
+          <h2>新規ダウンロード</h2>
+          <label>分割数（1〜16）<input type="number" name="parts" required min="1" max="16"></label>
+          <label>優先度（−10〜10）<input type="number" name="priority" required min="-10" max="10"></label>
+          <label class="check"><input type="checkbox" name="notify">完了と失敗を画面に通知する</label>
+          <button class="primary">設定を保存</button>
+        </form>
+        <div class="card">
+          <h2>操作アカウント</h2>
+          <p>デーモンの承認コマンドで、権限の代わりに登録名を指定できます。変更や削除時にはその接続を終了します。</p>
+          <form id="account" autocomplete="off">
+            <label>登録名（半角英小文字で始める）<input name="account" required pattern="[a-z][a-z0-9_\-]{0,23}" maxlength="24" placeholder="reader01"></label>
+            <label>権限<select name="role"><option value="reader">閲覧</option><option value="operator">操作</option></select></label>
+            <button class="primary">追加・変更</button>
+          </form>
+          <ul id="accounts"></ul>
+        </div>
+        <div class="card">
+          <h2>取得先のアカウント参照</h2>
+          <p>有効な example-hoster に登録名を結び付けます。パスワードや実名を入力しないでください。認証情報の送信やログインは行いません。</p>
+          <form id="site" autocomplete="off">
+            <label>参照名（半角英小文字で始める）<input name="alias" required pattern="[a-z][a-z0-9_\-]{0,23}" maxlength="24" placeholder="library"></label>
+            <button class="primary">参照を追加</button>
+          </form>
+          <ul id="sites"></ul>
+        </div>
+      </section>
+      <section id="history" hidden>
+        <p>デーモン起動後の認可・操作記録を最新100件まで表示します。</p>
+        <button id="refresh" type="button">更新</button>
+        <ol id="log"></ol>
+      </section>
+    </main>
+  </div>
+  <template id="job">
+    <li class="card job">
+      <svg aria-hidden="true"><use href="#file"/></svg>
+      <div class="details"><strong dir="auto"></strong><small></small>
+        <progress max="100"></progress>
+      </div>
+      <div class="controls"><button class="change"></button><button class="cancel">中止</button></div>
+    </li>
+  </template>
+</body>
+</html>

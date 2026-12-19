@@ -19,6 +19,7 @@ import (
 
 const usage = `jd2j <command> [options] [argument]
 
+  remote ORIGIN    pair with the daemon and read commands from stdin
   get URL      enqueue and transfer
   add URL      enqueue only
   run [ID]     download a job or a snapshot of all queued jobs
@@ -39,6 +40,12 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return nil
 	}
 	action := args[0]
+	if action == "remote" {
+		if len(args) != 2 {
+			return errors.New("expected daemon origin")
+		}
+		return remote(ctx, args[1], os.Stdin, w)
+	}
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("dir", ".", "private download directory")
@@ -139,12 +146,10 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	}
 	ready := func() error { return emit(map[string]string{"state": "ready"}, nil) }
 	if batch {
-		stop := context.AfterFunc(ctx, func() { os.Stdin.Close() })
-		defer stop()
 		return batches(ctx, db, os.Stdin, w, ready)
 	}
 	if watch {
-		err = db.Watch(ctx, ready)
+		err = db.Watch(ctx, func(context.Context) error { return ready() }, nil)
 		if errors.Is(err, context.Canceled) {
 			return nil
 		}
@@ -160,12 +165,30 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	return errors.Join(err, output)
 }
 
+// Closing inherited stdin need not interrupt a blocking read. Only the scanner can outlive cancellation.
+func readCommand(ctx context.Context, scanner *bufio.Scanner) (bool, error) {
+	scanned := make(chan bool, 1)
+	go func() { scanned <- scanner.Scan() }()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case ok := <-scanned:
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return ok, scanner.Err()
+	}
+}
+
 func batches(ctx context.Context, db *download.Engine, r io.Reader, w io.Writer, ready func() error) error {
 	if err := ready(); err != nil {
 		return err
 	}
 	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
+	for {
+		if ok, err := readCommand(ctx, scanner); !ok {
+			return err
+		}
 		if scanner.Text() != "run" {
 			return errors.New("expected run")
 		}
@@ -177,7 +200,6 @@ func batches(ctx context.Context, db *download.Engine, r io.Reader, w io.Writer,
 			return err
 		}
 	}
-	return scanner.Err()
 }
 
 func main() {

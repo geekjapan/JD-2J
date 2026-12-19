@@ -1,0 +1,499 @@
+"""Drive the real CLI, an isolated browser and the platform WebView on one REST contract."""
+
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from native import DIGEST, Origin, Runner, TOTAL, require
+
+ROOT = Path(__file__).resolve().parents[2]
+DESKTOP = ROOT / 'frontend/desktop'
+WINDOWS = sys.platform == 'win32'
+MAC = sys.platform == 'darwin'
+
+
+class Fixture(Origin):
+    def do_GET(self):
+        if self.path == '/file/alpha':
+            with self.server.lock:
+                self.server.events.append((self.path, 0, 4, time.monotonic()))
+            self.send_response(200)
+            self.send_header('Content-Length', '5')
+            self.end_headers()
+            self.wfile.write(b'alias')
+            return
+        if self.path not in ('/busy?signed=PRIVATE', '/pause?signed=PRIVATE'):
+            self.send_error(404)
+            return
+        self.path = self.path.split('?')[0]
+        super().do_GET()
+
+
+def eventually(condition, message, seconds=25):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return
+        time.sleep(0.12)
+    raise RuntimeError(message)
+
+
+def wait_for_cleanup(folder):
+    # The verified hard link is visible before the queue commit and stage removal.
+    eventually(lambda: not any((folder / '.jd2j').glob('*.part*')), 'stale stage after publication')
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(6)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(10)
+
+
+class Pipe:
+    def __init__(self, proc):
+        self.queue = queue.Queue()
+        self.proc = proc
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            self.queue.put(line.strip())
+        self.queue.put(None)
+
+    def line(self):
+        line = self.queue.get(timeout=45)
+        require(line is not None, 'early exit')
+        require('PRIVATE' not in line and '"token"' not in line, 'sensitive field returned')
+        return line
+
+    def send(self, command):
+        self.proc.stdin.write(command + '\n')
+        self.proc.stdin.flush()
+
+    def command(self, command):
+        self.send(command)
+        return json.loads(self.line())
+
+    def grant(self, code):
+        require(re.fullmatch('[A-Z2-7]{10}', code), 'unexpected challenge')
+        self.send('grant ' + code + ' admin')
+        require(self.line() == 'ok', 'grant rejected')
+
+
+@contextmanager
+def channel(args, folder, env):
+    proc = subprocess.Popen(
+        args,
+        cwd=folder,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+    )
+    try:
+        yield Pipe(proc)
+    finally:
+        terminate(proc)
+        proc.stdin.close()
+        proc.stdout.close()
+
+
+def check_cli(cli, url, daemon, folder, runner):
+    with channel([cli, 'remote', url], folder, runner.env) as peer:
+        daemon.grant(json.loads(peer.line())['code'])
+        require(json.loads(peer.line()) == {'role': 'admin'}, 'no role')
+        require(peer.command('list') == [], 'expected empty queue')
+        peer.command('settings {"parts":1,"priority":4,"notify":true}')
+        require(
+            peer.command('settings')['settings']['priority'] == 4,
+            'settings not applied',
+        )
+        peer.command('plugin {"id":"example-crawler","enabled":true}')
+        require(peer.command('preview example-crawler')['links'] == 1, 'preview')
+        peer.command('account {"name":"testreader","role":"reader"}')
+        require(peer.command('admin')['accounts'] == {'testreader': 'reader'}, 'account')
+
+        def add(name, endpoint):
+            return peer.command(
+                'add '
+                + json.dumps(
+                    dict(
+                        name=name,
+                        url=runner.origin + endpoint + '?signed=PRIVATE',
+                        sha256=DIGEST,
+                    )
+                )
+            )
+
+        job = add('check.bin', '/pause')
+        require(
+            job['priority'] == 4 and runner.server.blocked.wait(20),
+            'did not reach pause checkpoint',
+        )
+        current = peer.command('next')['jobs'][0]
+        require(current['id'] == job['id'] and 0 < current['received'] < TOTAL, 'progress')
+        peer.command('pause ' + job['id'])
+        eventually(lambda: peer.command('list')[0]['state'] == 'paused', 'pause')
+        runner.server.release.set()
+        peer.command('resume ' + job['id'])
+        eventually(lambda: peer.command('list')[0]['state'] == 'complete', 'resume')
+        wait_for_cleanup(folder)
+        runner.check(folder, 'check.bin')
+        peer.command('plugin ' + json.dumps(dict(id='example-hoster', origin=runner.origin, enabled=True)))
+        peer.command('site {"name":"library","plugin":"example-hoster"}')
+        peer.command(
+            'add '
+            + json.dumps(
+                dict(
+                    url=runner.origin + '/item/alpha',
+                    name='alias.bin',
+                    plugin='example-hoster',
+                    site='library',
+                )
+            )
+        )
+
+        def plan_done():
+            current = peer.command('list')[1]
+            require(current['state'] != 'failed', 'plugin transfer failed')
+            return current['state'] == 'complete'
+
+        eventually(plan_done, 'plugin transfer')
+        peer.command('site {"name":"library","plugin":"remove"}')
+        require(peer.command('settings')['sites'] == {}, 'site removal')
+        add('background.bin', '/busy')
+        eventually(lambda: peer.command('next')['jobs'][2]['received'] > 0, 'background task')
+        peer.send('quit')
+        require(peer.proc.wait(timeout=10) == 0, 'CLI exit')
+
+
+def chrome():
+    names = ['google-chrome', 'chromium', 'chrome', 'chromium-browser']
+    if MAC:
+        names.append('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+    if WINDOWS:
+        for key in ('PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            if key in os.environ:
+                names.append(str(Path(os.environ[key]) / 'Google/Chrome/Application/chrome.exe'))
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return path
+    raise RuntimeError('install Google Chrome or Chromium for the browser test')
+
+
+def processes():
+    if WINDOWS:
+        code = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize) $($_.Name)" }'
+        args = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', code]
+    else:
+        args = ['/bin/ps', '-axo', 'pid=,ppid=,rss=,comm=']
+    table = {}
+    for line in subprocess.check_output(args, timeout=30).decode(errors='replace').splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and all(f.isdigit() for f in fields[:3]):
+            pid, parent, rss = map(int, fields[:3])
+            table[pid] = (
+                parent,
+                rss * (1 if WINDOWS else 1024),
+                Path(fields[3]).name.lower(),
+            )
+    return table
+
+
+def measure(before, server, window):
+    table = processes()
+    members = {window, server}
+    if MAC:
+        members.update(
+            pid
+            for pid, (_, _, name) in table.items()
+            if pid not in before and name.startswith('com.apple.webkit.')
+        )
+    while True:
+        added = {pid for pid, (parent, _, _) in table.items() if parent in members} - members
+        if not added:
+            break
+        members.update(added)
+    helpers = members - {window, server}
+    names = [table[pid][2] for pid in helpers]
+    require(
+        any('webkit' in name or 'webview' in name for name in names),
+        'WebView process unaccounted for',
+    )
+    core = table[server][1]
+    app = table[window][1]
+    children = sum(table[pid][1] for pid in helpers)
+    require(min(core, app, children) > 0, 'missing process memory')
+    return dict(
+        core=core,
+        window=app,
+        helpers=children,
+        helper_count=len(helpers),
+        rss=core + app + children,
+    )
+
+
+def window(mode, binary, url, daemon, folder, runner, profile, start, before):
+    env = os.environ.copy()
+    if mode == 'browser':
+        args = [
+            chrome(),
+            '--headless=new',
+            '--no-first-run',
+            '--no-default-browser-check',
+            '--disable-background-networking',
+            '--disable-sync',
+            '--disable-component-update',
+            '--disable-extensions',
+            '--disable-default-apps',
+            '--window-size=390,844',
+            '--user-data-dir=' + str(profile),
+            url,
+        ]
+    else:
+        env.update(
+            JD2J_TEST_MODE=mode,
+            JD2J_TEST_ORIGIN=runner.origin,
+            JD2J_TEST_DIGEST=DIGEST,
+            WEBVIEW2_USER_DATA_FOLDER=str(profile),
+            XDG_DATA_HOME=str(profile / 'data'),
+            XDG_CACHE_HOME=str(profile / 'cache'),
+        )
+        args = [binary, url]
+    launch = time.perf_counter()
+    proc = subprocess.Popen(
+        args,
+        env=env,
+        cwd=folder,
+        stdout=subprocess.DEVNULL if mode == 'browser' else subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    try:
+        feedback = daemon if mode == 'browser' else Pipe(proc)
+        first = feedback.line()
+        ready = time.perf_counter()
+        require(
+            first == 'ready' and proc.poll() is None,
+            'no visible login page, stage ' + (first if first.startswith('failed-') else 'startup'),
+        )
+        if mode == 'bench':
+            time.sleep(2)
+            record = measure(before, daemon.proc.pid, proc.pid)
+            record.update(
+                start_ms=round(1000 * (ready - start), 3),
+                window_ms=round(1000 * (ready - launch), 3),
+            )
+            return record
+        challenge = feedback.line()
+        require(
+            challenge.startswith('pair-'),
+            challenge if challenge.startswith('failed-') else 'no pairing request',
+        )
+        daemon.grant(challenge[5:])
+        final = 'close' if mode == 'desktop' else 'detached'
+        for expected in ('configured', 'paused', 'mapped', 'transferring', final):
+            try:
+                actual = feedback.line()
+            except queue.Empty:
+                with runner.server.lock:
+                    count = sum(path == '/busy' for path, *_ in runner.server.events)
+                raise RuntimeError(f'{mode} timeout waiting for {expected} (background requests {count})') from None
+            detail = actual if actual.startswith('failed-') else 'unexpected signal'
+            require(actual == expected, mode + ' expected ' + expected + ', ' + detail)
+            print('interface-step', mode, expected, flush=True)
+            if expected == 'paused':
+                require(runner.server.blocked.is_set(), 'origin not at checkpoint')
+                runner.server.release.set()
+        if mode == 'desktop':
+            require(proc.wait(timeout=15) == 0, 'window close handler failed')
+            daemon.send('revoke ' + challenge[5:])
+            require(daemon.line() in ('ok', 'refused'), 'session cleanup')
+            print('interface-close connected desktop', flush=True)
+        else:
+            require(proc.poll() is None, 'early browser exit')
+            daemon.send('revoke ' + challenge[5:])
+            require(daemon.line() == 'refused', 'session survived explicit logout')
+    finally:
+        terminate(proc)
+        if proc.stdout:
+            proc.stdout.close()
+
+
+def trial(mode, folder, runner, binaries, profile):
+    server = runner.server
+    server.events.clear()
+    server.blocked.clear()
+    server.release.clear()
+    server.cancelled.clear()
+    args = [binaries['probe'], folder, runner.origin, DIGEST, mode]
+    before = processes() if mode == 'bench' else {}
+    launch = time.perf_counter()
+    try:
+        with channel(args, folder, runner.env) as daemon:
+            url = daemon.line()
+            require(re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', url), 'listener not ready')
+            result = None
+            if mode == 'cli':
+                check_cli(binaries['cli'], url, daemon, folder, runner)
+            else:
+                result = window(
+                    mode,
+                    binaries['window'],
+                    url,
+                    daemon,
+                    folder,
+                    runner,
+                    profile,
+                    launch,
+                    before,
+                )
+            if mode != 'bench':
+                require(
+                    not (folder / 'background.bin').exists() and daemon.proc.poll() is None,
+                    'background transfer gate',
+                )
+                server.cancelled.set()
+                eventually(
+                    lambda: (folder / 'background.bin').exists(),
+                    'transfer stopped when client exited',
+                    40,
+                )
+                wait_for_cleanup(folder)
+                jobs = runner.call(folder, 'list')
+                require(
+                    len(jobs) == 3
+                    and sorted(job['name'] for job in jobs) == ['alias.bin', 'background.bin', 'check.bin']
+                    and all(job['state'] == 'complete' for job in jobs)
+                    and daemon.proc.poll() is None,
+                    'client exit left unfinished work',
+                )
+                print('interface-finalized', mode, 'complete=3 pending=0', flush=True)
+                runner.check(folder, 'check.bin')
+                runner.check(folder, 'background.bin')
+                require(
+                    (folder / 'alias.bin').read_bytes() == b'alias'
+                    and sum(path == '/file/alpha' for path, *_ in server.events) == 1,
+                    'plugin plan did not resolve exactly once',
+                )
+                require(
+                    sum(path == '/pause' and offset == 0 for path, offset, _, _ in server.events) == 1,
+                    'restarted at zero',
+                )
+            daemon.send('stop')
+            require(daemon.proc.wait(timeout=15) == 0, 'daemon exit')
+            return result
+    finally:
+        server.release.set()
+        server.cancelled.set()
+
+
+def build(folder):
+    files = {
+        name: folder / (name + ('.exe' if WINDOWS else ''))
+        for name in ('cli', 'desktop', 'probe', 'daemon', 'window')
+    }
+    os.environ.update(GOWORK='off', CGO_ENABLED='0')
+    base = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false']
+    for name, path in [
+        ('cli', './cmd/jd2j'),
+        ('daemon', './cmd/daemon'),
+        ('probe', './tests/ui'),
+    ]:
+        tags = ['-tags', 'interface_probe'] if name == 'probe' else []
+        subprocess.run([*base, *tags, '-o', files[name], path], check=True, cwd=ROOT)
+    tags = 'production,release' + (',gtk3' if sys.platform == 'linux' else '')
+    ld = '-s -w' + (' -H windowsgui' if WINDOWS else '')
+    env = dict(os.environ, CGO_ENABLED='0' if WINDOWS else '1')
+    for args in [
+        ['go', 'mod', 'download'],
+        ['go', 'mod', 'verify'],
+        ['go', 'vet', '-mod=readonly', '-tags', tags, './...'],
+        ['go', 'test', '-v', '-count=1', '-mod=readonly', '-tags', tags, './...'],
+        [*base, '-tags', tags, '-ldflags', ld, '-o', files['desktop'], '.'],
+        [*base, '-tags', tags + ',interface_probe', '-ldflags', ld, '-o', files['window'], '.'],
+        ['git', 'diff', '--exit-code', '--', 'go.mod', 'go.sum'],
+    ]:
+        subprocess.run(args, check=True, cwd=DESKTOP, env=env)
+    return files
+
+
+def main():
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server,
+    ):
+        root = Path(tmp)
+        binaries = build(root)
+        server.events = []
+        server.lock = threading.Lock()
+        server.blocked = threading.Event()
+        server.release = threading.Event()
+        server.cancelled = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            runner = Runner(binaries['cli'], root, server)
+            prod = root / 'production'
+            prod.mkdir(mode=0o700)
+            with channel([binaries['daemon'], '-dir', prod], prod, runner.env) as daemon:
+                require(
+                    daemon.line().startswith('http://127.0.0.1:'),
+                    'production daemon failed',
+                )
+                daemon.send('stop')
+                require(daemon.proc.wait(timeout=15) == 0, 'production daemon shutdown')
+            for mode in ['cli', 'browser', 'desktop']:
+                print('testing', mode, flush=True)
+                folder = root / ('transfers-' + mode)
+                folder.mkdir(mode=0o700)
+                trial(mode, folder, runner, binaries, root / (mode + '-profile'))
+                print(
+                    'interface-pass',
+                    mode,
+                    'pause resume digest background preferences plugin account audit',
+                    flush=True,
+                )
+            result = dict(
+                os=platform.system(),
+                version=platform.release(),
+                arch=platform.machine(),
+                plugins=2,
+                cold=[],
+                warm=[],
+            )
+            for i in range(5):
+                folder = root / f'session-{i}'
+                folder.mkdir(mode=0o700)
+                profile = root / f'profile-{i}'
+                for mode in ('cold', 'warm'):
+                    record = trial('bench', folder, runner, binaries, profile)
+                    print('interface-sample', mode, i + 1, record, flush=True)
+                    result[mode].append(record)
+            print('ui-metrics ' + json.dumps(result, separators=(',', ':')), flush=True)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == '__main__':
+    main()

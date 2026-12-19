@@ -43,6 +43,195 @@ func (f *fullDisk) Sync() error {
 	return f.File.Sync()
 }
 
+func (f *fullDisk) ReadAt(p []byte, off int64) (int, error) {
+	if f.mode == "read" {
+		return 0, syscall.EIO
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func (f *fullDisk) Stat() (os.FileInfo, error) {
+	if f.mode == "stat" {
+		return nil, syscall.EIO
+	}
+	return f.File.Stat()
+}
+
+func TestReadFailureKeepsCheckpoint(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		serveRange(w, r, payload, `"one"`)
+	}))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "test"})
+	e.fault = func(phase string) error {
+		if phase == "after-checkpoint" {
+			return ErrDisk
+		}
+		return nil
+	}
+	if !errors.Is(e.Run(t.Context(), j.ID), ErrDisk) {
+		t.Fatal("missing initial checkpoint")
+	}
+	saved := state(t, e, j.ID, "failed").Received
+	if saved == 0 {
+		t.Fatal("empty checkpoint")
+	}
+	e.fault = nil
+	before := calls.Load()
+	for _, mode := range []string{"read", "stat"} {
+		e.wrapStage = func(f *os.File) stage { return &fullDisk{File: f, mode: mode} }
+		if _, err := e.Control(j.ID, "resume"); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Run(t.Context(), j.ID); !errors.Is(err, ErrDisk) {
+			t.Fatal(mode, err)
+		}
+		if state(t, e, j.ID, "failed").Received != saved || calls.Load() != before {
+			t.Fatal("checkpoint overwritten or new network request")
+		}
+	}
+	e.wrapStage = nil
+	if _, err := e.Control(j.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Run(t.Context(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dir, j.Name, payload)
+}
+
+func TestStageErrors(t *testing.T) {
+	for _, x := range []struct{ err, want error }{
+		{os.ErrNotExist, ErrIntegrity}, {pathError(os.ErrNotExist), ErrIntegrity},
+		{ErrName, ErrName}, {os.ErrPermission, ErrDisk}, {syscall.EIO, ErrDisk}, {pathError(syscall.EIO), ErrDisk},
+	} {
+		if got := stageError(x.err); got != x.want {
+			t.Errorf("stageError(%v) = %v, want %v", x.err, got, x.want)
+		}
+	}
+}
+
+func TestMissingStageRecovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{Jobs: 1})
+	j := add(t, e, Spec{URL: srv.URL, Name: "lost"})
+	e.fault = func(phase string) error {
+		if phase == "before-link" {
+			return ErrDisk
+		}
+		return nil
+	}
+	if !errors.Is(e.Run(t.Context(), j.ID), ErrDisk) {
+		t.Fatal("missing storage error")
+	}
+	state(t, e, j.ID, "publishing")
+	if err := e.root.Remove(stageName(j.ID)); err != nil {
+		t.Fatal(err)
+	}
+	e.fault = nil
+	watchNext(t, e, dir, srv)
+	state(t, e, j.ID, "failed")
+}
+
+func watchNext(t *testing.T, e *Engine, dir string, srv *httptest.Server) {
+	t.Helper()
+	other := add(t, e, Spec{URL: srv.URL, Name: "next"})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func(context.Context) error { return nil }, nil) }()
+	for {
+		select {
+		case err := <-done:
+			t.Fatal("a missing stage blocked unrelated work", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		job, err := e.Get(other.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.State == "complete" {
+			break
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	assertFile(t, dir, other.Name, []byte("ok"))
+}
+
+func TestMissingPin(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{Jobs: 1})
+	j := add(t, e, Spec{URL: srv.URL, Name: "lost", Priority: 10})
+	var hit, protected bool
+	e.fault = func(phase string) error {
+		if phase != "after-pin" || hit {
+			return nil
+		}
+		hit = true
+		err := e.root.Remove(stageName(j.ID) + ".verified")
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(32)) {
+			protected = true
+			return nil
+		}
+		return err
+	}
+	watchNext(t, e, dir, srv)
+	if !hit {
+		t.Fatal("missing verification point")
+	}
+	if protected {
+		assertFile(t, dir, j.Name, []byte("ok"))
+		return
+	}
+	if state(t, e, j.ID, "failed").Failure != ErrIntegrity.Error() {
+		t.Fatal("missing pin was not recorded as a verification failure")
+	}
+	absent(t, filepath.Join(dir, j.Name))
+	e.fault = nil
+	if _, err := e.Control(j.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Run(t.Context(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dir, j.Name, []byte("ok"))
+}
+
+func TestLateStorageFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "item"})
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	stopping := make(chan struct{})
+	e.fault = func(phase string) error {
+		if phase == "before-link" {
+			stop()
+			<-stopping
+			return ErrDisk
+		}
+		return nil
+	}
+	if err := e.Watch(ctx, func(context.Context) error { return nil }, func() { close(stopping) }); !errors.Is(err, ErrDisk) {
+		t.Fatal("lost finalization failure", err)
+	}
+	state(t, e, j.ID, "publishing")
+}
+
 func TestCheckpointFailures(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, payload, `"a"`) }))
 	defer srv.Close()
@@ -289,7 +478,7 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- e.Watch(ctx, func() error { return nil }) }()
+	go func() { done <- e.Watch(ctx, func(context.Context) error { return nil }, nil) }()
 	for calls.Load() < 5 && ctx.Err() == nil {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -303,6 +492,190 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	state(t, e, high.ID, "failed")
 	state(t, e, low.ID, "complete")
 	assertFile(t, dir, high.Name, []byte("older"))
+}
+
+func TestMonitorReadFailure(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := e.db.Exec("ALTER TABLE jobs RENAME TO unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	reported := make(chan error, 1)
+	go e.watch(ctx, "missing", cancel, func(err error) { reported <- err }, done)
+	if err := <-done; !errors.Is(err, ErrDisk) || !errors.Is(<-reported, ErrDisk) || ctx.Err() != context.Canceled {
+		t.Fatal("monitor lost a read failure", err)
+	}
+}
+
+func TestUnclaimedAtShutdown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected request")
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "unclaimed"})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn, err := e.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wait := e.db.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() { done <- e.runJob(ctx, j.ID, func(error) {}) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for e.db.Stats().WaitCount == wait {
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	conn.Close()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+	state(t, e, j.ID, "queued")
+}
+
+func TestDiskFailureDuringControl(t *testing.T) {
+	for _, action := range []string{"pause", "cancel"} {
+		for _, stage := range []string{"before-check", "after-write"} {
+			t.Run(action+"/"+stage, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					serveRange(w, r, payload, `"stable"`)
+				}))
+				defer srv.Close()
+				e := openTest(t, private(t), srv, Options{Jobs: 1})
+				j := add(t, e, Spec{URL: srv.URL, Name: "file", Parts: 2})
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				var hit atomic.Bool
+				e.fault = func(step string) error {
+					if step == stage && hit.CompareAndSwap(false, true) {
+						if _, err := e.Control(j.ID, action); err != nil {
+							t.Error(err)
+						}
+						return ErrDisk
+					}
+					return nil
+				}
+				if err := e.Watch(ctx, func(context.Context) error { return nil }, nil); !errors.Is(err, ErrDisk) {
+					t.Errorf("storage failure lost: %v", err)
+				}
+				state(t, e, j.ID, map[string]string{"pause": "paused", "cancel": "cancelled"}[action])
+			})
+		}
+	}
+}
+
+func TestWatchRefillAndShutdown(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) { watchShutdown(t, false) })
+	t.Run("disk_error", func(t *testing.T) { watchShutdown(t, true) })
+}
+
+func watchShutdown(t *testing.T, fatal bool) {
+	dir := private(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, "response")
+	}))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{Jobs: 2})
+	first := add(t, e, Spec{URL: srv.URL + "/first", Name: "first"})
+	paused := add(t, e, Spec{URL: srv.URL + "/resumed", Name: "resumed"})
+	if _, err := e.Control(paused.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	entered, hold, stopping := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	var publishes atomic.Int32
+	e.fault = func(phase string) error {
+		if phase == "before-link" {
+			switch publishes.Add(1) {
+			case 1:
+				close(entered)
+				<-hold
+			case 4:
+				// Keep the only connection busy until admission has stopped.
+				conn, err := e.db.Conn(ctx)
+				if err != nil {
+					t.Error(err)
+				} else {
+					go func() {
+						select {
+						case <-stopping:
+						case <-ctx.Done():
+						}
+						conn.Close()
+					}()
+				}
+				return ErrDisk
+			}
+		}
+		return nil
+	}
+	live, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		done <- e.Watch(live, func(context.Context) error { return nil }, func() { close(stopping) })
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first worker stalled")
+	}
+	later := add(t, e, Spec{URL: srv.URL + "/later", Name: "later"})
+	for _, j := range []Job{later, paused} {
+		if j.ID == paused.ID {
+			if _, err := e.Control(j.ID, "resume"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for {
+			job, err := e.Get(j.ID)
+			if err != nil || ctx.Err() != nil {
+				t.Fatal("spare worker did not make progress", err)
+			}
+			if job.State == "complete" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	state(t, e, first.ID, "publishing")
+	if calls.Load() != 3 || publishes.Load() != 3 {
+		t.Fatal("work repeated")
+	}
+	want := context.Canceled
+	if fatal {
+		want = ErrDisk
+		add(t, e, Spec{URL: srv.URL + "/error", Name: "error"})
+	} else {
+		stop()
+	}
+	select {
+	case <-stopping:
+	case <-ctx.Done():
+		t.Fatal("shutdown waited for worker before stopping listener")
+	}
+	if err := e.Run(ctx, ""); !errors.Is(err, ErrBusy) {
+		t.Fatal("released worker lock before final write", err)
+	}
+	release()
+	if err := <-done; !errors.Is(err, want) {
+		t.Fatal(err)
+	}
 }
 
 func TestPinCleanup(t *testing.T) {

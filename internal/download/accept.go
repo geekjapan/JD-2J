@@ -120,8 +120,14 @@ func (e *Engine) Reserve(principal, key string, x Intent) error {
 	if err != nil {
 		return err
 	}
+	return reserve(e.db, principal, key, data)
+}
+
+func reserve(db interface {
+	QueryRow(string, ...any) *sql.Row
+}, principal, key string, data []byte) error {
 	var stored []byte
-	err = e.db.QueryRow(`INSERT INTO operations(principal,ticket,id,intent,state)
+	err := db.QueryRow(`INSERT INTO operations(principal,ticket,id,intent,state)
  VALUES(?,?,?,?,'reserved') ON CONFLICT(principal,ticket) DO UPDATE SET ticket=excluded.ticket
  RETURNING intent`, principal, api.Sum([]byte(key)), rand.Text(), data).Scan(&stored)
 	if err != nil {
@@ -134,6 +140,10 @@ func (e *Engine) Reserve(principal, key string, x Intent) error {
 }
 
 func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
+	return e.accept(principal, key, x, 0, false)
+}
+
+func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNow bool) (Receipt, error) {
 	data, err := e.approval(principal, key, x)
 	if err != nil {
 		return Receipt{}, err
@@ -144,6 +154,11 @@ func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
 		return Receipt{}, ErrDisk
 	}
 	defer tx.Rollback()
+	if reserveNow {
+		if err := reserve(tx, principal, key, data); err != nil {
+			return Receipt{}, err
+		}
+	}
 	r, err := tx.Exec(`UPDATE operations SET state='accepted'
  WHERE principal=? AND ticket=? AND intent=? AND state='reserved'`, principal, ticket, data)
 	if err != nil {
@@ -170,6 +185,7 @@ func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
 	}
 	if changed == 1 && x.Plan != nil {
 		spec := specFor(x.Plan)
+		spec.Priority = priority
 		if err = e.free(spec.Name); err != nil {
 			return Receipt{}, err
 		}
@@ -187,8 +203,11 @@ func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
 func (t *transfer) authorize() (time.Time, error) {
 	var data []byte
 	var principal string
-	if t.db.QueryRow("SELECT principal,intent FROM operations WHERE id=? AND state='accepted'", t.job.ID).Scan(&principal, &data) != nil {
-		return time.Time{}, api.Denied
+	if err := t.db.QueryRow("SELECT principal,intent FROM operations WHERE id=? AND state='accepted'", t.job.ID).Scan(&principal, &data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, api.Denied
+		}
+		return time.Time{}, ErrDisk
 	}
 	x, err := api.Decode[Intent](data)
 	if err != nil || x.Plan == nil {

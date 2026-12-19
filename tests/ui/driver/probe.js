@@ -1,0 +1,196 @@
+"use strict";
+const find = selector => document.querySelector(selector);
+const id = name => document.getElementById(name);
+async function signal(event) {
+  const res = await fetch("/probe/" + event, {credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(8000)});
+  check(res.status===204);
+}
+let stage = "start";
+function check(value) {
+  if (!value) throw new Error(stage);
+}
+async function until(label, condition) {
+  stage = label;
+  if (condition()) return;
+  await new Promise((resolve,reject) => {
+    const finish = ok => {
+      observer.disconnect();
+      clearTimeout(timer);
+      if (ok) resolve();
+      else reject(new Error(label));
+    };
+    const observer = new MutationObserver(() => {
+      if (condition()) finish(true);
+      else if (!["busy","leave"].includes(label) && id("error").textContent) finish(false);
+    });
+    const timer = setTimeout(()=>finish(false),25000);
+    observer.observe(document.body,{subtree:true,childList:true,attributes:true});
+  });
+}
+function click(element) {
+  check(element && !element.disabled && element.getAttribute("aria-disabled")!=="true" && element.getClientRects().length);
+  element.focus();
+  if (document.activeElement!==element) stage="focus-"+stage;
+  check(document.activeElement===element);
+  element.click();
+}
+async function page(name) {
+  stage="page-"+name;
+  click(find('[data-page="'+name+'"]'));
+  await until("navigate-"+name,()=>document.activeElement===id("main") && find('[aria-current="page"]').dataset.page===name);
+}
+function add(path,name) {
+  click(id("add"));
+  const form = id("composer");
+  check(document.activeElement===form.elements.url && form.elements.url.type==="password");
+  form.elements.url.value=config.origin+path+"?signed=PRIVATE";
+  form.elements.name.value=name;
+  form.elements.sha256.value=config.digest;
+  click(form.querySelector(".primary"));
+}
+async function run() {
+  check(id("address").textContent===location.origin);
+  check(id("connect").offsetWidth && getComputedStyle(id("workspace")).display==="none");
+  check(document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+  await signal("ready");
+  if (config.mode==="bench") return;
+  stage="labels";
+  if (config.mode==="browser") check(document.documentElement.clientWidth<=500);
+  check(document.documentElement.lang==="ja" && id("notice").getAttribute("role")==="status");
+  check(id("error").getAttribute("role")==="alert");
+  for (const field of document.querySelectorAll("input,select")) check(field.labels.length);
+  for (const b of document.querySelectorAll("button")) check(b.textContent.trim()||b.hasAttribute("aria-label"));
+  stage="abandon";
+  const fetchAPI = window.fetch;
+  window.fetch = (url,options) => ["/v1/session","/v1/leave"].includes(url) ?
+    Promise.resolve(new Response("{}",{status:503})) : fetchAPI(url,options);
+  click(id("connect"));
+  await until("withdraw",()=>id("grant").textContent.startsWith("revoke ") && !id("connect").hasAttribute("aria-disabled"));
+  check(document.activeElement===id("grant") && id("pair-roles").hidden);
+  window.fetch = fetchAPI;
+  click(id("withdraw"));
+  await until("released",()=>!id("connect").hidden && !id("grant").textContent);
+  let interrupted = false;
+  window.fetch = async (url,options) => {
+    const res = await fetchAPI(url,options);
+    if (url==="/v1/session" && res.ok && !interrupted && (await res.clone().json()).role) {
+      interrupted = true;
+      throw new TypeError("interrupted");
+    }
+    return res;
+  };
+  stage="connect";
+  click(id("connect"));
+  await until("challenge",()=>id("grant").textContent.length);
+  const code=id("grant").textContent.split(" ")[1];
+  check(/^[A-Z2-7]{10}$/.test(code));
+  await signal("pair-"+code);
+  await until("login",()=>id("identity").textContent==="管理者" && id("plugin-list").children.length===2);
+  check(interrupted);
+  window.fetch = fetchAPI;
+  await page("settings");
+  const settings=id("defaults");
+  await until("settings",()=>settings.elements.parts.value==="1" && !find('[data-page="settings"]').hasAttribute("aria-disabled"));
+  settings.elements.priority.value="4";
+  click(settings.querySelector(".primary"));
+  await until("save",()=>id("notice").textContent.includes("適用"));
+  const accounts=id("account");
+  accounts.elements.account.value="testreader";
+  click(accounts.querySelector(".primary"));
+  await until("account",()=>id("accounts").textContent.includes("testreader"));
+  await page("plugins");
+  const plugin='[data-plugin="example-crawler"]';
+  const alias='[data-plugin="example-hoster"]';
+  click(find(plugin+" button"));
+  const editing=find(alias+" input");
+  editing.value=config.origin;
+  editing.focus();
+  await until("enable",()=>find(plugin+" .primary"));
+  check(document.activeElement===editing && find(alias+" input").value===config.origin);
+  click(find(plugin+" .primary"));
+  await until("preview",()=>id("notice").textContent.includes("example.bin"));
+  click(find(alias+" button"));
+  await until("enable-hoster",()=>find(alias+" .primary"));
+  check(document.activeElement===find(alias+" button"));
+  await page("settings");
+  const site=id("site");
+  site.elements.alias.value="library";
+  click(site.querySelector(".primary"));
+  await until("site",()=>id("sites").textContent.includes("library"));
+  await page("history");
+  await until("audit",()=>id("log").textContent.includes("動作確認"));
+  check(!document.body.textContent.includes(code));
+  await signal("configured");
+  await page("queue");
+  add("/pause","check.bin");
+  await until("add-reply",()=>id("composer").hidden);
+  const row=()=>find("#jobs li");
+  await until("progress",()=>row()?.dataset.state==="running" && row().querySelector("progress").value>0);
+  stage="progress-label";
+  const progress=row().querySelector("progress");
+  check(progress.value<100 && progress.getAttribute("aria-label").includes("check.bin"));
+  stage="progress-privacy";
+  check(!document.body.textContent.includes("PRIVATE") && !id("composer").elements.url.value);
+  stage="progress-width";
+  check(document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+  stage="pause-control";
+  click(row().querySelector(".change"));
+  await until("pause",()=>row()?.dataset.state==="paused" && !row().querySelector(".change").hasAttribute("aria-disabled"));
+  const resume = row().querySelector(".change");
+  check(document.activeElement===resume && resume.textContent==="再開");
+  await signal("paused");
+  check(document.activeElement===resume);
+  resume.click();
+  await until("resume",()=>id("finished").textContent==="1" && id("notice").textContent.includes("check.bin"));
+  check(document.activeElement===id("main"));
+  await page("done");
+  check(row().dataset.state==="complete" && row().querySelector("progress").value===100);
+  await page("queue");
+  click(id("add"));
+  const mapped=id("composer").elements;
+  mapped.url.value=config.origin+"/item/alpha";
+  mapped.name.value="alias.bin";
+  mapped.plugin.value="example-hoster";
+  mapped.plugin.dispatchEvent(new Event("change"));
+  mapped.site.value="library";
+  check(mapped.site.value==="library" && !id("use-site").hidden);
+  click(id("composer").querySelector(".primary"));
+  await until("alias",()=>id("composer").hidden && id("finished").textContent==="2");
+  await page("settings");
+  const confirm=window.confirm;
+  window.confirm=()=>true;
+  click(find("#sites button"));
+  await until("remove",()=>!id("sites").children.length);
+  check(document.activeElement===site.elements.alias);
+  click(find("#accounts button"));
+  await until("delete-account",()=>!id("accounts").children.length);
+  check(document.activeElement===accounts.elements.account);
+  window.confirm=confirm;
+  await signal("mapped");
+  await page("queue");
+  add("/busy","background.bin");
+  await until("background",()=>id("composer").hidden && row()?.dataset.state==="running" && row().querySelector("progress").value>0);
+  await signal("transferring");
+  await page("history");
+  await until("logs",()=>id("log").textContent.includes("転送操作"));
+  check(!document.body.textContent.includes("PRIVATE") && !document.body.textContent.includes(code));
+  if (config.mode==="desktop") {
+    await signal("close");
+    return;
+  }
+  const send = window.fetch;
+  window.fetch = (url,options) => url==="/v1/leave" ?
+    Promise.resolve(new Response("{}",{status:429})) : send(url,options);
+  click(id("leave"));
+  await until("busy",()=>id("error").textContent && !id("leave").hasAttribute("aria-disabled"));
+  check(!id("workspace").hidden && id("identity").textContent);
+  check(!id("revoke").hidden && id("revoke").textContent.includes("revoke "+code));
+  window.fetch = send;
+  click(id("leave"));
+  await until("leave",()=>id("workspace").hidden);
+  check(id("workspace").hidden && !id("jobs").children.length && !id("log").children.length);
+  check(id("revoke").hidden && !document.body.textContent.includes(code));
+  check(!id("accounts").textContent && !id("identity").textContent && !id("finished").textContent);
+  await signal("detached");
+}
+window.addEventListener("load",()=>run().catch(()=>signal("failed-"+stage)));

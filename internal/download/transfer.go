@@ -90,7 +90,7 @@ type transfer struct {
 	resume        bool
 }
 
-func (e *Engine) download(ctx context.Context, j Job) (int64, string, error) {
+func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum string, failure error) {
 	if err := e.free(j.Name); err != nil {
 		return 0, "", err
 	}
@@ -119,7 +119,11 @@ func (e *Engine) download(ctx context.Context, j Job) (int64, string, error) {
 	if e.wrapStage != nil {
 		t.file = e.wrapStage(f)
 	}
-	defer f.Close()
+	defer func() {
+		if f.Close() != nil {
+			failure = ErrDisk
+		}
+	}()
 	if !t.resume || !strong(t.rep.ETag) || t.rep.Total < 1 {
 		if err = t.start(ctx, t.resume); err != nil {
 			return 0, "", err
@@ -153,6 +157,9 @@ func (t *transfer) retry(ctx context.Context, op func() error) error {
 			return err
 		}
 		err := op()
+		if errors.Is(err, ErrDisk) {
+			return err
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -389,6 +396,9 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 	}
 	for _, b := range saved {
 		actual, e := digest(ctx, t.file, b.start, b.end-b.start)
+		if e != nil && !errors.Is(e, ErrIntegrity) {
+			return e
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -411,7 +421,11 @@ func (t *transfer) ranges(ctx context.Context) error {
 	if err := t.checkBlocks(ctx, false, have); err != nil {
 		return err
 	}
-	if info, err := t.file.Stat(); err != nil || info.Size() > t.rep.Total {
+	info, err := t.file.Stat()
+	if err != nil {
+		return ErrDisk
+	}
+	if info.Size() > t.rep.Total {
 		return ErrIntegrity
 	}
 	work, cancel := context.WithCancel(ctx)
@@ -419,7 +433,7 @@ func (t *transfer) ranges(ctx context.Context) error {
 	starts := make(chan int64)
 	var group sync.WaitGroup
 	var first error
-	var once sync.Once
+	var mu sync.Mutex
 	for range min(t.job.Parts, t.opt.Connections) {
 		group.Go(func() {
 			for start := range starts {
@@ -433,7 +447,12 @@ func (t *transfer) ranges(ctx context.Context) error {
 					})
 				})
 				if err != nil {
-					once.Do(func() { first = err; cancel() })
+					mu.Lock()
+					if first == nil || errors.Is(err, ErrDisk) {
+						first = err
+					}
+					mu.Unlock()
+					cancel()
 					return
 				}
 			}
@@ -452,7 +471,7 @@ send:
 	}
 	close(starts)
 	group.Wait()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !errors.Is(first, ErrDisk) {
 		return ctx.Err()
 	}
 	return first
