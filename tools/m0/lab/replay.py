@@ -34,34 +34,44 @@ CASES = {
 }
 
 
+def exchanges(case):
+    if case['job'] == 'host':
+        return []
+    if case['job'] == 'retry':
+        return [
+            dict(path='/start', code=302, location='/next', set_cookie=FLOW + '; Path=/'),
+            dict(path='/next', code=case['status'], cookie=FLOW),
+        ]
+    return [
+        dict(path='/m0a', code=case['status'], location=case.get('location', ''), set_cookie='fixture=ok; Path=/')
+    ]
+
+
 class Replay(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_GET(self):
         case = self.server.case
-        retry = case['job'] == 'retry'
-        expected = ['/start', '/next'] if retry else ['/m0a']
+        expected = exchanges(case)
         index = len(self.server.events)
         if (
             index >= len(expected)
-            or self.path != expected[index]
+            or self.path != expected[index]['path']
             or self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}'
-            or self.headers.get('Cookie') != (FLOW if index else None)
+            or self.headers.get('Cookie') != expected[index].get('cookie')
         ):
             self.server.events.append('unexpected request')
             self.send_error(400)
             return
         self.server.events.append(['GET', self.path, bool(index)])
-        self.send_response_only(302 if retry and not index else case['status'])
-        if retry and not index:
-            self.send_header('Location', '/next')
-            self.send_header('Set-Cookie', FLOW + '; Path=/')
-        if 'location' in case:
-            self.send_header('Location', case['location'])
+        step = expected[index]
+        self.send_response_only(step['code'])
+        if step.get('location'):
+            self.send_header('Location', step['location'])
+        if step.get('set_cookie'):
+            self.send_header('Set-Cookie', step['set_cookie'])
         self.send_header('Date', formatdate(CLOCK, usegmt=True))
-        if not retry:
-            self.send_header('Set-Cookie', 'fixture=ok; Path=/')
         self.send_header('Content-Length', '0')
         self.end_headers()
 

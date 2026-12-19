@@ -1,0 +1,52 @@
+// Command compat observes one offline invocation. It has no transfer or update command.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/geekjapan/JD-2J/internal/broker"
+	"github.com/geekjapan/JD-2J/internal/observation"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+	"github.com/geekjapan/JD-2J/runtime/dsl"
+)
+
+type job struct {
+	DSL     []byte            `json:"dsl"`
+	Request api.Request       `json:"request"`
+	Input   observation.Input `json:"input"`
+	Replay  broker.Replay     `json:"replay"`
+}
+
+func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
+	data, err := io.ReadAll(io.LimitReader(reader, 2*api.MaxDocument+1))
+	if err != nil || len(data) > 2*api.MaxDocument {
+		return api.Limit
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var j job
+	if decoder.Decode(&j) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return api.Invalid
+	}
+	p, err := dsl.LoadObservation(j.DSL)
+	if err != nil {
+		return err
+	}
+	out, err := broker.Inspect(ctx, p, j.Request, j.Input, j.Replay)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(writer).Encode(out)
+}
+
+func main() {
+	if err := run(context.Background(), os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, api.Public(err))
+		os.Exit(1)
+	}
+}

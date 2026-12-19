@@ -1,0 +1,108 @@
+import json
+from base64 import b64encode
+from hashlib import sha256
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from compiler.driver import ROOT, build, diagnose, generate, invoke
+from compiler.lower import Rejected, translate
+
+
+class Pipeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        cls.file = ROOT / 'tests/fixtures/fixture/Local.java'
+        subprocess.run(
+            [
+                'javac',
+                '-Xlint:all',
+                '-Werror',
+                '-proc:none',
+                '-encoding',
+                'UTF-8',
+                '-d',
+                tmp.name,
+                ROOT / 'tools/m0/lab/Translate.java',
+                cls.file,
+            ],
+            check=True,
+            timeout=60,
+        )
+        cls.compiler, cls.observer = build(cls.root)
+        cls.java = ['java', '-Djd2j.typed=true', '-cp', tmp.name]
+
+    def resolve(self, file, owner='fixture.Local'):
+        proc = subprocess.run(
+            [*self.java, 'Translate', file, self.root, 'r1', owner, 'normalize'], capture_output=True, timeout=30
+        )
+        if proc.returncode:
+            raise diagnose(proc.stderr)
+        return proc.stdout
+
+    def test_typed_java_to_dsl(self):
+        data = self.file.read_bytes()
+        ast = self.resolve(self.file)
+        self.assertEqual(ast, self.resolve(self.file))
+        source = dict(
+            repository='local',
+            revision='r1',
+            file='tests/fixtures/fixture/Local.java',
+            sha256=sha256(data).hexdigest(),
+            license='LicenseRef-Project',
+            copyright='JD-2J contributors',
+        )
+        config = (source, ['https://files.example'], r'https://files\.example/old/.*', 'original-example')
+        program, report = translate(ast, data, *config)
+        self.assertEqual(len(report['branches']), 1)
+        self.assertEqual(len(report['methods'][0]['dependencies']), 1)
+        raw, dsl, folds = generate(self.compiler, program)
+        self.assertEqual(len(folds), 2)
+        obj = json.loads(raw)
+        self.assertEqual(obj['manifest']['source'], source)
+        self.assertEqual(obj['functions'][0]['body'][0]['at']['line'], 5)
+        self.assertEqual(folds[0]['at']['line'], 6)
+        self.assertEqual(folds[0]['inputs'][1]['line'], 6)
+        self.assertEqual(obj['functions'][0]['body'][1]['args'][0]['args'][0]['args'][0]['text'], '-2')
+        for url in ('https://files.example/old/a', 'https://files.example/old/%E3%81%82/old/b'):
+            java = subprocess.check_output([*self.java, 'fixture.Local', url], timeout=15).decode().strip()
+            payload = dict(
+                dsl=b64encode(dsl).decode(),
+                request=dict(api='1.0', url=url, method='normalize_url'),
+                replay=dict(clock_ms=946684800000, steps=[]),
+            )
+            observed = json.loads(invoke(self.observer, payload))
+            self.assertEqual(observed['result'], dict(api='1.0', url=java, status='ok'))
+            self.assertEqual(observed['requests'], [])
+            self.assertNotIn('candidate', observed)
+        with self.assertRaisesRegex(Rejected, 'source_mismatch'):
+            translate(ast, data + b' ', *config)
+        obj['functions'][0]['body'][0]['op'] = 'command'
+        del obj['functions'][0]['body'][0]['name']
+        with self.assertRaisesRegex(Rejected, 'unsupported at 5:'):
+            generate(self.compiler, obj)
+
+    def test_nonportable_java(self):
+        file = self.root / 'Bad.java'
+        samples = [
+            ('return Unknown.call(v);', 'unresolved_dependency'),
+            ('return v.toLowerCase();', 'unsupported_api'),
+            ('return v.replaceAll("x","y");', 'semantic_mismatch'),
+            ('if (v == "x") return "y"; return v;', 'semantic_mismatch'),
+            ('while(v==null){} return v;', 'unsupported_syntax'),
+            ('return v.replace("", "x");', 'semantic_mismatch'),
+        ]
+        for snippet, reason in samples:
+            with self.subTest(reason=reason, snippet=snippet):
+                file.write_text(
+                    'package fixture;\nclass Bad { String normalize(String v){\n' + snippet + '\n}}\n',
+                    encoding='utf-8',
+                )
+                with self.assertRaises(Rejected) as failure:
+                    self.resolve(file, 'fixture.Bad')
+                self.assertEqual(reason, failure.exception.reason)
+                self.assertRegex(failure.exception.position, r'^3:[1-9]\d*$')

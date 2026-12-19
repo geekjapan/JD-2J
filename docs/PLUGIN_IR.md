@@ -31,3 +31,9 @@
 [Protobuf のエンコーディング](https://protobuf.dev/programming-guides/encoding/) のうちこのプロトコルで認めるのは1通りだけ。未知の番号・版、重複、順序違反、短い入力、非最短表現は拒否する。上限は1 MiBと256バイト。認証欄はオフラインの往復検査では省略できる。32バイトの欄が存在するだけでは認証済みにならない。実際の IPC では別途認証と要求 ID の照合を要する。転送や操作を許すかどうかは [Core の受付](../internal/download/accept.go) で決める。
 
 [契約試験](../tests/contracts/contracts_test.go) は [protocompile](https://pkg.go.dev/github.com/bufbuild/protocompile@v0.14.1) で原定義をコンパイルし、公式 Go ランタイムの動的メッセージと手書きの固定フレームのバイト列を照合する。[JSON Schema 検証器](https://pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6@v6.0.3) と protocompile は試験でのみ使用する。
+
+## 1.1　観測用の拡張
+
+[スキーマ](../schemas/plugin-ir/1.1.json) は Manifest 1.0 と同じ出所・権利情報を保持する。[DSL 1.1](DSL_SPEC.md) に対応する。通常の1.0実行器では1.1を、観測用入口では1.0を拒否する。観測用の操作は依存なしの単一の normalize_url、fetch_metadata、crawl_links、check_availability のいずれか。権限は metadata、links、http、session の部分集合。実行するための許可はプログラムの宣言と別に決める。
+
+[変換器](COMPILER.md) は出所への照合を済ませた型付きの木を入力に、条件式の順序、変数の有効範囲、呼出し先、終了点を保持する。正規 JSON と DSL を保存し、畳み込んだ命令の元位置も別に記録する。代入を認めるフィールドと対象メソッド、例外の種類を限定する。1.1 の観測結果は本体への転送指示として受け付けない。

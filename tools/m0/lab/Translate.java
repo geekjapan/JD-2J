@@ -13,6 +13,8 @@ import javax.lang.model.util.Types;
 import javax.tools.*;
 
 public final class Translate {
+    private final boolean typed = Boolean.getBoolean("jd2j.typed");
+    private final SortedSet<String> dependencies = new TreeSet<>();
     private final Trees trees;
     private final Types types;
     private final CompilationUnitTree unit;
@@ -49,6 +51,7 @@ public final class Translate {
         Tree tree = path.getLeaf();
         if (!(trees.getElement(path) instanceof ExecutableElement e)) throw reject(tree, "unresolved dependency");
         String signature = e.getEnclosingElement() + "." + e.getSimpleName() + types.erasure(e.asType());
+        if (typed) dependencies.add(signature);
         return switch (signature) {
             case "jd.plugins.DownloadLink.getDownloadURL()java.lang.String" -> "url";
             case "jd.plugins.DownloadLink.setUrlDownload(java.lang.String)void" -> "normalize";
@@ -215,7 +218,19 @@ public final class Translate {
                 var method = (MethodTree)matches.getFirst();
                 if (method.getBody() == null) throw reject(method, "no method body");
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
-                output.add(List.of(name, params, lower(TreePath.getPath(unit, method), method.getBody())));
+                var path = TreePath.getPath(unit, method);
+                dependencies.clear();
+                Object body = lower(path, method.getBody());
+                if (typed) {
+                    var executable = (ExecutableElement) trees.getElement(path);
+                    if (executable.getModifiers().contains(Modifier.SYNCHRONIZED) || executable.isVarArgs()
+                            || !executable.getTypeParameters().isEmpty())
+                        throw reject(method, "unsupported method modifiers");
+                    output.add(List.of(name, params, body, position(method), types.erasure(executable.asType()).toString(),
+                            new ArrayList<>(dependencies)));
+                } else {
+                    output.add(List.of(name, params, body));
+                }
             }
         }
         if (output.isEmpty()) throw new IllegalArgumentException("missing owner");
@@ -236,7 +251,8 @@ public final class Translate {
                 throw new IOException("unresolved input " + d.getCode() + " at " + d.getLineNumber() + ":" + d.getColumnNumber());
             var methods = new Translate(task, unit).methods(args[3], Arrays.asList(args).subList(4, args.length));
             String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
-            System.out.println(json(List.of("m0.1", args[2], args[3], digest, methods)));
+            String format = Boolean.getBoolean("jd2j.typed") ? "typed/1" : "m0.1";
+            System.out.println(json(List.of(format, args[2], args[3], digest, methods)));
         }
     }
 }
