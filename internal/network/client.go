@@ -29,8 +29,11 @@ type Policy struct {
 }
 
 func Parse(raw string) (*url.URL, error) {
+	if len(raw) > 8192 {
+		return nil, ErrDenied
+	}
 	u, err := url.Parse(raw)
-	if err != nil || len(raw) > 8192 || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
 		strings.ContainsAny(u.Host, "%\\") || strings.HasSuffix(u.Host, ":") || strings.HasSuffix(u.Hostname(), ".") {
 		return nil, ErrDenied
 	}
