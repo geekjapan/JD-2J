@@ -14,6 +14,10 @@ mkdir -m 700 downloads
 
 Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登録、別プロセスからの停止・再開、保存先と通信の制限は [CLI ガイド](docs/CLI.md) にまとめています。
 
+## プラグインの仕様と検証
+
+[Runtime API](docs/PLUGIN_API.md)、[Plugin IR](docs/PLUGIN_IR.md)、[DSL](docs/DSL_SPEC.md) は版1.0です。自作の [Hoster・Crawler](plugins/examples/plugins.go) と [DSL の例](plugins/examples/direct.yaml) を使って、許可範囲とデータの往復を検証できます。受入結果は [M1 の転送](docs/verification/M1.md) と [M2 の契約](docs/verification/M2.md) に記録しています。
+
 ## M0 で分かったこと
 
 固定した上流版で Hoster と Crawler の候補を **1,782クラス** 確認しました。3クラスから選んだ5メソッドでは、Java と変換後の実行結果が合成入力8件で一致しました。プラグイン全体の互換率は未測定です。
