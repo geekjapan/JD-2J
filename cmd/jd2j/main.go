@@ -19,6 +19,7 @@ import (
 
 const usage = `jd2j <command> [options] [argument]
 
+  remote ORIGIN    pair with the daemon and read commands from stdin
   get URL      enqueue and transfer
   add URL      enqueue only
   run [ID]     download a job or a snapshot of all queued jobs
@@ -39,6 +40,14 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return nil
 	}
 	action := args[0]
+	if action == "remote" {
+		if len(args) != 2 {
+			return errors.New("expected daemon origin")
+		}
+		stop := context.AfterFunc(ctx, func() { os.Stdin.Close() })
+		defer stop()
+		return remote(ctx, args[1], os.Stdin, w)
+	}
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("dir", ".", "private download directory")

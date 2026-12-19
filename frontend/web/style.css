@@ -1,0 +1,119 @@
+:root {
+  font: 15px/1.65 system-ui, -apple-system, "Hiragino Sans", "Yu Gothic UI", sans-serif;
+  color: #192533;
+  background: #f6f7f7;
+  --ink: #192533;
+  --line: #dadee2;
+  --muted: #53626f;
+  --accent: #ad3816;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, ul, ol { margin: 0 }
+[hidden] { display:none !important }
+.icons { position:absolute }
+svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; flex: none }
+button, input, select { font: inherit; color: inherit; border-radius: 9px; border:1px solid #84919c; background:white; min-height: 42px; padding: 8px 14px }
+button { font-weight:600; cursor:pointer; transition: background-color .15s }
+button:hover { background: #edf0f1 }
+button:disabled { opacity: .65; cursor: default }
+:focus-visible, .skip:focus { outline: 3px solid #1375cb; outline-offset: 3px }
+aside :focus-visible { outline-color: #ffa184 }
+.skip { position:fixed; top:-100px; left:14px; padding:10px 22px; background:white; z-index:5 }
+.skip:focus { top:15px }
+.primary { background:var(--accent); padding-inline:19px; color:white; border-color:var(--accent) }
+.primary:hover { background:#87290d }
+.brand { display:flex; align-items:center; gap:11px; font-size:22px; font-weight:760; letter-spacing:-.6px }
+.brand svg { width:33px; height:33px }
+#pairing { min-height:100vh; display:grid; place-items:center; padding:24px; background:#182432 }
+.intro { width:min(100%,480px); border-radius:24px; background:white; padding:clamp(24px,5vw,44px) }
+.intro .brand { margin-bottom:42px }
+.intro p, #plugins>p, #history>p, .card>p { margin:12px 0 23px; color:var(--muted) }
+.intro small { display:block; margin-top:32px; overflow-wrap:anywhere }
+#connect { width:100% }
+code { font-family:ui-monospace, monospace; font-size:.94em }
+#grant { display:block; background:#f0f2f4; font-size:16px; font-weight:600; padding:16px; border-radius:9px; overflow-wrap:anywhere }
+.dot { display:flex; align-items:center; gap:8px; font-weight:600 }
+.dot::before { content:""; background:#8ce0c1; width:8px; height:8px; border-radius:50% }
+.intro .dot::before { background:var(--accent) }
+#workspace { display:grid; grid-template-columns:216px minmax(0,1fr) }
+aside { height:100vh; position:sticky; top:0; background:#192533; color:white; padding:35px 16px 24px; display:flex; flex-direction:column; overflow:auto }
+aside .brand { margin:0 11px 46px }
+nav { display:grid; gap:6px }
+aside button { display:flex; align-items:center; gap:11px; min-height:46px; padding:9px 13px; background:transparent; border-color:transparent; color:#d4dce3; font-size:14px }
+aside button:hover { background:#273a4e }
+nav button[aria-current] { background:#344454; color:white }
+nav button[aria-current] svg { color:#ff966e }
+nav span { margin-left:auto; font-weight:600; font-variant-numeric:tabular-nums; color:#dae3eb }
+.profile { margin-top:auto; display:grid; gap:4px; padding:29px 10px 0; font-size:13px }
+#identity { overflow-wrap:anywhere; color:#c1cdd8 }
+#leave { margin-top:9px; padding:6px 10px; min-height:36px; border-color:#69798b; justify-content:center; font-size:13px }
+#main { margin:0 auto; width:min(100%,1080px); padding:clamp(26px,4.6vw,66px) clamp(20px,4vw,56px) 64px; outline:none }
+header { display:flex; align-items:center; justify-content:space-between; gap:18px; margin-bottom:31px; flex-wrap:wrap }
+.eyebrow { display:block; font-size:11px; letter-spacing:1.7px; font-weight:700; margin-bottom:7px; color:var(--muted) }
+h1 { font-size:clamp(24px,2.65vw,34px); line-height:1.3; letter-spacing:-.04em }
+h2 { font-size:18px; line-height:1.5 }
+#totals { border-bottom:1px solid var(--line); padding-bottom:13px; margin-bottom:18px; font-size:14px; font-weight:550; color:var(--muted) }
+.card { background:white; border:1px solid var(--line); border-radius:15px; padding:24px; margin-bottom:14px; box-shadow:0 2px 4px #19253305; overflow-wrap:anywhere }
+#composer { margin-bottom:28px }
+form { display:grid; gap:17px }
+label { font-size:14px; font-weight:600; display:grid; gap:5px; min-width:0 }
+input,select { min-width:0; width:100%; font-size:16px; font-weight:400 }
+.check { display:flex; align-items:center; gap:8px }
+.check input { width:20px; height:20px; min-height:0; accent-color:var(--accent) }
+.actions { display:flex; gap:10px; justify-content:end; flex-wrap:wrap }
+.empty { text-align:center; margin-top:clamp(58px,14vh,160px) }
+.illustration { width:148px; height:118px; margin-bottom:17px }
+.empty p { margin-top:7px; font-size:14px; color:var(--muted) }
+ul,ol { list-style:none; padding:0 }
+.job { display:flex; align-items:center; gap:17px; padding:20px }
+.job>svg { color:var(--accent); background:#fff0ea; padding:11px; height:45px; width:45px; border-radius:12px }
+.details { display:grid; flex:1; min-width:0; gap:5px }
+strong { font-size:16px; overflow-wrap:anywhere; line-height:1.4 }
+small { color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums }
+progress { margin-top:4px; width:100%; min-width:0; height:8px; accent-color:#0c8269 }
+.controls { display:flex; gap:8px; flex-wrap:wrap }
+.controls button { padding:7px 12px; font-size:14px }
+.cancel { color:#99341e; border-color:transparent }
+#log li, #accounts li, .plugin { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:15px 0; border-bottom:1px solid var(--line) }
+.plugin { padding:20px }
+#log, #accounts { margin-top:14px; font-size:14px; overflow-wrap:anywhere }
+#notice:not(:empty), #error:not(:empty) { position:fixed; right:18px; bottom:22px; z-index:4; max-width:calc(100vw - 36px); border-radius:10px; padding:12px 18px; background:#154d42; color:white; box-shadow:0 3px 12px #17213424; pointer-events:none }
+#error:not(:empty) { background:#962c1b }
+@media (max-width:830px) {
+  #workspace { display:block }
+  aside { height:auto; position:static; flex-direction:row; align-items:center; padding:16px 18px 10px; gap:10px; flex-wrap:wrap }
+  aside .brand { margin:0; font-size:19px }
+  aside .brand svg { width:28px; height:28px }
+  .profile { display:flex; align-items:center; margin:0 0 0 auto; padding:0; gap:12px }
+  #leave { margin:0 }
+  nav { order:3; width:100%; display:flex; flex-wrap:wrap; gap:3px }
+  nav button { padding:6px 10px; min-height:38px; gap:6px; font-size:13px }
+  nav svg { width:17px }
+  .empty { margin-top:60px }
+}
+@media (max-width:560px) {
+  aside { padding:12px }
+  nav { gap:2px; justify-content:space-between }
+  nav button { padding:6px 5px; gap:4px }
+  nav svg { display:none }
+  #main { padding:24px 16px 80px }
+  .card { padding:18px }
+  .job { flex-wrap:wrap; gap:12px }
+  .job .controls:not(:empty) { width:100%; justify-content:end }
+  #identity { max-width:94px; font-size:12px }
+  .profile { flex-wrap:wrap; gap:7px }
+  #add { width:100% }
+  header { margin-bottom:22px }
+  .intro { padding:22px }
+  #grant { font-size:14px }
+}
+@media (max-width:390px) {
+  nav span { display:none }
+  nav button { font-size:12px }
+}
+@media (min-width:960px) {
+  #settings { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.25fr); align-items:start; gap:18px }
+}
+@media (prefers-reduced-motion:reduce) {
+  button { transition:none }
+}

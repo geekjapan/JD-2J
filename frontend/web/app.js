@@ -1,0 +1,361 @@
+(() => {
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const pages = {queue:"ダウンロードキュー",done:"完了したファイル",plugins:"プラグイン",settings:"設定",history:"操作ログ"};
+  const roles = {admin:"管理者",operator:"操作",reader:"閲覧"};
+  const states = {
+    queued:"待機中", running:"ダウンロード中", pausing:"一時停止中", paused:"一時停止",
+    publishing:"保存中", complete:"完了", failed:"失敗", cancelling:"中止処理中", cancelled:"中止済み"
+  };
+  const errors = {400:"入力内容を確認してください。",401:"接続が失効しました。再接続してください。",403:"この操作は許可されていません。",
+    404:"対象がありません。",409:"同名のファイル、または最新の転送状態を確認してください。",429:"リクエストが多すぎます。少し待ってください。"};
+  let token = "", role = "", page = "queue", snapshot, timer;
+  const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
+  const elem = (tag,text) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+
+  function announce(text, failed=false) {
+    clearTimeout(timer);
+    byId("error").textContent = failed ? text : "";
+    byId("notice").textContent = failed ? "" : text;
+    timer = setTimeout(() => {
+      byId("notice").textContent = "";
+      byId("error").textContent = "";
+    }, failed ? 9000 : 5200);
+  }
+
+  async function request(path, body, streaming=false) {
+    const active = token;
+    const headers = {};
+    if (token) headers.Authorization = "Bearer " + token;
+    if (body) Object.assign(headers, {"Content-Type":"application/json","X-JD2J":"1"});
+    const res = await fetch("/v1/" + path, {
+      headers, method:body ? "POST" : "GET", body:body ? JSON.stringify(body) : undefined,
+      redirect:"error",credentials:"omit",cache:"no-store",mode:"same-origin",keepalive:path==="leave"
+    });
+    if (active !== token) throw "ended";
+    if (!res.ok) throw res.status;
+    const data = streaming ? res : await res.json();
+    if (active !== token) throw "ended";
+    return data;
+  }
+
+  function perform(button, fn) {
+    if (button.disabled) return;
+    button.disabled = true;
+    Promise.resolve().then(fn).catch(e => {
+      if (e === "ended") return;
+      if (e === 401) disconnect();
+      announce(errors[e] || "操作に失敗しました。デーモンの状態を確認してください。", true);
+    }).finally(() => { button.disabled = false; });
+  }
+
+  function disconnect() {
+    token = "";
+    role = "";
+    snapshot = undefined;
+    document.querySelector(".skip").hidden = true;
+    byId("workspace").hidden = true;
+    for (const id of ["identity","count","finished","totals"]) byId(id).textContent = "";
+    byId("connection").textContent = "接続中";
+    byId("defaults").reset();
+    announce("");
+    byId("pairing").hidden = false;
+    byId("connect").hidden = false;
+    byId("challenge").hidden = true;
+    byId("grant").textContent = "";
+    byId("composer").reset();
+    byId("account").reset();
+    for (const id of ["log","accounts","jobs","plugin-list"]) byId(id).replaceChildren();
+    byId("connect").focus();
+  }
+
+  const leave = () => {
+    if (token) request("leave",{}).catch(() => {});
+    disconnect();
+  };
+  byId("leave").onclick = leave;
+  window.addEventListener("pagehide",leave);
+  byId("address").textContent = location.origin;
+  byId("connect").onclick = event => perform(event.currentTarget,async () => {
+    const pair = await request("pair",{});
+    token = pair.token;
+    byId("connect").hidden = true;
+    byId("grant").textContent = "grant " + pair.code + " operator";
+    byId("challenge").hidden = false;
+    byId("grant").focus();
+    try {
+      while (token === pair.token) {
+        const status = await request("session");
+        if (!status.role) {
+          await pause(500);
+          continue;
+        }
+        if (token !== pair.token) return;
+        role = status.role;
+        byId("identity").textContent = roles[role] + (roles[status.actor] ? "" : " · " + status.actor);
+        for (const key of ["settings","history"]) {
+          document.querySelector('[data-page="' + key + '"]').hidden = role !== "admin";
+        }
+        byId("pairing").hidden = true;
+        byId("workspace").hidden = false;
+        document.querySelector(".skip").hidden = false;
+        byId("grant").textContent = "";
+        await show("queue");
+        follow(pair.token);
+        return;
+      }
+    } catch (e) {
+      if (token === pair.token) disconnect();
+      throw e;
+    }
+  });
+
+  async function follow(active) {
+    let failures = 0;
+    while (token === active) {
+      try {
+        const response = await request("events",null,true);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = "";
+        while (token === active) {
+          const {value,done} = await reader.read();
+          if (done || token !== active) break;
+          pending += decoder.decode(value,{stream:true});
+          let end;
+          while ((end = pending.indexOf("\n\n")) >= 0) {
+            const event = pending.slice(0,end);
+            pending = pending.slice(end+2);
+            if (event.startsWith("data: ")) {
+              update(JSON.parse(event.slice(6)));
+              byId("connection").textContent = "接続中";
+              failures = 0;
+            }
+          }
+        }
+        await reader.cancel();
+      } catch (e) {
+        if (e === 401 && token === active) {
+          disconnect();
+          announce(errors[401],true);
+          return;
+        }
+      }
+      if (token !== active) return;
+      byId("connection").textContent = "再接続中";
+      if (++failures >= 4) {
+        disconnect();
+        announce("接続が切れました。デーモンを確認してください。",true);
+        return;
+      }
+      await pause(1200);
+    }
+  }
+
+  function update(data) {
+    if (snapshot && data.settings.notify) {
+      const old = new Map(snapshot.jobs.map(j => [j.id,j.state]));
+      const done = data.jobs.filter(j => old.get(j.id) !== j.state && ["complete","failed"].includes(j.state));
+      if (done.length) announce(done.map(j => j.name + " · " + states[j.state]).join("、"));
+    }
+    const changed = JSON.stringify(snapshot?.plugins) !== JSON.stringify(data.plugins);
+    snapshot = data;
+    byId("count").textContent = data.jobs.filter(j=>j.state!=="complete").length;
+    byId("finished").textContent = data.jobs.filter(j=>j.state==="complete").length;
+    if (changed) plugins();
+    if (page === "queue" || page === "done") render();
+  }
+
+  function composer(open) {
+    byId("composer").hidden = !open;
+    byId("add").setAttribute("aria-expanded",String(open));
+    if (open) byId("composer").elements.url.focus();
+    else byId("composer").reset();
+  }
+
+  async function show(next) {
+    page = next;
+    const transfers = page === "queue" || page === "done";
+    for (const button of document.querySelectorAll("nav button")) {
+      if (button.dataset.page === page) button.setAttribute("aria-current","page");
+      else button.removeAttribute("aria-current");
+    }
+    byId("title").textContent = pages[page];
+    byId("main").focus({preventScroll:true});
+    window.scrollTo(0,0);
+    byId("add").hidden = role === "reader" || page !== "queue";
+    composer(false);
+    byId("transfers").hidden = !transfers;
+    for (const name of ["plugins","history","settings"]) byId(name).hidden = name !== page;
+    if (transfers) render();
+    if (page === "settings") {
+      const {settings} = await request("settings");
+      const fields = byId("defaults").elements;
+      fields.parts.value = settings.parts;
+      fields.priority.value = settings.priority;
+      fields.notify.checked = settings.notify;
+    }
+    if (page === "settings" || page === "history") await admin();
+  }
+
+  for (const button of document.querySelectorAll("nav button")) {
+    button.onclick = () => perform(button,() => show(button.dataset.page));
+  }
+  byId("add").onclick = () => composer(byId("composer").hidden);
+  byId("dismiss").onclick = () => { composer(false);byId("add").focus(); };
+
+  function submit(id, fn) {
+    const form = byId(id);
+    form.onsubmit = e => {
+      e.preventDefault();
+      perform(form.querySelector(".primary"),() => fn(form.elements));
+    };
+  }
+
+  submit("composer",async fields => {
+    await request("jobs",{url:fields.url.value,name:fields.name.value,sha256:fields.sha256.value});
+    composer(false);
+    byId("add").focus();
+    announce("キューに追加しました。");
+  });
+
+  function units(value) {
+    if (value < 1024) return value + " B";
+    if (value < 1048576) return (value/1024).toFixed(1) + " KiB";
+    return (value/1048576).toFixed(1) + " MiB";
+  }
+
+  function render() {
+    const completed = page === "done";
+    const all = snapshot?.jobs || [];
+    const shown = all.filter(job => (job.state==="complete") === completed);
+    const list = byId("jobs");
+    const rows = new Map([...list.children].map(li => [li.dataset.id,li]));
+    byId("totals").textContent = (completed ? "完了 " : "全 ") + shown.length + " 件" +
+      (completed ? "" : "　 /　 転送中 " + shown.filter(j=>j.state==="running").length + " 件");
+    byId("empty").hidden = shown.length > 0;
+    byId("empty-title").textContent = completed ? "完了したファイルはありません" : "キューは空です";
+    byId("empty-text").textContent = completed ? "ダウンロードが終わると、ここに表示されます。" :
+      (role==="reader" ? "追加された転送の進捗をここで確認できます。" : "リンクを追加すると、ここで進捗を確認できます。");
+    for (const job of shown) {
+      let li = rows.get(job.id);
+      if (!li) {
+        li = byId("job").content.firstElementChild.cloneNode(true);
+        li.dataset.id = job.id;
+        li.querySelector("strong").textContent = job.name;
+        li.querySelector("progress").setAttribute("aria-label",job.name + " の進捗");
+        list.append(li);
+      }
+      rows.delete(job.id);
+      li.dataset.state = job.state;
+      const progress = li.querySelector("progress");
+      let size = units(job.received);
+      if (job.total >= 0) size += " / " + units(job.total);
+      const pct = completed ? 100 : (job.total > 0 ? Math.floor(100*job.received/job.total) : null);
+      if (pct === null) progress.removeAttribute("value");
+      else progress.value = pct;
+      progress.hidden = !completed && pct === null && job.state !== "running";
+      li.querySelector("small").textContent = (states[job.state] || job.state) + " · " + size +
+        (pct === null ? "" : " · " + pct + "%");
+      const running = ["queued","running"].includes(job.state);
+      const paused = ["paused","failed"].includes(job.state);
+      const change = li.querySelector(".change");
+      const cancel = li.querySelector(".cancel");
+      change.hidden = role === "reader" || !(running || paused);
+      cancel.hidden = role === "reader" || !["running","queued","pausing","paused","failed"].includes(job.state);
+      change.textContent = running ? "一時停止" : "再開";
+      li.querySelector(".controls").hidden = change.hidden && cancel.hidden;
+      for (const button of [change,cancel]) {
+        button.setAttribute("aria-label",button.textContent + " " + job.name);
+        button.onclick = () => {
+          if (button === cancel && !window.confirm("このダウンロードを中止して、一時ファイルを破棄しますか？")) return;
+          const action = button === cancel ? "cancel" : (running ? "pause" : "resume");
+          perform(button,() => request("control",{id:job.id,action}));
+        };
+      }
+    }
+    for (const old of rows.values()) {
+      if (old.contains(document.activeElement)) byId("main").focus();
+      old.remove();
+    }
+  }
+
+  function plugins() {
+    const list = byId("plugin-list");
+    list.replaceChildren();
+    for (const [id,enabled] of Object.entries(snapshot.plugins)) {
+      const card = elem("div");
+      card.className = "card plugin";
+      card.dataset.plugin = id;
+      const heading = elem("div");
+      heading.append(elem("strong",id),elem("br"),elem("small",enabled ? "有効" : "無効"));
+      const actions = elem("div");
+      actions.className = "actions";
+      if (role === "admin") {
+        const toggle = elem("button",enabled ? "無効にする" : "有効にする");
+        toggle.setAttribute("aria-label",id + " を" + toggle.textContent);
+        toggle.onclick = () => perform(toggle,async () => {
+          await request("plugins",{id,enabled:!enabled});
+          announce("プラグインの設定を保存しました。");
+        });
+        actions.append(toggle);
+      }
+      if (role !== "reader" && enabled) {
+        const run = elem("button","試す");
+        run.className = "primary";
+        run.setAttribute("aria-label",id + " を試す");
+        run.onclick = () => perform(run,async () => {
+          const result = await request("preview",{id});
+          announce(result.name + " · リンク " + result.links + " 件");
+        });
+        actions.append(run);
+      }
+      card.append(heading,actions);
+      list.append(card);
+    }
+  }
+
+  submit("defaults",async f => {
+    await request("settings",{parts:Number(f.parts.value),priority:Number(f.priority.value),notify:f.notify.checked});
+    announce("新しい転送に設定を適用します。");
+  });
+  submit("account",async f => {
+    await request("accounts",{name:f.account.value,role:f.role.value});
+    byId("account").reset();
+    await admin();
+    announce("操作アカウントを保存しました。");
+  });
+
+  async function admin() {
+    const data = await request("admin");
+    byId("accounts").replaceChildren();
+    for (const [name,access] of Object.entries(data.accounts)) {
+      const li = elem("li",name + " · " + roles[access]);
+      const remove = elem("button","削除");
+      remove.setAttribute("aria-label",name + " を削除");
+      remove.onclick = () => {
+        if (!window.confirm("このアカウントを削除し、接続を終了しますか？")) return;
+        perform(remove,async () => {
+          await request("accounts",{name,role:"remove"});
+          await admin();
+          announce("操作アカウントを削除しました。");
+        });
+      };
+      li.append(remove);
+      byId("accounts").append(li);
+    }
+    const actions = {grant:"接続承認",revoke:"接続解除",rejected:"承認拒否",admin:"管理画面",jobs:"追加",
+      control:"転送操作",settings:"設定変更",accounts:"アカウント管理",plugins:"プラグイン設定",preview:"動作確認"};
+    byId("log").replaceChildren(...data.log.reverse().map(item => {
+      const li = elem("li");
+      li.append(elem("small",new Date(item.time_ms).toLocaleString("ja-JP")),elem("span",item.actor),
+        elem("span",actions[item.action] || item.action),elem("strong",String(item.status)));
+      return li;
+    }));
+  }
+  byId("refresh").onclick = event => perform(event.currentTarget,admin);
+})();
