@@ -131,3 +131,36 @@ func TestHostLifetime(t *testing.T) {
 		t.Fatal(err, c.calls)
 	}
 }
+
+type hostWithLinks struct{ examples.Hoster }
+
+func (p hostWithLinks) Manifest() api.Manifest {
+	m := p.Hoster.Manifest()
+	m.Permissions.Features = []string{"download", "links"}
+	return m
+}
+func (p hostWithLinks) Invoke(_ context.Context, r api.Request, _ api.Host) (api.Result, error) {
+	return api.Result{API: api.Version, Links: []string{r.URL}}, nil
+}
+
+func TestResultBoundary(t *testing.T) {
+	p := examples.Hoster{Origin: origin}
+	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	out, err := sdk.Execute(ctx, p, r, fixture{}, func() api.Grant {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return grant(p.Manifest())()
+	})
+	if err != api.Cancelled || !reflect.DeepEqual(out, api.Result{}) {
+		t.Errorf("cancelled on final authorization: %v", err)
+	}
+	bad := hostWithLinks{p}
+	if v, err := sdk.Execute(t.Context(), bad, r, fixture{}, grant(bad.Manifest())); err != api.Denied || !reflect.DeepEqual(v, api.Result{}) {
+		t.Errorf("host released links: %v", err)
+	}
+}

@@ -25,6 +25,17 @@ func Load(data []byte) (api.Plugin, error) {
 	if p.Manifest.Runtime != "dsl" || len(p.Manifest.Dependencies) != 0 {
 		return nil, api.Unsupported
 	}
+	for _, method := range p.Manifest.Methods {
+		switch method {
+		case api.PrepareDownload, api.FetchMetadata:
+		case api.CrawlLinks:
+			if p.Manifest.Kind != "crawler" {
+				return nil, api.Denied
+			}
+		default:
+			return nil, api.Unsupported
+		}
+	}
 	return program{p}, nil
 }
 
@@ -69,6 +80,9 @@ func (p program) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Res
 		e := execution{ctx: ctx, host: h, input: r.URL, vars: map[string]value{}, steps: p.p.Manifest.Limits.Steps, memory: quota.For(ctx, p.p.Manifest.Limits.MemoryBytes), out: api.Result{API: api.Version}}
 		if err := e.block(fn.Body); err != nil {
 			return api.Result{}, err
+		}
+		if r.Method == api.PrepareDownload && e.out.Plan == nil || r.Method == api.FetchMetadata && e.out.Metadata == nil {
+			return api.Result{}, api.Invalid
 		}
 		return e.out, nil
 	}

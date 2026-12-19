@@ -80,6 +80,9 @@ func (h *host) Fetch(ctx context.Context, f api.Fetch) (api.Response, error) {
 		}
 		h.limits.Requests--
 		res, err := h.get(ctx, u, f.Session)
+		if err == api.Limit {
+			h.limits.Requests = 0
+		}
 		if ctx.Err() != nil {
 			return empty, ctx.Err()
 		}
@@ -136,7 +139,8 @@ func (h *host) get(ctx context.Context, u *url.URL, session bool) (api.Response,
 		return empty, api.Limit
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, int64(n)+1))
-	if len(body) > n {
+	h.limits.ResponseBytes -= len(body)
+	if !h.memory.Charge(len(body)) || len(body) > n {
 		return empty, api.Limit
 	}
 	if err != nil {
@@ -145,10 +149,6 @@ func (h *host) get(ctx context.Context, u *url.URL, session bool) (api.Response,
 	loc := res.Header.Get("Location")
 	if len(loc) > 8192 || !utf8.ValidString(loc) || len(res.Header.Values("Location")) > 1 {
 		return empty, api.Invalid
-	}
-	h.limits.ResponseBytes -= len(body)
-	if !h.memory.Charge(len(body)) {
-		return empty, api.Limit
 	}
 	if session {
 		jar.SetCookies(u, res.Cookies())

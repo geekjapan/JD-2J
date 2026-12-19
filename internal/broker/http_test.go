@@ -265,3 +265,48 @@ func TestDSLThroughBroker(t *testing.T) {
 		t.Fatal("separate broker and interpreter limits", err)
 	}
 }
+
+func TestBudgetAfterFailure(t *testing.T) {
+	var calls atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/duplicate":
+			w.Header().Add("Location", "/one")
+			w.Header().Add("Location", "/two")
+		case "/partial":
+			w.Header().Set("Content-Length", "4")
+		case "/overflow":
+			w.(http.Flusher).Flush()
+			fmt.Fprint(w, "more")
+		case "/next":
+			fmt.Fprint(w, "ab")
+			return
+		}
+		fmt.Fprint(w, "abc")
+	}))
+	defer endpoint.Close()
+	m := examples.Hoster{Origin: endpoint.URL}.Manifest()
+	m.Permissions.Features = []string{"http"}
+	m.Limits.Requests = 3
+	m.Limits.ResponseBytes = 4
+	for path, want := range map[string]error{"/partial": api.Unavailable, "/duplicate": api.Invalid, "/overflow": api.Limit} {
+		calls.Store(0)
+		h, _ := newHost(m, grant(m))
+		h.transport = client(t, endpoint.URL)
+		req := api.Fetch{Method: "GET", URL: endpoint.URL + path}
+		if _, err := h.Fetch(t.Context(), req); err != want {
+			t.Fatal(path, err)
+		}
+		if h.limits.ResponseBytes > 1 {
+			t.Error("body was not charged", path)
+		}
+		req.URL = endpoint.URL + "/next"
+		if _, err := h.Fetch(t.Context(), req); err != api.Limit {
+			t.Error("budget reset", path, err)
+		}
+		if path == "/overflow" && calls.Load() != 1 {
+			t.Error("limit did not stop the next request")
+		}
+	}
+}

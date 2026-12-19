@@ -233,3 +233,49 @@ func TestControlFlow(t *testing.T) {
 		t.Fatal("sleep deadline", err)
 	}
 }
+
+func TestDSLMethodSurface(t *testing.T) {
+	for _, method := range []api.Method{api.MatchURL, api.NormalizeURL, api.ResolveLink, api.Authenticate, api.CheckAvailability} {
+		p := program(t, "session")
+		p.Manifest.Methods[0] = method
+		p.Functions[0].Method = method
+		p.Functions[0].Body = []ir.Node{node("return", "void")}
+		b, err := dsl.Encode(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = dsl.Load(b); err != api.Unsupported {
+			t.Errorf("%s accepted", method)
+		}
+	}
+	for _, method := range []api.Method{api.PrepareDownload, api.FetchMetadata} {
+		p := program(t, "session")
+		p.Manifest.Methods[0] = method
+		p.Functions[0].Method = method
+		p.Functions[0].Body = []ir.Node{node("return", "void")}
+		if _, err := run(t.Context(), load(t, p), nil); err != api.Invalid {
+			t.Errorf("empty %s accepted", method)
+		}
+	}
+}
+
+type locationHost struct {
+	replay
+	location string
+}
+
+func (h *locationHost) Fetch(ctx context.Context, f api.Fetch) (api.Response, error) {
+	r, err := h.replay.Fetch(ctx, f)
+	r.Location = h.location
+	return r, err
+}
+func TestLocationBoundary(t *testing.T) {
+	p := load(t, program(t, "session"))
+	for _, n := range []int{8192, 8193} {
+		h := locationHost{replay: replay{code: 200, text: page}, location: strings.Repeat("a", n)}
+		out, err := run(t.Context(), p, &h)
+		if n == 8192 && err != nil || n > 8192 && (err != api.Invalid || !reflect.DeepEqual(out, api.Result{})) {
+			t.Fatal("Location", n, err)
+		}
+	}
+}
