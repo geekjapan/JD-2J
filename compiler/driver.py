@@ -28,11 +28,15 @@ def build(directory):
     return programs
 
 
-def invoke(exe, payload):
-    data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
+def invoke(exe, payload, *options):
+    data = (
+        payload
+        if isinstance(payload, bytes)
+        else json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
+    )
     if len(data) > 2 << 20:
         raise Rejected('limit')
-    result = subprocess.run([str(exe)], input=data, capture_output=True, timeout=15)
+    result = subprocess.run([str(exe), *options], input=data, capture_output=True, timeout=15)
     if result.returncode:
         match = re.fullmatch(rb'(?:(\d+:\d+) )?([a-z_]+)\s*', result.stderr)
         if match:
@@ -51,6 +55,13 @@ def generate(exe, program):
     if json.loads(raw) != json.loads(dsl) or json.loads(raw)['manifest'] != program['manifest']:
         raise Rejected('manifest_mismatch')
     return raw, dsl, result['folds']
+
+
+def wasm(exe, raw):
+    module = invoke(exe, raw, '-wasm')
+    if not module.startswith(b'\0asm') or module != invoke(exe, raw, '-wasm'):
+        raise Rejected('nondeterministic')
+    return module
 
 
 def diagnose(stderr):

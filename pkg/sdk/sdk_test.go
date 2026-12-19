@@ -107,6 +107,66 @@ func (c *clock) Sleep(ctx context.Context, _ int64) error {
 	return ctx.Err()
 }
 
+type expired struct{ *retained }
+
+func (p expired) Invoke(parent context.Context, r api.Request, h api.Host) (api.Result, error) {
+	ctx, cancel := context.WithTimeout(parent, 0)
+	defer cancel()
+	if err := h.Sleep(ctx, 1); err != api.Limit {
+		return api.Result{}, err
+	}
+	_, err := h.Fetch(ctx, api.Fetch{Method: "GET", URL: r.URL})
+	return api.Result{}, err
+}
+
+type interruptedHost struct {
+	fixture
+	stop  context.CancelFunc
+	fault api.Fault
+}
+
+func (h interruptedHost) Sleep(context.Context, int64) error { h.stop(); return h.fault }
+func (h interruptedHost) Fetch(context.Context, api.Fetch) (api.Response, error) {
+	h.stop()
+	return api.Response{}, h.fault
+}
+
+type interruptedCall struct {
+	*retained
+	fetch bool
+}
+
+func (p interruptedCall) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Result, error) {
+	if p.fetch {
+		_, err := h.Fetch(ctx, api.Fetch{Method: "GET", URL: r.URL})
+		return api.Result{}, err
+	}
+	return api.Result{}, h.Sleep(ctx, 1)
+}
+
+func TestInterruptedFault(t *testing.T) {
+	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
+	for _, fetch := range []bool{true, false} {
+		for _, fault := range []api.Fault{api.Reconcile, api.RetryUnsafe, api.Denied} {
+			p := interruptedCall{&retained{Hoster: examples.Hoster{Origin: origin}}, fetch}
+			ctx, cancel := context.WithCancel(t.Context())
+			got, err := sdk.Execute(ctx, p, r, interruptedHost{stop: cancel, fault: fault}, grant(p.Manifest()))
+			cancel()
+			if !reflect.DeepEqual(got, api.Result{}) || err != fault {
+				t.Fatalf("fetch=%v err=%v want=%v", fetch, err, fault)
+			}
+		}
+	}
+}
+
+func TestHostDeadline(t *testing.T) {
+	p := expired{&retained{Hoster: examples.Hoster{Origin: origin}}}
+	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
+	if _, err := sdk.Execute(t.Context(), p, r, fixture{}, grant(p.Manifest())); err != api.Limit {
+		t.Fatal(err)
+	}
+}
+
 func TestHostLifetime(t *testing.T) {
 	p := &retained{Hoster: examples.Hoster{Origin: origin}}
 	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}

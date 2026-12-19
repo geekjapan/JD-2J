@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -36,12 +37,28 @@ type scoped struct {
 }
 
 func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(h.invocation)
-	stop := context.AfterFunc(caller, cancel)
+	ctx, cancel := context.WithCancelCause(h.invocation)
+	propagate := func() { cancel(caller.Err()) }
+	stop := context.AfterFunc(caller, propagate)
 	if caller.Err() != nil {
-		cancel()
+		propagate()
 	}
-	return ctx, func() { stop(); cancel() }
+	return ctx, func() { stop(); cancel(nil) }
+}
+
+// A caller deadline can reach the merged context before its parent timer fires.
+func hostError(ctx context.Context, err error) error {
+	var fault api.Fault
+	if err != nil && (errors.As(err, &fault) || !errors.Is(err, context.Canceled)) {
+		return api.Public(err)
+	}
+	if ctx.Err() != nil {
+		if context.Cause(ctx) == context.DeadlineExceeded {
+			return api.Limit
+		}
+		return api.Public(ctx.Err())
+	}
+	return api.Public(err)
 }
 
 func (h *scoped) NowMS() int64 { return h.host.NowMS() }
@@ -58,9 +75,9 @@ func (h *scoped) Sleep(ctx context.Context, millis int64) error {
 	ctx, done := h.bind(ctx)
 	defer done()
 	if ctx.Err() != nil {
-		return api.Public(ctx.Err())
+		return hostError(ctx, nil)
 	}
-	return api.Public(h.host.Sleep(ctx, millis))
+	return hostError(ctx, h.host.Sleep(ctx, millis))
 }
 
 func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
@@ -77,17 +94,14 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 	ctx, done := h.bind(ctx)
 	defer done()
 	if ctx.Err() != nil {
-		return api.Response{}, api.Public(ctx.Err())
+		return api.Response{}, hostError(ctx, nil)
 	}
 	if h.requests.Add(1) > int64(h.m.Limits.Requests) {
 		return api.Response{}, api.Limit
 	}
 	out, err := h.host.Fetch(ctx, r)
-	if err != nil {
-		return api.Response{}, api.Public(err)
-	}
-	if ctx.Err() != nil {
-		return api.Response{}, api.Public(ctx.Err())
+	if err = hostError(ctx, err); err != nil {
+		return api.Response{}, err
 	}
 	if h.grant().Check(h.m) != nil {
 		return api.Response{}, api.Denied
@@ -99,7 +113,7 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 		return api.Response{}, api.Invalid
 	}
 	if ctx.Err() != nil {
-		return api.Response{}, api.Public(ctx.Err())
+		return api.Response{}, hostError(ctx, nil)
 	}
 	return out, nil
 }

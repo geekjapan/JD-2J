@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from compiler import lab
-from compiler.driver import ROOT, build, diagnose, generate, invoke
+from compiler.driver import ROOT, build, diagnose, generate, invoke, wasm
 from compiler.lower import Rejected, translate
 
 
@@ -67,6 +67,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(report['branches']), 1)
         self.assertEqual(len(report['methods'][0]['dependencies']), 1)
         raw, dsl, folds = generate(self.compiler, program)
+        module = wasm(self.compiler, raw)
         self.assertEqual(len(folds), 2)
         obj = json.loads(raw)
         self.assertEqual(obj['manifest']['source'], source)
@@ -85,6 +86,14 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(observed['result'], dict(api='1.0', url=java, status='ok'))
             self.assertEqual(observed['requests'], [])
             self.assertNotIn('candidate', observed)
+            dual = dict(payload, wasm=b64encode(module).decode())
+            with self.assertRaisesRegex(Rejected, 'invalid'):
+                invoke(self.observer, dual)
+            del dual['dsl']
+            self.assertEqual(observed, json.loads(invoke(self.observer, dual)))
+            dual['wasm'] = b64encode(module[:-1]).decode()
+            with self.assertRaises(Rejected):
+                invoke(self.observer, dual)
             payload['replay']['steps'].append(dict(url=url, code=200))
             with self.assertRaisesRegex(Rejected, '^different_requests$'):
                 invoke(self.observer, payload)

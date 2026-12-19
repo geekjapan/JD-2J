@@ -13,9 +13,11 @@ import (
 	"github.com/geekjapan/JD-2J/internal/observation"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"github.com/geekjapan/JD-2J/runtime/dsl"
+	"github.com/geekjapan/JD-2J/runtime/wasm"
 )
 
 type job struct {
+	WASM    []byte            `json:"wasm"`
 	DSL     []byte            `json:"dsl"`
 	Request api.Request       `json:"request"`
 	Input   observation.Input `json:"input"`
@@ -33,7 +35,14 @@ func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
 	if decoder.Decode(&j) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
 		return api.Invalid
 	}
-	p, err := dsl.LoadObservation(j.DSL)
+	if (j.DSL == nil) == (j.WASM == nil) {
+		return api.Invalid
+	}
+	load, src := dsl.LoadObservation, j.DSL
+	if j.WASM != nil {
+		load, src = wasm.LoadObservation, j.WASM
+	}
+	p, err := load(src)
 	if err != nil {
 		return err
 	}

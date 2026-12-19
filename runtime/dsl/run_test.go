@@ -130,6 +130,11 @@ func TestRepeatable(t *testing.T) {
 }
 
 func TestExecutionLimits(t *testing.T) {
+	t.Run("dsl", func(t *testing.T) { checkExecutionLimits(t, load) })
+	t.Run("wasm", func(t *testing.T) { checkExecutionLimits(t, loadWASM) })
+}
+
+func checkExecutionLimits(t *testing.T, loader func(*testing.T, ir.Program) api.Plugin) {
 	for _, tc := range []struct {
 		name string
 		edit func(*ir.Program)
@@ -155,14 +160,14 @@ func TestExecutionLimits(t *testing.T) {
 			if tc.name == "cancel" {
 				h.cancel = cancel
 			}
-			got, err := run(ctx, load(t, p), h)
+			got, err := run(ctx, loader(t, p), h)
 			if err != tc.want || !reflect.DeepEqual(got, api.Result{}) {
 				t.Fatal(got, err)
 			}
 		})
 	}
 	for _, bad := range []string{strings.Replace(page, "../data/a", "https://denied.example/x", 1), strings.Replace(page, "alpha.bin", "../x", 1), strings.Replace(page, "alpha.bin", `a.bin","name":"b.bin`, 1), strings.Replace(page, "<a", "<a></a><a", 1), "\xff"} {
-		out, err := run(t.Context(), load(t, program(t, "session")), &replay{code: 200, text: bad})
+		out, err := run(t.Context(), loader(t, program(t, "session")), &replay{code: 200, text: bad})
 		if err == nil || !reflect.DeepEqual(out, api.Result{}) {
 			t.Fatal("malformed response accepted")
 		}
@@ -189,6 +194,11 @@ func literal(typ, s string) ir.Node {
 }
 
 func TestControlFlow(t *testing.T) {
+	t.Run("dsl", func(t *testing.T) { checkControlFlow(t, load) })
+	t.Run("wasm", func(t *testing.T) { checkControlFlow(t, loadWASM) })
+}
+
+func checkControlFlow(t *testing.T, loader func(*testing.T, ir.Program) api.Plugin) {
 	p := program(t, "session")
 	s := func(x string) ir.Node { return literal("text", x) }
 	local := node("let", "void", s("a"))
@@ -210,12 +220,12 @@ func TestControlFlow(t *testing.T) {
 	fail := node("fail", "void")
 	fail.Name = "unsupported"
 	p.Functions[0].Body = []ir.Node{local, loop, cond, fail}
-	out, err := run(t.Context(), load(t, p), nil)
+	out, err := run(t.Context(), loader(t, p), nil)
 	if err != nil || out.Metadata == nil || out.Metadata.Name != "azzz" || out.Metadata.Size == nil || *out.Metadata.Size != 12 {
 		t.Fatal(err)
 	}
 	p.Functions[0].Body[1].Count = 256
-	if _, err = run(t.Context(), load(t, p), nil); err != api.Limit {
+	if _, err = run(t.Context(), loader(t, p), nil); err != api.Limit {
 		t.Fatal("loop step bound", err)
 	}
 	p.Functions[0].Body[1].Count = 257
@@ -223,13 +233,13 @@ func TestControlFlow(t *testing.T) {
 		t.Fatal("excess count")
 	}
 	p.Functions[0].Body = []ir.Node{node("filename", "void", node("replace", "string", s(strings.Repeat("a", 65536)), s("a"), s(strings.Repeat("x", 65536))))}
-	if _, err = run(t.Context(), load(t, p), nil); err != api.Limit {
+	if _, err = run(t.Context(), loader(t, p), nil); err != api.Limit {
 		t.Fatal("unbounded replacement", err)
 	}
 	p.Manifest.Permissions.Features = append(p.Manifest.Permissions.Features, "sleep")
 	p.Manifest.Limits.Millis = 10
 	p.Functions[0].Body = []ir.Node{node("sleep", "void", literal("i64", "10"))}
-	if _, err = run(t.Context(), load(t, p), &replay{}); err != api.Limit {
+	if _, err = run(t.Context(), loader(t, p), &replay{}); err != api.Limit {
 		t.Fatal("sleep deadline", err)
 	}
 }
