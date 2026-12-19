@@ -1,0 +1,476 @@
+package download
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/geekjapan/JD-2J/internal/network"
+	_ "modernc.org/sqlite"
+)
+
+type Options struct {
+	Jobs, Connections, Retries int
+	BytesPerSecond             int64
+	FixtureOrigin              string
+	Timeout                    time.Duration
+}
+
+type Job struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	State    string `json:"state"`
+	Priority int    `json:"priority"`
+	Parts    int    `json:"parts"`
+	Total    int64  `json:"total"`
+	Received int64  `json:"received"`
+	SHA256   string `json:"sha256,omitempty"`
+	Failure  string `json:"error,omitempty"`
+	Retries  int    `json:"retries"`
+}
+
+type Engine struct {
+	*storage
+	db      *sql.DB
+	opt     Options
+	client  *http.Client
+	slots   chan struct{}
+	limiter limiter
+	fault   func(string) error
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS jobs(
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, expected TEXT NOT NULL, size INTEGER,
+ priority INTEGER NOT NULL, parts INTEGER NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL,
+ total INTEGER NOT NULL DEFAULT -1, source TEXT NOT NULL DEFAULT '', etag TEXT NOT NULL DEFAULT '',
+ sha TEXT NOT NULL DEFAULT '', failure TEXT NOT NULL DEFAULT '', retries INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_name ON jobs(name)
+ WHERE state NOT IN ('cancelled','complete');
+CREATE TABLE IF NOT EXISTS blocks(
+ id TEXT NOT NULL REFERENCES jobs(id), start INTEGER NOT NULL, end INTEGER NOT NULL, digest TEXT NOT NULL,
+ PRIMARY KEY(id,start), CHECK(0<=start AND start<end)
+);
+PRAGMA user_version=1;`
+
+func (s *storage) checkPrivate(file string) error {
+	name := filepath.Join(privateDir, file)
+	info, err := s.root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return ErrName
+	}
+	f, err := s.root.Open(name)
+	if err != nil {
+		return ErrDisk
+	}
+	defer f.Close()
+	actual, e := f.Stat()
+	if e != nil || !os.SameFile(info, actual) || !singleLink(f, actual) {
+		return ErrName
+	}
+	return nil
+}
+
+func Open(dir string, opt Options) (*Engine, error) {
+	if opt.Jobs == 0 {
+		opt.Jobs = 2
+	}
+	if opt.Connections == 0 {
+		opt.Connections = 4
+	}
+	if opt.Timeout == 0 {
+		opt.Timeout = 24 * time.Hour
+	}
+	if opt.Jobs < 1 || opt.Jobs > 32 || opt.Connections < 1 || opt.Connections > 32 || opt.BytesPerSecond < 0 || opt.Retries < 0 || opt.Retries > 10 || opt.Timeout < 0 {
+		return nil, ErrState
+	}
+	s, err := openStorage(dir)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.root.Close()
+		}
+	}()
+	for _, name := range []string{"queue.db", "queue.db-journal", "worker.lock"} {
+		if err = s.checkPrivate(name); err != nil {
+			return nil, err
+		}
+	}
+	path := filepath.ToSlash(filepath.Join(s.dir, privateDir, "queue.db"))
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	db, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		return nil, ErrDisk
+	}
+	defer func() {
+		if !ok {
+			db.Close()
+		}
+	}()
+	db.SetMaxOpenConns(1)
+	var v int
+	if db.QueryRow("PRAGMA user_version").Scan(&v) != nil {
+		return nil, ErrDisk
+	}
+	if v != 0 && v != 1 {
+		return nil, ErrState
+	}
+	if v == 0 {
+		if _, err = db.Exec(schema); err != nil {
+			return nil, ErrDisk
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err = s.root.Chmod(filepath.Join(privateDir, "queue.db"), 0600); err != nil {
+			return nil, ErrDisk
+		}
+	}
+	ok = true
+	policy := network.Policy{FixtureOrigin: opt.FixtureOrigin, MaxConnections: opt.Connections}
+	return &Engine{storage: s, db: db, opt: opt, client: network.Client(policy), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}, nil
+}
+
+func (e *Engine) Close() error {
+	e.client.CloseIdleConnections()
+	return errors.Join(e.db.Close(), e.root.Close())
+}
+
+func (e *Engine) Add(spec Spec) (Job, error) {
+	if err := spec.Validate(); err != nil {
+		return Job{}, err
+	}
+	if err := e.free(spec.Name); err != nil {
+		return Job{}, err
+	}
+	if spec.Parts == 0 {
+		spec.Parts = 1
+	}
+	id := rand.Text()
+	_, err := e.db.Exec(`INSERT INTO jobs(id,name,url,expected,size,priority,parts,state,created)
+ VALUES(?,?,?,?,?,?,?,'queued',?)`, id, spec.Name, spec.URL, strings.ToLower(spec.SHA256), spec.Size, spec.Priority, spec.Parts, time.Now().UnixNano())
+	if err != nil {
+		var n int
+		if e.db.QueryRow("SELECT count(*) FROM jobs WHERE name=? AND state NOT IN ('cancelled','complete')", spec.Name).Scan(&n) == nil && n > 0 {
+			return Job{}, ErrCollision
+		}
+		return Job{}, ErrDisk
+	}
+	return e.Get(id)
+}
+
+const jobColumns = `SELECT id,name,state,priority,parts,total,
+ CASE WHEN state='complete' THEN total ELSE COALESCE((SELECT sum(end-start) FROM blocks b WHERE b.id=jobs.id),0) END,
+ sha,failure,retries FROM jobs `
+
+func scan(row interface{ Scan(...any) error }) (Job, error) {
+	var j Job
+	err := row.Scan(&j.ID, &j.Name, &j.State, &j.Priority, &j.Parts, &j.Total, &j.Received, &j.SHA256, &j.Failure, &j.Retries)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, ErrState
+	}
+	if err != nil {
+		return Job{}, ErrDisk
+	}
+	return j, nil
+}
+
+func (e *Engine) Get(id string) (Job, error) { return scan(e.db.QueryRow(jobColumns+"WHERE id=?", id)) }
+func (e *Engine) List() ([]Job, error) {
+	rows, err := e.db.Query(jobColumns + "ORDER BY created,id")
+	if err != nil {
+		return nil, ErrDisk
+	}
+	defer rows.Close()
+	jobs := []Job{}
+	for rows.Next() {
+		j, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	if rows.Err() != nil {
+		return nil, ErrDisk
+	}
+	return jobs, nil
+}
+
+func (e *Engine) change(query string, args ...any) error {
+	r, err := e.db.Exec(query, args...)
+	if err != nil {
+		return ErrDisk
+	}
+	if n, err := r.RowsAffected(); err != nil || n != 1 {
+		return ErrState
+	}
+	return nil
+}
+
+func (e *Engine) Control(id, action string) (Job, error) {
+	var expr string
+	switch action {
+	case "pause":
+		expr = `SET state=CASE state WHEN 'running' THEN 'pausing' WHEN 'queued' THEN 'paused' ELSE state END WHERE id=? AND state IN ('queued','running','pausing','paused')`
+	case "cancel":
+		expr = `SET state=CASE WHEN state IN ('running','pausing','cancelling') THEN 'cancelling' ELSE 'cancelled' END WHERE id=? AND state NOT IN ('publishing','complete')`
+	case "resume":
+		expr = `SET state='queued',failure='',retries=0 WHERE id=? AND state IN ('paused','failed','queued')`
+	default:
+		return Job{}, ErrState
+	}
+	if err := e.change("UPDATE jobs "+expr, id); err != nil {
+		return Job{}, err
+	}
+	return e.Get(id)
+}
+
+func (e *Engine) lock() (*os.File, error) {
+	path := filepath.Join(privateDir, "worker.lock")
+	f, err := e.root.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, ErrDisk
+	}
+	if err = lockFile(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (e *Engine) point(k string) error {
+	if e.fault != nil {
+		return e.fault(k)
+	}
+	return nil
+}
+
+func (e *Engine) recover() error {
+	_, err := e.db.Exec(`UPDATE jobs SET state=CASE state WHEN 'pausing' THEN 'paused' WHEN 'cancelling' THEN 'cancelled' ELSE 'queued' END
+ WHERE state IN ('running','pausing','cancelling')`)
+	if err != nil {
+		return ErrDisk
+	}
+	rows, err := e.db.Query("SELECT id FROM jobs WHERE state IN ('complete','cancelled')")
+	if err != nil {
+		return ErrDisk
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil || !validName(id) {
+			return ErrState
+		}
+		if err := e.root.Remove(stageName(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return ErrDisk
+		}
+	}
+	if rows.Err() != nil {
+		return ErrDisk
+	}
+	return nil
+}
+
+func (e *Engine) pending(id string) ([]string, error) {
+	rows, err := e.db.Query(`SELECT id FROM jobs WHERE state IN ('queued','publishing') AND (?='' OR id=?)
+ ORDER BY state='publishing' DESC,priority DESC,created,id`, id, id)
+	if err != nil {
+		return nil, ErrDisk
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var key string
+		if rows.Scan(&key) != nil {
+			return nil, ErrDisk
+		}
+		ids = append(ids, key)
+	}
+	if rows.Err() != nil {
+		return nil, ErrDisk
+	}
+	if id != "" && len(ids) == 0 {
+		j, err := e.Get(id)
+		if err != nil || j.State != "complete" {
+			return nil, ErrState
+		}
+	}
+	return ids, nil
+}
+
+// Run drains a finite priority-ordered snapshot so new arrivals cannot starve earlier jobs.
+func (e *Engine) Run(ctx context.Context, id string) error {
+	lock, err := e.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = e.recover(); err != nil {
+		return err
+	}
+	return e.drain(ctx, id)
+}
+
+// Watch accepts new queue entries between snapshots and holds the sole writer lock.
+func (e *Engine) Watch(ctx context.Context, ready func() error) error {
+	lock, err := e.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = e.recover(); err != nil {
+		return err
+	}
+	if err = ready(); err != nil {
+		return err
+	}
+	for {
+		if err = e.drain(ctx, ""); err != nil {
+			var pending int
+			if e.db.QueryRow("SELECT count(*) FROM jobs WHERE state='publishing'").Scan(&pending) != nil || pending > 0 || errors.Is(err, ErrDisk) {
+				return err
+			}
+		}
+		if err = delay(ctx, 200*time.Millisecond); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *Engine) drain(ctx context.Context, id string) error {
+	ids, err := e.pending(id)
+	if err != nil {
+		return err
+	}
+	results := make(chan error, e.opt.Jobs)
+	var first error
+	active := 0
+	for len(ids) > 0 || active > 0 {
+		for len(ids) > 0 && active < e.opt.Jobs && ctx.Err() == nil {
+			key := ids[0]
+			ids = ids[1:]
+			active++
+			go func() { results <- e.runJob(ctx, key) }()
+		}
+		if active == 0 {
+			break
+		}
+		if err := <-results; err != nil && first == nil {
+			first = err
+		}
+		active--
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return first
+}
+
+func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc, done chan<- struct{}) {
+	defer close(done)
+	t := time.NewTicker(75 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			var state string
+			if e.db.QueryRow("SELECT state FROM jobs WHERE id=?", id).Scan(&state) != nil || state != "running" {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) runJob(parent context.Context, id string) error {
+	job, err := e.Get(id)
+	if err != nil {
+		return err
+	}
+	if job.State == "publishing" {
+		return e.finish(parent, job)
+	}
+	if job.State != "queued" {
+		return nil
+	}
+	if err = e.change("UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, e.opt.Timeout)
+	done := make(chan struct{})
+	go e.watch(ctx, id, cancel, done)
+	size, sum, err := e.download(ctx, job)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = e.change("UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, size, id)
+	}
+	cancel()
+	<-done
+	if err == nil {
+		job.Total = size
+		job.SHA256 = sum
+		return e.finish(parent, job)
+	}
+	reason := err.Error()
+	state := "failed"
+	if errors.Is(err, context.Canceled) {
+		state = "paused"
+		reason = ""
+	}
+	if e.change(`UPDATE jobs SET state=CASE state WHEN 'pausing' THEN 'paused' WHEN 'cancelling' THEN 'cancelled' ELSE ? END,
+ failure=CASE WHEN state='running' THEN ? ELSE '' END WHERE id=? AND state IN ('running','pausing','cancelling')`, state, reason, id) != nil {
+		return ErrDisk
+	}
+	latest, check := e.Get(id)
+	if check != nil {
+		return check
+	}
+	if latest.State == "paused" || latest.State == "cancelled" {
+		return nil
+	}
+	return err
+}
+
+func (e *Engine) finish(ctx context.Context, j Job) error {
+	if err := e.point("before-link"); err != nil {
+		return err
+	}
+	if err := e.publish(ctx, j.ID, j.Name, j.Total, j.SHA256); err != nil {
+		return err
+	}
+	if err := e.point("after-link"); err != nil {
+		return err
+	}
+	if err := e.change("UPDATE jobs SET state='complete' WHERE id=? AND state='publishing'", j.ID); err != nil {
+		return err
+	}
+	if err := e.point("after-complete"); err != nil {
+		return err
+	}
+	if err := e.root.Remove(stageName(j.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return ErrDisk
+	}
+	return nil
+}
