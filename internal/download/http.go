@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
 )
 
@@ -30,7 +31,7 @@ func (s Spec) Validate() error {
 	if _, err := network.Parse(s.URL); err != nil {
 		return err
 	}
-	if !validName(s.Name) {
+	if !filename.Valid(s.Name) {
 		return ErrName
 	}
 	if s.Size != nil && *s.Size < 0 || s.Parts < 0 || s.Parts > 16 || s.Priority < -10 || s.Priority > 10 {

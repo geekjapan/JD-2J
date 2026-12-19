@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
 	_ "modernc.org/sqlite"
 )
@@ -24,6 +25,7 @@ type Options struct {
 	BytesPerSecond             int64
 	FixtureOrigin              string
 	Timeout                    time.Duration
+	Authority                  Authority
 }
 
 type Job struct {
@@ -63,7 +65,11 @@ CREATE TABLE IF NOT EXISTS blocks(
  id TEXT NOT NULL REFERENCES jobs(id), start INTEGER NOT NULL, end INTEGER NOT NULL, digest TEXT NOT NULL,
  PRIMARY KEY(id,start), CHECK(0<=start AND start<end)
 );
-PRAGMA user_version=1;`
+CREATE TABLE IF NOT EXISTS operations(
+ principal TEXT NOT NULL, ticket TEXT NOT NULL, id TEXT NOT NULL UNIQUE, intent BLOB NOT NULL,
+ state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(principal,ticket)
+);
+PRAGMA user_version=2;`
 
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
@@ -139,11 +145,11 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if db.QueryRow("PRAGMA user_version").Scan(&v) != nil {
 		return nil, ErrDisk
 	}
-	if v != 0 && v != 1 {
+	if v < 0 || v > 2 {
 		return nil, ErrState
 	}
-	if v == 0 {
-		if _, err = db.Exec(schema); err != nil {
+	if v < 2 {
+		if _, err = db.Exec("BEGIN IMMEDIATE;" + schema + "COMMIT;"); err != nil {
 			return nil, ErrDisk
 		}
 	}
@@ -176,16 +182,28 @@ func (e *Engine) Add(spec Spec) (Job, error) {
 		spec.Parts = 1
 	}
 	id := rand.Text()
-	_, err := e.db.Exec(`INSERT INTO jobs(id,name,url,expected,size,priority,parts,state,created)
- VALUES(?,?,?,?,?,?,?,'queued',?)`, id, spec.Name, spec.URL, strings.ToLower(spec.SHA256), spec.Size, spec.Priority, spec.Parts, time.Now().UnixNano())
-	if err != nil {
-		var n int
-		if e.db.QueryRow("SELECT count(*) FROM jobs WHERE name=? AND state NOT IN ('cancelled','complete')", spec.Name).Scan(&n) == nil && n > 0 {
-			return Job{}, ErrCollision
-		}
-		return Job{}, ErrDisk
+	if err := enqueue(e.db, id, spec); err != nil {
+		return Job{}, err
 	}
 	return e.Get(id)
+}
+
+func enqueue(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, id string, spec Spec) error {
+	r, err := db.Exec(`INSERT INTO jobs(id,name,url,expected,size,priority,parts,state,created)
+ VALUES(?,?,?,?,?,?,?,'queued',?) ON CONFLICT DO NOTHING`, id, spec.Name, spec.URL, strings.ToLower(spec.SHA256), spec.Size, spec.Priority, spec.Parts, time.Now().UnixNano())
+	if err != nil {
+		return ErrDisk
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return ErrDisk
+	}
+	if n != 1 {
+		return ErrCollision
+	}
+	return nil
 }
 
 const jobColumns = `SELECT id,name,state,priority,parts,total,
@@ -295,7 +313,7 @@ func (e *Engine) recover() error {
 	defer rows.Close()
 	for rows.Next() {
 		var id string
-		if rows.Scan(&id) != nil || !validName(id) {
+		if rows.Scan(&id) != nil || !filename.Valid(id) {
 			return ErrState
 		}
 		if err := e.discard(id); err != nil {
@@ -499,7 +517,7 @@ func (e *Engine) finish(ctx context.Context, j Job) error {
 	return e.discard(j.ID)
 }
 func (e *Engine) discard(id string) error {
-	if !validName(id) {
+	if !filename.Valid(id) {
 		return ErrName
 	}
 	for _, path := range []string{stageName(id) + ".verified", stageName(id)} {

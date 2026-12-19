@@ -1,0 +1,122 @@
+// Package sdk dispatches built-in plugins. External code runs only in an isolated runtime.
+package sdk
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+)
+
+// Begin is only for a new user decision. The caller must durably save the key before returning.
+func Begin(save func(string) error) (string, error) {
+	if save == nil {
+		return "", api.Invalid
+	}
+	var b [16]byte
+	rand.Read(b[:])
+	key := hex.EncodeToString(b[:])
+	if err := save(key); err != nil {
+		return "", api.Unavailable
+	}
+	return key, nil
+}
+
+type scoped struct {
+	host               api.Host
+	grant              func() api.Grant
+	m                  api.Manifest
+	requests, received atomic.Int64
+}
+
+func (h *scoped) NowMS() int64 { return h.host.NowMS() }
+func (h *scoped) Sleep(ctx context.Context, millis int64) error {
+	if h.grant().Check(h.m) != nil || !slices.Contains(h.m.Permissions.Features, "sleep") {
+		return api.Denied
+	}
+	if millis < 0 || millis > int64(h.m.Limits.Millis) {
+		return api.Limit
+	}
+	return api.Public(h.host.Sleep(ctx, millis))
+}
+
+func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
+	p := h.m.Permissions
+	if h.grant().Check(h.m) != nil || !p.Allows(r.URL, "http") || r.Session && !slices.Contains(p.Features, "session") {
+		return api.Response{}, api.Denied
+	}
+	if r.Method != "GET" || len(r.Body) > 0 {
+		return api.Response{}, api.Unsupported
+	}
+	if ctx.Err() != nil {
+		return api.Response{}, api.Public(ctx.Err())
+	}
+	if h.requests.Add(1) > int64(h.m.Limits.Requests) {
+		return api.Response{}, api.Limit
+	}
+	out, err := h.host.Fetch(ctx, r)
+	if err != nil {
+		return api.Response{}, api.Public(err)
+	}
+	if h.grant().Check(h.m) != nil {
+		return api.Response{}, api.Denied
+	}
+	if h.received.Add(int64(len(out.Body))) > int64(h.m.Limits.ResponseBytes) {
+		return api.Response{}, api.Limit
+	}
+	return out, nil
+}
+
+func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, current func() api.Grant) (api.Result, error) {
+	empty := api.Result{}
+	if p == nil || host == nil || current == nil {
+		return empty, api.Invalid
+	}
+	m := p.Manifest()
+	if err := current().Request(m, r); err != nil {
+		return empty, err
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, api.Public(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(m.Limits.Millis)*time.Millisecond)
+	defer cancel()
+	out, err := p.Invoke(ctx, r, &scoped{host: host, grant: current, m: m})
+	if err != nil {
+		return empty, api.Public(err)
+	}
+	if ctx.Err() != nil {
+		return empty, api.Public(ctx.Err())
+	}
+	if out.API != api.Version {
+		return empty, api.UnknownVersion
+	}
+	g := current()
+	if err = g.Request(m, r); err != nil {
+		return empty, err
+	}
+	if out.Plan != nil {
+		if err = g.Plan(m, *out.Plan, time.UnixMilli(host.NowMS())); err != nil {
+			return empty, err
+		}
+	}
+	if out.URL != "" && !m.Permissions.Allows(out.URL, "") {
+		return empty, api.Denied
+	}
+	if len(out.Links) > 256 {
+		return empty, api.Limit
+	}
+	for _, link := range out.Links {
+		if !m.Permissions.Allows(link, "links") {
+			return empty, api.Denied
+		}
+	}
+	if out.Metadata != nil && !slices.Contains(m.Permissions.Features, "metadata") {
+		return empty, api.Denied
+	}
+	return out, nil
+}

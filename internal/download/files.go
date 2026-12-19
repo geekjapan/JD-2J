@@ -10,9 +10,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/geekjapan/JD-2J/internal/filename"
 )
 
 var (
@@ -28,25 +27,6 @@ var (
 )
 
 const privateDir = ".jd2j"
-
-func validName(s string) bool {
-	if !utf8.ValidString(s) || len(s) == 0 || len(s) > 240 || strings.HasPrefix(s, ".") || strings.Trim(s, " .") != s ||
-		strings.ContainsAny(s, "<>:\"/\\|?*") || strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.In(r, unicode.Cf) }) != -1 {
-		return false
-	}
-	stem, _, _ := strings.Cut(strings.ToUpper(s), ".")
-	stem = strings.TrimRight(stem, " ")
-	switch stem {
-	case "CON", "PRN", "NUL", "AUX", "CONIN$", "CONOUT$":
-		return false
-	}
-	for _, base := range []string{"COM", "LPT"} {
-		if suffix, ok := strings.CutPrefix(stem, base); ok && utf8.RuneCountInString(suffix) == 1 && strings.Contains("0123456789¹²³", suffix) {
-			return false
-		}
-	}
-	return true
-}
 
 type storage struct {
 	root *os.Root
@@ -87,7 +67,7 @@ func openStorage(dir string) (*storage, error) {
 }
 
 func (s *storage) free(name string) error {
-	if !validName(name) {
+	if !filename.Valid(name) {
 		return ErrName
 	}
 	if _, e := s.root.Lstat(name); errors.Is(e, fs.ErrNotExist) {
@@ -101,7 +81,7 @@ func (s *storage) free(name string) error {
 func stageName(id string) string { return filepath.Join(privateDir, id+".part") }
 
 func (s *storage) openStage(id string, write bool) (*os.File, error) {
-	if !validName(id) {
+	if !filename.Valid(id) {
 		return nil, ErrName
 	}
 	path := stageName(id)
@@ -180,7 +160,7 @@ func verify(ctx context.Context, f *os.File, size int64, expected string) (strin
 }
 
 func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum string) (result error) {
-	if !validName(name) || sum == "" {
+	if !filename.Valid(name) || sum == "" {
 		return ErrName
 	}
 	f, err := s.openStage(id, false)

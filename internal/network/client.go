@@ -25,6 +25,7 @@ type Policy struct {
 	FixtureOrigin  string
 	MaxConnections int
 	FixtureRoots   *x509.CertPool
+	Reauthorize    func(*url.URL) bool
 }
 
 func Parse(raw string) (*url.URL, error) {
@@ -58,7 +59,7 @@ func (p Policy) Check(u *url.URL) error {
 		return ErrDenied
 	}
 	origin := Origin(u)
-	if p.Origins != nil && !slices.Contains(p.Origins, origin) {
+	if p.Origins != nil && !slices.Contains(p.Origins, origin) || p.Reauthorize != nil && !p.Reauthorize(u) {
 		return ErrDenied
 	}
 	if p.FixtureOrigin != "" {
