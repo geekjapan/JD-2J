@@ -13,7 +13,8 @@ class RightsTests(unittest.TestCase):
             root = Path(tmp)
             (root / 'sample.txt').write_bytes(b'synthetic CI rejection control')
             row = dict(sha256=files(root)['sample.txt'], decision='ALLOW', license='MIT')
-            verify(root, {'sample.txt': row})
+            with self.assertRaisesRegex(ValueError, 'missing review evidence'):
+                verify(root, {'sample.txt': row})
 
     def test_markers_are_not_grants(self):
         sample = '// "AppWork Utilities" License\npackage t;\n// GNU Lesser General Public License\n'
