@@ -9,7 +9,7 @@
   };
   const errors = {400:"入力内容を確認してください。",401:"接続が失効しました。再接続してください。",403:"この操作は許可されていません。",
     404:"対象がありません。",409:"同名のファイル、または最新の転送状態を確認してください。",429:"リクエストが多すぎます。少し待ってください。"};
-  let token = "", role = "", page = "queue", snapshot, timer;
+  let token = "", approval = "", role = "", page = "queue", snapshot, timer;
   const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
   const elem = (tag,text) => {
     const node = document.createElement(tag);
@@ -65,6 +65,9 @@
 
   function disconnect() {
     token = "";
+    approval = "";
+    byId("revoke").textContent = "";
+    byId("revoke").hidden = true;
     role = "";
     snapshot = undefined;
     document.querySelector(".skip").hidden = true;
@@ -90,7 +93,15 @@
     try {
       await request("leave",{});
     } catch (e) {
-      if (e!==401) throw e;
+      if (e!==401) {
+        if (role && e!=="ended") {
+          const help = byId("revoke");
+          help.textContent = "解除を再試行するか、デーモンの端末で実行してください　revoke " + approval;
+          help.hidden = false;
+          help.scrollIntoView({block:"nearest"});
+        }
+        throw e;
+      }
     }
     disconnect();
   }
@@ -104,6 +115,7 @@
     const pair = await request("pair",{});
     if (!/^[A-Z2-7]{10}$/.test(pair.code) || !/^[A-Z2-7]{26}$/.test(pair.token)) throw 400;
     token = pair.token;
+    approval = pair.code;
     let failures = 0;
     byId("pair-help").textContent = "デーモンの端末に次のコマンドを入力してください。";
     byId("pair-roles").hidden = false;
@@ -211,10 +223,11 @@
     }
     const changed = ["plugins","origins"].some(key=>JSON.stringify(snapshot?.[key])!==JSON.stringify(data[key]));
     const accountsChanged = JSON.stringify(snapshot?.sites)!==JSON.stringify(data.sites);
+    const previous = snapshot;
     snapshot = data;
     byId("count").textContent = data.jobs.filter(j=>j.state!=="complete").length;
     byId("finished").textContent = data.jobs.filter(j=>j.state==="complete").length;
-    if (changed) plugins();
+    if (changed) plugins(previous);
     if (accountsChanged || changed) sites();
     if (page === "queue" || page === "done") render();
   }
@@ -356,12 +369,14 @@
     }
   }
 
-  function plugins() {
+  function plugins(previous) {
     const list = byId("plugin-list");
     const focused = document.activeElement.closest("[data-plugin]")?.dataset.plugin;
     const wasRun = document.activeElement.classList.contains("primary");
-    list.replaceChildren();
+    const old = new Map([...list.children].map(card=>[card.dataset.plugin,card]));
     for (const [id,enabled] of Object.entries(snapshot.plugins)) {
+      const current = old.get(id);
+      if (current && previous?.plugins[id]===enabled && previous.origins[id]===snapshot.origins[id]) continue;
       const card = elem("div");
       card.className = "card plugin";
       card.dataset.plugin = id;
@@ -399,7 +414,8 @@
         actions.append(run);
       }
       card.append(heading,actions);
-      list.append(card);
+      if (current) current.replaceWith(card);
+      else list.append(card);
       if (id===focused) {
         const target = wasRun && actions.querySelector(".primary") || actions.querySelector("button");
         (target || byId("main")).focus();
@@ -461,7 +477,7 @@
       byId("accounts").append(li);
     }
     const actions = {grant:"接続承認",revoke:"接続解除",rejected:"承認拒否",admin:"管理画面",jobs:"追加",
-      control:"転送操作",settings:"設定変更",accounts:"アカウント管理",sites:"取得先の参照",plugins:"プラグイン設定",preview:"動作確認"};
+      leave:"接続終了",control:"転送操作",settings:"設定変更",accounts:"アカウント管理",sites:"取得先の参照",plugins:"プラグイン設定",preview:"動作確認"};
     byId("log").replaceChildren(...data.log.reverse().map(item => {
       const li = elem("li");
       li.append(elem("small",new Date(item.time_ms).toLocaleString("ja-JP")),elem("span",item.actor),

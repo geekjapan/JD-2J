@@ -1,7 +1,10 @@
 "use strict";
 const find = selector => document.querySelector(selector);
 const id = name => document.getElementById(name);
-const signal = event => fetch("/probe/" + event, {credentials:"omit",cache:"no-store"});
+async function signal(event) {
+  const res = await fetch("/probe/" + event, {credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(8000)});
+  check(res.status===204);
+}
 let stage = "start";
 function check(value) {
   if (!value) throw new Error(stage);
@@ -97,15 +100,18 @@ async function run() {
   await until("account",()=>id("accounts").textContent.includes("testreader"));
   await page("plugins");
   const plugin='[data-plugin="example-crawler"]';
+  const alias='[data-plugin="example-hoster"]';
   click(find(plugin+" button"));
+  const editing=find(alias+" input");
+  editing.value=config.origin;
+  editing.focus();
   await until("enable",()=>find(plugin+" .primary"));
-  check(document.activeElement===find(plugin+" button"));
+  check(document.activeElement===editing && find(alias+" input").value===config.origin);
   click(find(plugin+" .primary"));
   await until("preview",()=>id("notice").textContent.includes("example.bin"));
-  const alias='[data-plugin="example-hoster"]';
-  find(alias+" input").value=config.origin;
   click(find(alias+" button"));
   await until("enable-hoster",()=>find(alias+" .primary"));
+  check(document.activeElement===find(alias+" button"));
   await page("settings");
   const site=id("site");
   site.elements.alias.value="library";
@@ -159,6 +165,7 @@ async function run() {
   await page("queue");
   add("/busy","background.bin");
   await until("background",()=>row()?.dataset.state==="running" && row().querySelector("progress").value>0);
+  await signal("transferring");
   await page("history");
   await until("logs",()=>id("log").textContent.includes("転送操作"));
   check(!document.body.textContent.includes("PRIVATE") && !document.body.textContent.includes(code));
@@ -172,10 +179,12 @@ async function run() {
   click(id("leave"));
   await until("busy",()=>id("error").textContent && !id("leave").hasAttribute("aria-disabled"));
   check(!id("workspace").hidden && id("identity").textContent);
+  check(!id("revoke").hidden && id("revoke").textContent.includes("revoke "+code));
   window.fetch = send;
   click(id("leave"));
   await until("leave",()=>id("workspace").hidden);
   check(id("workspace").hidden && !id("jobs").children.length && !id("log").children.length);
+  check(id("revoke").hidden && !document.body.textContent.includes(code));
   check(!id("accounts").textContent && !id("identity").textContent && !id("finished").textContent);
   await signal("detached");
 }

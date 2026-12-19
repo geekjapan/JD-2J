@@ -96,7 +96,7 @@ func (c config) validate() bool {
 		}
 		seen[user.ID] = true
 		role := user.Role
-		if !account.MatchString(name) || name == "admin" || name == "reader" || name == "operator" ||
+		if !account.MatchString(name) || name == "console" || name == "admin" || name == "reader" || name == "operator" ||
 			role != "operator" && role != "reader" {
 			return false
 		}

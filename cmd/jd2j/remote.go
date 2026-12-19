@@ -55,6 +55,9 @@ func (p *peer) call(ctx context.Context, path, body string) ([]byte, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
+	if path == "leave" && res.StatusCode == http.StatusUnauthorized {
+		return nil, nil
+	}
 	if res.StatusCode/100 != 2 {
 		return nil, fmt.Errorf("daemon returned HTTP %d", res.StatusCode)
 	}

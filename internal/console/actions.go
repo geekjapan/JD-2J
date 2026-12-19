@@ -86,6 +86,7 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 			return 400, nil
 		}
 		delete(s.sessions, key)
+		s.audit(actor, "leave", 200)
 		return 200, struct{}{}
 	}
 	if role == "" {

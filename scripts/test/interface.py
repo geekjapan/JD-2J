@@ -304,8 +304,14 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             challenge if challenge.startswith('failed-') else 'no pairing request',
         )
         daemon.grant(challenge[5:])
-        for expected in ('configured', 'paused', 'mapped', 'close' if mode == 'desktop' else 'detached'):
-            actual = feedback.line()
+        final = 'close' if mode == 'desktop' else 'detached'
+        for expected in ('configured', 'paused', 'mapped', 'transferring', final):
+            try:
+                actual = feedback.line()
+            except queue.Empty:
+                with runner.server.lock:
+                    count = sum(path == '/busy' for path, *_ in runner.server.events)
+                raise RuntimeError(f'{mode} timeout waiting for {expected} (background requests {count})') from None
             detail = actual if actual.startswith('failed-') else 'unexpected signal'
             require(actual == expected, mode + ' expected ' + expected + ', ' + detail)
             print('interface-step', mode, expected, flush=True)

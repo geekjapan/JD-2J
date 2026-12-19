@@ -190,7 +190,7 @@ func TestAccessAndPreferences(t *testing.T) {
 			t.Fatal("plugin")
 		}
 	}
-	for _, body := range []string{`{"name":"operator","role":"reader"}`, `{"name":"test","role":"admin"}`, `{"name":"!","role":"reader"}`} {
+	for _, body := range []string{`{"name":"console","role":"operator"}`, `{"name":"operator","role":"reader"}`, `{"name":"test","role":"admin"}`, `{"name":"!","role":"reader"}`} {
 		call(t, s, admin.Token, "accounts", body, 400)
 	}
 	call(t, s, admin.Token, "accounts", `{"name":"team","role":"operator"}`, 200)
@@ -208,6 +208,9 @@ func TestAccessAndPreferences(t *testing.T) {
 	call(t, s, admin.Token, "accounts", `{"name":"team","role":"remove"}`, 200)
 	call(t, s, member.Token, "jobs", "", 401)
 	call(t, s, admin.Token, "leave", "{}", 200)
+	if event := s.log[len(s.log)-1]; event.Actor != "admin" || event.Action != "leave" || event.Status != 200 {
+		t.Fatal("unrecorded logout")
+	}
 	call(t, s, admin.Token, "admin", "", 401)
 	if err := s.db.SaveConsoleSettings([]byte("{}")); err != nil {
 		t.Fatal(err)
