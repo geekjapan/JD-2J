@@ -29,12 +29,12 @@ public final class {name} {parent} {{
 def fixture(root, version):
     root.mkdir()
     rows = {
-        'shared.Parent': f'package shared; public class Parent {{ public static final int V = {version}; }}',
-        'shared.Middle': 'package shared; public class Middle extends Parent {}',
+        'jd.plugins.Parent': f'package jd.plugins; public class Parent {{ public static final int V = {version}; }}',
+        'jd.plugins.Middle': 'package jd.plugins; public class Middle extends Parent {}',
         MAPPER: mapper('Mapper', version),
-        'jd.plugins.decrypter.Sibling': mapper('Sibling', 1, 'extends shared.Middle'),
+        'jd.plugins.decrypter.Sibling': mapper('Sibling', 1, 'extends jd.plugins.Middle'),
         'jd.plugins.hoster.Pending': """package jd.plugins.hoster;
-            import static shared.Parent.V;
+            import static jd.plugins.Parent.V;
             public class Pending { int n = V; }""",
         'jd.plugins.decrypter.Other': '// fixture ' + str(version) + '\n' + mapper('Other', 1),
         'jd.plugins.decrypter.Unchanged': mapper('Unchanged', 1),
@@ -113,11 +113,11 @@ class Tracking(unittest.TestCase):
         self.assertEqual(report['added'], ['jd.plugins.decrypter.New'])
         self.assertEqual(report['deleted'], ['jd.plugins.decrypter.Removed'])
         self.assertEqual(report['retire'], report['deleted'])
-        self.assertEqual(report['modified'], [MAPPER, 'shared.Parent'])
+        self.assertEqual(report['modified'], ['jd.plugins.Parent', MAPPER])
         self.assertEqual(report['changed_files'], 5)
         self.assertEqual(report['raw_only'], ['src/jd/plugins/decrypter/Other.java'])
         self.assertEqual(len(report['rights_review']), 5)
-        self.assertIn('shared.Middle', report['affected'])
+        self.assertIn('jd.plugins.Middle', report['affected'])
         self.assertEqual(
             set(report['results']),
             {
@@ -175,6 +175,11 @@ class Tracking(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, 'snapshot_changed'):
             again(MAPPER, name, replace(self.new, source=altered))
 
+    def test_isolation_required(self):
+        untrusted = replace(self.new, pin=dict(self.new.pin, url='svn://source.example/fixture'))
+        with self.assertRaisesRegex(Rejected, 'offline_lab_required'):
+            self.builder(MAPPER, 'src/jd/plugins/decrypter/Mapper.java', untrusted)
+
     def test_trust_coordinates(self):
         pinned = json.loads(PINS.read_bytes())['trunk']
         require_pin(pinned)
@@ -194,6 +199,42 @@ class Tracking(unittest.TestCase):
             with self.assertRaises(Rejected):
                 require_pin(bad)
 
+    def test_parent_alone(self):
+        base = fixture(self.root / 'shared1', 1)
+        old = snapshot(self.root, 30, base)
+        folder = shutil.copytree(base, self.root / 'shared2')
+        parent = folder / 'src/jd/plugins/Parent.java'
+        parent.write_text(parent.read_text().replace('V = 1', 'V = 2'), encoding='utf-8')
+        new = snapshot(self.root, 31, folder)
+        report = compare(old, new, self.store)
+        self.assertEqual(report['modified'], ['jd.plugins.Parent'])
+        self.assertEqual(
+            list(report['rebuild']), ['jd.plugins.decrypter.Sibling', 'jd.plugins.hoster.Pending']
+        )
+
+    def test_static_import_switch(self):
+        def nested(revision, owner):
+            root = self.root / f'nested-{revision}'
+            folder = root / 'src/jd/plugins'
+            (folder / 'decrypter').mkdir(parents=True)
+            (folder / 'Outer.java').write_text(
+                'package jd.plugins; public class Outer {'
+                'public static class A { public static int get() { return 1; } }'
+                'public static class B { public static int get() { return 2; } } }',
+                encoding='utf-8',
+            )
+            (folder / 'decrypter/Child.java').write_text(
+                f'package jd.plugins.decrypter; import static jd.plugins.Outer.{owner}.get;'
+                'public class Child { int run(){return get();} }',
+                encoding='utf-8',
+            )
+            return snapshot(root.parent, revision, root)
+
+        report = compare(nested(20, 'A'), nested(21, 'B'), self.store)
+        self.assertEqual(report['modified'], ['jd.plugins.decrypter.Child'])
+        self.assertEqual(report['raw_only'], [])
+        self.assertEqual(list(report['rebuild']), report['modified'])
+
     def test_do_not_guess(self):
         with self.assertRaisesRegex(Rejected, 'unexpected_revision'):
             compare(self.new, self.old, self.store)
@@ -211,7 +252,7 @@ class Tracking(unittest.TestCase):
             )
         for i, (file, reason) in enumerate(
             [
-                ('src/Broken.java', 'unresolved_dependency'),
+                ('src/jd/plugins/Broken.java', 'unresolved_dependency'),
                 ('build.xml', 'non_java_change'),
             ],
             3,

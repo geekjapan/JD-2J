@@ -59,6 +59,10 @@ class Snapshot:
     replica: Path
     pin: dict
 
+    @property
+    def fixture(self):
+        return re.fullmatch(r'svn://127\.0\.0\.1(?::[0-9]+)?/fixture', self.pin['url']) is not None
+
     def verify(self, store):
         p = self.pin
         if (
@@ -184,8 +188,8 @@ def compare(old, new, store, *, lab=None):
     changed_files = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
     if any(not p.startswith('src/') or not p.endswith('.java') for p in changed_files):
         raise Rejected('non_java_change')
-    official = old.pin['url'] == json.loads(PINS.read_bytes())['trunk']['url']
-    if official:
+    isolated = lab is not None or not old.fixture
+    if isolated:
         if lab is None:
             raise Rejected('offline_lab_required')
         a, b = [official_index(lab, s) for s in (old, new)]
@@ -228,7 +232,7 @@ def compare(old, new, store, *, lab=None):
         changed_files=len(changed_files),
         rights_review=sorted(changed_files),
         raw_only=sorted(changed_files - semantic_paths),
-        environment=dict(image=IMAGE, runtime=RUNTIME) if official else dict(fixture=True),
+        environment=dict(image=IMAGE, runtime=RUNTIME) if isolated else dict(fixture=True),
         affected=sorted(affected),
         retire=sorted(previous - current),
         rebuild={name: b[name][0] for name in sorted(affected & current)},
@@ -274,7 +278,7 @@ def follow(lab, before, after, old_pin, new_pin, store, recipes):
         raise Rejected('unexpected_revision')
     old, new = checkout(before, old_pin), checkout(after, new_pin)
     with tempfile.TemporaryDirectory(dir=lab) as scratch:
-        report = synchronize(old, new, store, Crawlers(Path(scratch), recipes), lab=lab)
+        report = synchronize(old, new, store, Crawlers(Path(scratch), recipes, lab=lab), lab=lab)
     report.update(poll_started=detected, elapsed_ns=time.monotonic_ns() - start)
     return report
 

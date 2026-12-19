@@ -40,7 +40,7 @@ def check_runtime(cache, approved_digest):
     return build
 
 
-def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None):
+def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -100,7 +100,7 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
     else:
         build = check_runtime(cache, approved_runtime)
         command.extend(['--mount', f'type=bind,src={build},dst=/build,readonly'])
-    if job == 'impact':
+    if job in ('impact','crawler'):
         if candidate is None:
             candidate = (
                 cache / 'full/trunk',
@@ -115,6 +115,12 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
         ):
             raise ValueError('unverified analysis input')
         command.extend(['--mount', f'type=bind,src={source},dst=/analysis,readonly'])
+    if job == 'crawler':
+        owner, revision = mapper
+        if (not re.fullmatch(r'jd\.plugins\.decrypter\.[A-Za-z_][A-Za-z_0-9]{0,200}',owner)
+                or type(revision) is not int or not 1 <= revision <= 999999999):
+            raise ValueError('invalid crawler entry')
+        command.extend(['-e', 'MAPPER=' + owner, '-e', f'REVISION=r{revision}'])
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
         command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])

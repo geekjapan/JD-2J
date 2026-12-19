@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -60,16 +61,33 @@ func fixture(t *testing.T) (Policy, []byte) {
 }
 
 func TestRegistryFetch(t *testing.T) {
-	p, raw := fixture(t)
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	p, signed := fixture(t)
+	ctx := t.Context()
+	open := func() *download.Engine {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := download.Open(dir, download.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	sender, db := open(), open()
+	if err := p.Install(ctx, sender, signed); err != nil {
 		t.Fatal(err)
 	}
-	db, err := download.Open(dir, download.Options{})
-	if err != nil {
+	site := filepath.Join(t.TempDir(), "registry")
+	if err := p.Stage(ctx, sender, site); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	serve := http.FileServer(http.Dir(site))
 	var mode atomic.Int32
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/example-crawler.dsl.jd2j" || r.Method != "GET" {
@@ -77,10 +95,10 @@ func TestRegistryFetch(t *testing.T) {
 		}
 		switch mode.Load() {
 		case 0:
-			w.Write(raw)
+			serve.ServeHTTP(w, r)
 		case 1:
 			w.Header().Set("Content-Length", "500")
-			w.Write(raw[:100])
+			w.Write(signed[:100])
 		case 2:
 			http.Redirect(w, r, "/other", 302)
 		case 3:
@@ -91,13 +109,12 @@ func TestRegistryFetch(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(s.Certificate())
 	netPolicy := network.Policy{FixtureOrigin: s.URL, FixtureRoots: roots, Origins: []string{s.URL}}
-	ctx := t.Context()
 	for _, endpoint := range []string{s.URL, "http://files.example", origin + "/path", origin + "?q=x"} {
 		if _, err := p.Fetch(ctx, endpoint); err == nil {
 			t.Fatal("unsafe registry accepted")
 		}
 	}
-	raw, err = p.fetch(ctx, s.URL, netPolicy)
+	raw, err := p.fetch(ctx, s.URL, netPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}

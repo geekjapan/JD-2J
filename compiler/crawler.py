@@ -6,10 +6,12 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import uuid
 
 from compiler.batch import assessment
 from compiler.driver import ROOT, build, diagnose, generate, invoke, wasm
 from compiler.lower import Rejected, translate
+from tools.m0.run_lab import launch
 
 
 @dataclass(frozen=True)
@@ -58,10 +60,13 @@ def replay(inspector, runtime, content, cases):
 
 
 class Crawlers:
-    def __init__(self, directory: Path, approvals: dict[str, Recipe]):
+    def __init__(self, directory: Path, approvals: dict[str, Recipe], *, lab=None):
+        self.lab = lab
         self.approvals = approvals
         self.directory = directory
         self.compiler, self.inspector = build(directory)
+        if lab is not None:
+            return
         subprocess.run(
             [
                 'javac',
@@ -107,27 +112,9 @@ class Crawlers:
             license=recipe.license,
             copyright=recipe.copyright,
         )
-        result = subprocess.run(
-            [
-                'java',
-                '-Xmx512m',
-                '-Djd2j.typed=true',
-                '-cp',
-                self.directory,
-                'Translate',
-                path,
-                self.directory / 'empty-classpath',
-                source['revision'],
-                owner,
-                'normalize',
-            ],
-            capture_output=True,
-            timeout=60,
-        )
-        if result.returncode:
-            raise diagnose(result.stderr)
+        typed = self.typed(snapshot, path, owner, revision)
         program, _ = translate(
-            result.stdout,
+            typed,
             data,
             source,
             [recipe.origin],
@@ -152,3 +139,40 @@ class Crawlers:
         )
         snapshot.checked_files()
         return dict(status='tested', plugin=recipe.plugin, record=row, payloads=payloads)
+
+    def typed(self, snapshot, path, owner, revision):
+        if self.lab is not None:
+            out = self.lab / ('crawler-' + uuid.uuid4().hex)
+            launch(
+                self.lab,
+                'crawler',
+                out,
+                candidate=(snapshot.source, snapshot.pin['sha256']),
+                mapper=(owner, revision),
+            )
+            failure = out / 'translation-error'
+            if failure.exists():
+                raise diagnose(failure.read_bytes())
+            return (out / 'mapper.typed').read_bytes()
+        if not snapshot.fixture:
+            raise Rejected('offline_lab_required')
+        result = subprocess.run(
+            [
+                'java',
+                '-Xmx512m',
+                '-Djd2j.typed=true',
+                '-cp',
+                self.directory,
+                'Translate',
+                path,
+                self.directory / 'empty-classpath',
+                f'r{revision}',
+                owner,
+                'normalize',
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if result.returncode:
+            raise diagnose(result.stderr)
+        return result.stdout

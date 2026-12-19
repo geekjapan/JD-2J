@@ -6,9 +6,9 @@
 
 1. 私有の開発環境で `python3 -m compiler.track trunk` を実行し、[固定版](../upstream/manifests/snapshots.json)との版差を確認します。1回の照会で終了します。認証情報を保存しません。SVN の応答だけで版を信頼せず、取得元・UUID・リビジョン・件数・全ファイルの集約 SHA-256 を独立に確認します。
 2. [M0 の隔離環境](verification/M0-LAB.md)にある固定版の依存関係を使います。新旧の版ごとに、checkout の外にある所有者専用の別ディレクトリを用意します。初回は取得先をまだ作成せず、信頼した制御プロセスから `compiler.track.follow(lab, before, after, old_pin, new_pin, store, recipes)` を呼びます。`lab` は固定環境のルート、`store` はその直下のリモートなしの bare Git です。パスは `pathlib.Path`。新旧の pin には `url`、`uuid`、`revision`、`files`、`sha256` を渡します。既存の `git` と `ref` があれば一緒に照合します。
-3. 直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。隔離した javac で Hoster、Crawler と共通部品を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
-4. `recipes` はクラス名から [Recipe](../compiler/crawler.py) への対応です。信頼した側で、対象の全ツリー、権利、クラス全体の対象範囲、Java の比較結果を固定します。更新対象は `normalize(String)` で同一 HTTPS 配信元のリンクを1件返す Crawler に限定しています。DSL と WASM を通常の実行環境に読み込んで各入力を比較します。未審査や不一致は保留です。取得物から認可やテストの期待値を生成しません。
-5. 結果には非公開のパスや生成物が含まれます。記録は隔離領域に限定し、公開用の集計を分けます。監視開始時刻から生成までと、変更発生からの待ち時間を区別します。検知や変換だけでは署名できません。
+3. 直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。固定した隔離環境の javac で `jd/plugins/` と `org/jdownloader/plugins/` の Java ファイル（ide・test・tests ディレクトリを除く）を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
+4. `recipes` はクラス名から [Recipe](../compiler/crawler.py) への対応です。信頼した側で、対象の全ツリー、権利、クラス全体の対象範囲、Java の比較結果を固定します。更新対象は `normalize(String)` で同一 HTTPS 配信元のリンクを1件返す Crawler に限定しています。選んだクラスの型付き構文木も同じ隔離環境で抽出し、DSL と WASM を通常の実行環境に読み込んで各入力を比較します。未審査や不一致は保留です。取得物から認可やテストの期待値を生成しません。
+5. 結果には非公開のパスや生成物が含まれます。記録は隔離領域に限定し、公開用の集計を分けます。照会開始時刻から生成までと、変更発生からの待ち時間を区別します。検知や変換だけでは署名できません。
 
 ## プラグインの審査と利用
 
@@ -44,5 +44,9 @@ set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://f
 python3 -m tools.distribution "$ASSETS" --draft-plan "$REVIEW" --verifier "$TRUSTED_PLUGINCTL" \
   --tag "$TAG" --public "$BUILD_PUBLIC_HEX" --reviewer "$REVIEW_PUBLIC_HEX"
 ```
+
+## 隔離経路の回帰検査
+
+固定した M0 環境を持つ開発者は、`python3 scripts/test/updates_svn.py --lab "$LAB"` で自作データに対しても隔離経路を検証できます。ローカル SVN の版をテスト用の固定座標にし、収集した2経路のキャッシュをそのまま再検証します。旧版と新版の影響解析、対象クラスの型解析はそれぞれ独立のネットワークなしのコンテナで実行します。別途 `python3 -m tools.m0.run_lab "$LAB" impact "$LAB/NEW_RESULT"` で公式固定版の宣言を再集計できます。両方とも出力を私有領域の外へ持ち出さないでください。
 
 [設計判断と信頼の前提](adr/0009-signed-updates.md)も確認してください。

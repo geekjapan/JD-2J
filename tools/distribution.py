@@ -23,7 +23,7 @@ PROGRAMS = {
     'desktop': 'frontend/desktop',
     'pluginctl': 'cmd/pluginctl',
 }
-TAGS = 'production,release' + (',gtk3' if sys.platform == 'linux' else '')
+DESKTOP_TAGS = 'production,release'
 BASE = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false']
 NOTICE = (
     'JD-2J development build. Internal verification only. No redistribution approval.\n'
@@ -38,7 +38,12 @@ def build(folder):
         target = folder / (Path(path).name + EXE)
         desktop = key == 'desktop'
         extra = (
-            ['-tags', TAGS, '-ldflags', '-s -w' + (' -H windowsgui' if os.name == 'nt' else '')]
+            [
+                '-tags',
+                DESKTOP_TAGS + (',gtk3' if PLATFORM == 'linux' else ''),
+                '-ldflags',
+                '-s -w' + (' -H windowsgui' if os.name == 'nt' else ''),
+            ]
             if desktop
             else []
         )
@@ -58,14 +63,82 @@ def encoded(obj):
     return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode() + b'\n'
 
 
+def records(head, hashes, compiler, modules, target, arch):
+    if not re.fullmatch(r'go[0-9]+\.[0-9]+\.[0-9]+', compiler) or not modules:
+        raise ValueError('unidentified build dependencies')
+    if not all(
+        name and version and re.fullmatch(r'h1:[a-zA-Z0-9/+]{43}=', checksum)
+        for (name, version), checksum in modules.items()
+    ):
+        raise ValueError('missing Go checksum')
+    files, subjects, components, settings = {}, [], [], {}
+    for name, digest in sorted(hashes.items()):
+        desktop = name in {'desktop', 'desktop.exe'}
+        flags = dict(GOOS=target, GOARCH=arch, CGO_ENABLED='1' if desktop and target != 'windows' else '0')
+        flags['-trimpath'] = 'true'
+        if desktop:
+            flags['-tags'] = DESKTOP_TAGS + (',gtk3' if target == 'linux' else '')
+        settings[name] = flags
+        subjects.append(dict(name=name, digest=dict(sha256=digest)))
+        components.append(
+            dict(type='application', name=name, version=head, hashes=[dict(alg='SHA-256', content=digest)])
+        )
+    components.append(dict(type='framework', name='Go', version=compiler))
+    for (mod, version), checksum in sorted(modules.items()):
+        components.append(
+            dict(type='library', name=mod, version=version, properties=[dict(name='go:h1', value=checksum)])
+        )
+    files['sbom.json'] = encoded(
+        dict(bomFormat='CycloneDX', specVersion='1.6', version=1, components=components)
+    )
+    project = 'https://' + PROJECT
+    files['provenance.json'] = encoded(
+        dict(
+            _type='https://in-toto.io/Statement/v1',
+            subject=subjects,
+            predicateType='https://slsa.dev/provenance/v1',
+            predicate=dict(
+                buildDefinition=dict(
+                    buildType=project + '/tools/distribution/v1',
+                    externalParameters=settings,
+                    resolvedDependencies=[
+                        dict(uri='git+' + project + '.git', digest=dict(gitCommit=head)),
+                        dict(name='Go', uri='https://go.dev/dl/#' + compiler),
+                    ],
+                ),
+                runDetails=dict(builder=dict(id=project + '/tools/distribution')),
+            ),
+        )
+    )
+    return files
+
+
+def verify_records(archive, head, target, arch, programs):
+    bom = json.loads(archive.read('sbom.json'))
+    try:
+        (compiler,) = [
+            r['version'] for r in bom['components'] if r['type'] == 'framework' and r['name'] == 'Go'
+        ]
+        modules = {
+            (r['name'], r['version']): r['properties'][0]['value']
+            for r in bom['components']
+            if r['type'] == 'library'
+        }
+        hashes = {name: sha256(archive.read(name)).hexdigest() for name in programs}
+        expected = records(head, hashes, compiler, modules, target, arch)
+    except (KeyError, TypeError, IndexError) as error:
+        raise ValueError('incomplete records') from error
+    if any(archive.read(name) != content for name, content in expected.items()):
+        raise ValueError('inconsistent SBOM or provenance')
+
+
 def package(binaries, output, head):
     if ROOT in output.resolve().parents or output.resolve() == ROOT or not re.fullmatch('[a-f0-9]{40}', head):
         raise ValueError('invalid destination or build revision')
     if output.exists():
         raise FileExistsError('use a new output directory')
-    components = []
+    hashes = {}
     files = {'NOTICE.txt': NOTICE.encode()}
-    subjects = []
     toolchains = set()
     modules = {}
     settings = {}
@@ -78,7 +151,8 @@ def package(binaries, output, head):
             info['Path'] != PROJECT + '/' + path
             or flags.get('-trimpath') != 'true'
             or flags['GOOS'] != PLATFORM
-            or flags.get('-tags', '') != (TAGS if key == 'desktop' else '')
+            or flags.get('-tags', '')
+            != (DESKTOP_TAGS + (',gtk3' if PLATFORM == 'linux' else '') if key == 'desktop' else '')
             or flags['CGO_ENABLED'] != ('1' if key == 'desktop' and not EXE else '0')
         ):
             raise ValueError('unexpected binary')
@@ -102,41 +176,11 @@ def package(binaries, output, head):
             ):
                 raise ValueError('missing or inconsistent module sum')
         content = files[name] = exe.read_bytes()
-        digest = sha256(content).hexdigest()
-        subjects.append(dict(name=name, digest=dict(sha256=digest)))
-        components.append(
-            dict(type='application', name=name, version=head, hashes=[dict(alg='SHA-256', content=digest)])
-        )
+        hashes[name] = sha256(content).hexdigest()
     if len(toolchains) != 1 or not modules:
         raise ValueError('unexpected toolchain mix')
     compiler, arch = toolchains.pop()
-    components.append(dict(type='framework', name='Go', version=compiler))
-    for (mod, version), checksum in sorted(modules.items()):
-        components.append(
-            dict(type='library', name=mod, version=version, properties=[dict(name='go:h1', value=checksum)])
-        )
-    files['sbom.json'] = encoded(
-        dict(bomFormat='CycloneDX', specVersion='1.6', version=1, components=components)
-    )
-    project = 'https://' + PROJECT
-    files['provenance.json'] = encoded(
-        dict(
-            _type='https://in-toto.io/Statement/v1',
-            subject=subjects,
-            predicateType='https://slsa.dev/provenance/v1',
-            predicate=dict(
-                buildDefinition=dict(
-                    buildType=project + '/tools/distribution/v1',
-                    externalParameters=settings,
-                    resolvedDependencies=[
-                        dict(uri='git+' + project + '.git', digest=dict(gitCommit=head)),
-                        dict(name='Go', version=compiler),
-                    ],
-                ),
-                runDetails=dict(builder=dict(id=project + '/tools/distribution')),
-            ),
-        )
-    )
+    files.update(records(head, hashes, compiler, modules, PLATFORM, arch))
     filename = f'jd2j-{PLATFORM}-{arch}.zip'
     output.mkdir(mode=0o700)
     archive = output / filename
@@ -200,32 +244,7 @@ def draft(directory, signed, tag, head, *, verifier, public, reviewer):
             notice = package_file.read('NOTICE.txt').decode().strip()
             if not notice or 'No redistribution approval' in notice:
                 raise ValueError('internal build')
-            body = package_file.read('provenance.json')
-            record = json.loads(body)
-            metadata = record['predicate']['buildDefinition']
-            reference = metadata['resolvedDependencies'][0]
-            sbom = json.loads(package_file.read('sbom.json'))
-            hashes = {name: sha256(package_file.read(name)).hexdigest() for name in programs}
-            apps = [row for row in sbom['components'] if row['type'] == 'application']
-            if (
-                encoded(record) != body
-                or record['_type'] != 'https://in-toto.io/Statement/v1'
-                or record['predicateType'] != 'https://slsa.dev/provenance/v1'
-                or sbom['bomFormat'] != 'CycloneDX'
-                or sbom['specVersion'] != '1.6'
-                or len(apps) != len(programs)
-                or len(record['subject']) != len(programs)
-                or {s['name']: s['digest']['sha256'] for s in record['subject']} != hashes
-                or {s['name']: s['hashes'][0]['content'] for s in apps} != hashes
-                or any(s['version'] != head or s['hashes'][0]['alg'] != 'SHA-256' for s in apps)
-                or reference != dict(uri='git+https://' + PROJECT + '.git', digest=dict(gitCommit=head))
-                or metadata['externalParameters'].keys() != programs
-                or any(
-                    flags['GOOS'] != target or flags['GOARCH'] != archive.stem.split('-')[-1]
-                    for flags in metadata['externalParameters'].values()
-                )
-            ):
-                raise ValueError('mismatched platform or build commit')
+            verify_records(package_file, head, target, archive.stem.split('-')[-1], programs)
         assets.extend([archive, receipt, signature])
     if {x.name for x in assets} != set(approvals):
         raise ValueError('extra release assets')

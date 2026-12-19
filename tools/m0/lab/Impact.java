@@ -30,7 +30,10 @@ public final class Impact extends TreePathScanner<Void, Void> {
         Element element = trees.getElement(getCurrentPath());
         TypeElement outer = null;
         for (Element parent = element; parent != null; parent = parent.getEnclosingElement())
-            if (parent instanceof TypeElement type) outer = type;
+            if (parent instanceof TypeElement type) {
+                if (outer == null) add(type.getQualifiedName().toString());
+                outer = type;
+            }
         if (outer == null) return;
         String name = outer.getQualifiedName().toString();
         dependencies.add(name);
@@ -61,8 +64,8 @@ public final class Impact extends TreePathScanner<Void, Void> {
     }
 
     private static boolean pluginSource(String path) {
-        return path.startsWith("jd/plugins/hoster/") || path.startsWith("jd/plugins/decrypter/")
-                || path.startsWith("org/jdownloader/plugins/components/") && !path.matches(".*/(ide|tests?)/.*");
+        return (path.startsWith("jd/plugins/") || path.startsWith("org/jdownloader/plugins/"))
+                && !path.matches(".*/(ide|tests?)/.*");
     }
 
     public static void main(String[] args) throws Exception {
@@ -72,7 +75,7 @@ public final class Impact extends TreePathScanner<Void, Void> {
         try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8);
              var paths = Files.walk(root)) {
             var sources = paths.filter(p -> p.toString().endsWith(".java"))
-                    .filter(p -> args.length == 3 || pluginSource(root.relativize(p).toString()))
+                    .filter(p -> pluginSource(root.relativize(p).toString().replace('\\', '/')))
                     .sorted().toList();
             if (sources.isEmpty()) throw new IllegalArgumentException();
             var task = (JavacTask)compiler.getTask(null, manager, diagnostics,

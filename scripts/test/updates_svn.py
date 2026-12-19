@@ -1,5 +1,6 @@
 """Two local commits, a read-only svnserve, independent exports and a selective Java replay."""
 
+import argparse
 from contextlib import contextmanager
 from unittest.mock import patch
 import json
@@ -15,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/compiler'))
 
 from compiler.lower import Rejected
-from compiler.track import Snapshot, fixture_indices, follow, head
+from compiler.crawler import Crawlers
+from compiler.track import Snapshot, checkout, follow, head, synchronize
 from test_track import MAPPER, approved, fixture
 from tools.m0.mirror import files, tree_digest
 
@@ -60,7 +62,7 @@ def serve(repo):
                     proc.kill()
 
 
-def trial(root):
+def trial(root, lab):
     repo = root / 'repo'
     subprocess.run(['svnadmin', 'create', repo], check=True, timeout=20)
     url = repo.as_uri() + '/fixture'
@@ -76,7 +78,11 @@ def trial(root):
         )
 
     def export(remote, revision, source):
-        first, second, wc = [root / f'{tag}-{revision}' for tag in ['export', 'replica', 'wc']]
+        cache = root / f'cache-{revision}'
+        cache.mkdir(mode=0o700)
+        for name in ['full', 'replica', 'checkouts', 'lists']:
+            (cache / name).mkdir()
+        first, second, wc = [cache / tag / 'trunk' for tag in ['full', 'replica', 'checkouts']]
         rev = str(revision)
         entries = files(source)
         pin = dict(url=remote, uuid=uuid, revision=revision, sha256=tree_digest(entries), files=len(entries))
@@ -85,6 +91,12 @@ def trial(root):
         svn('export', '--ignore-externals', '--ignore-keywords', '-r', rev, remote + '@' + rev, first)
         svn('checkout', '--ignore-externals', '-r', rev, remote + '@' + rev, wc)
         svn('export', '--ignore-externals', '--ignore-keywords', '-r', 'BASE', wc, second)
+        for suffix, cmd in [
+            ('', ('list', '-R', '--xml', '-r', rev, remote + '@' + rev)),
+            ('-wc', ('info', '--xml', '-R', wc)),
+            ('-local-externals', ('propget', '--xml', '-R', 'svn:externals', wc)),
+        ]:
+            (cache / 'lists' / ('trunk' + suffix + '.xml')).write_text(svn(*cmd), encoding='utf-8')
         return Snapshot(first, second, pin)
 
     a, b = [fixture(root / str(i), i) for i in (1, 2)]
@@ -112,16 +124,16 @@ def trial(root):
         pins = root / 'approved.json'
         pins.write_text(json.dumps(dict(trunk=old.pin)), encoding='utf-8')
         recipes = {MAPPER: approved(root, new.pin['sha256'], 2)}
-        lab = root / 'lab'
-        lab.mkdir(mode=0o700)
-        with (
-            patch('compiler.track.PINS', pins),
-            patch('compiler.track.checkout', side_effect=[old, new]) as checkout,
-            patch('compiler.track.official_index', side_effect=fixture_indices(old, new)) as lab_index,
-        ):
-            report = follow(lab, a, b, old.pin, new.pin, lab / 'private.git', recipes)
-            if checkout.call_count != 2 or lab_index.call_count != 2 or not report['poll_started']:
-                raise RuntimeError('missing reviewed snapshot')
+        before, after = root / 'cache-1', root / 'cache-2'
+        with patch('compiler.track.PINS', pins):
+            if lab is not None:
+                store = lab / (uuid + '.git')
+                report = follow(lab, before, after, old.pin, new.pin, store, recipes)
+                if 'image' not in report['environment'] or not report['poll_started']:
+                    raise RuntimeError('offline verification missing')
+            else:
+                old, new = checkout(before, old.pin), checkout(after, new.pin)
+                report = synchronize(old, new, root / 'private.git', Crawlers(root, recipes))
         ok = [k for k, v in report['results'].items() if v['status'] == 'tested']
         if (
             ok != [MAPPER]
@@ -137,5 +149,8 @@ def trial(root):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--lab', type=Path, help='use the private pinned M0 analysis environment')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        trial(Path(directory))
+        trial(Path(directory).resolve(), args.lab.resolve() if args.lab else None)

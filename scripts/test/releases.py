@@ -13,7 +13,19 @@ from zipfile import ZipFile, ZipInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from interface import channel, eventually, measure, processes, terminate
-from tools.distribution import EXE, PROGRAMS, ROOT, PROJECT, NOTICE, build, draft, encoded, package
+from tools.distribution import (
+    EXE,
+    PROGRAMS,
+    ROOT,
+    PLATFORM,
+    NOTICE,
+    build,
+    draft,
+    encoded,
+    package,
+    records,
+    verify_records,
+)
 from tools.m0.mirror import files
 from tools.m0.release_gate import verify
 
@@ -41,7 +53,7 @@ def sign(receipts):
 def rehearsal(folder, verifier, head):
     folder.mkdir()
 
-    def samples(other, notice='JD-2J contributors. Synthetic data only.'):
+    def samples(other, notice='JD-2J contributors. Synthetic data only.', omit=None):
         checks = []
         for platform in ('darwin', 'windows', 'linux'):
             item = folder / f'jd2j-{platform}-amd64.zip'
@@ -50,33 +62,23 @@ def rehearsal(folder, verifier, head):
             names = sorted(Path(p).name + suffix for p in PROGRAMS.values())
             body = b'no program, synthetic local check'
             digest = sha256(body).hexdigest()
-            bom = dict(
-                bomFormat='CycloneDX',
-                specVersion='1.6',
-                version=1,
-                components=[
-                    dict(
-                        type='application',
-                        name=name,
-                        version=head,
-                        hashes=[dict(alg='SHA-256', content=digest)],
-                    )
-                    for name in names
-                ],
+            mock = records(
+                source,
+                dict.fromkeys(names, digest),
+                'go1.26.12',
+                {('test.example/sample', 'v1.0.0'): 'h1:' + b64encode(sha256(body).digest()).decode()},
+                platform,
+                'amd64',
             )
-            proof = dict(
-                _type='https://in-toto.io/Statement/v1',
-                predicateType='https://slsa.dev/provenance/v1',
-                subject=[dict(name=name, digest=dict(sha256=digest)) for name in names],
-                predicate=dict(
-                    buildDefinition=dict(
-                        externalParameters={name: dict(GOOS=platform, GOARCH='amd64') for name in names},
-                        resolvedDependencies=[
-                            dict(uri='git+https://' + PROJECT + '.git', digest=dict(gitCommit=source))
-                        ],
-                    )
-                ),
-            )
+            bom = json.loads(mock['sbom.json'])
+            proof = json.loads(mock['provenance.json'])
+            meta = proof['predicate']['buildDefinition']
+            if omit in ('framework', 'library'):
+                bom['components'] = [c for c in bom['components'] if c['type'] != omit]
+            elif omit == 'runDetails':
+                del proof['predicate'][omit]
+            elif omit == 'buildType':
+                del meta[omit]
             with ZipFile(item, 'w') as z:
                 entries = {
                     'NOTICE.txt': notice.encode(),
@@ -118,6 +120,9 @@ def rehearsal(folder, verifier, head):
     rejects(mixed, review(mixed))
     restricted = samples(head, NOTICE)
     rejects(restricted, review(restricted))
+    for field in ['framework', 'library', 'runDetails', 'buildType']:
+        incomplete = samples(head, omit=field)
+        rejects(incomplete, review(incomplete))
     key = samples(head)
     record = review(key)
     cmd = simulate(key, record)
@@ -148,6 +153,7 @@ def unpack(root, archive, head):
             sorted(z.namelist()) == sorted(executables | {'sbom.json', 'provenance.json', 'NOTICE.txt'}),
             'unknown archive member',
         )
+        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], executables)
         provenance = json.loads(z.read('provenance.json'))
         predicate = provenance['predicate']['buildDefinition']
         require(predicate['resolvedDependencies'][0]['digest']['gitCommit'] == head, 'wrong source commit')
@@ -248,6 +254,7 @@ def test(root):
         + json.dumps(
             dict(
                 name=archive.name,
+                commit=head,
                 bytes=size,
                 components=components,
                 sha256=receipt.read_text().split()[0],
