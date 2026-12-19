@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/download"
@@ -26,6 +27,8 @@ type Settings struct {
 type config struct {
 	Settings Settings          `json:"settings"`
 	Accounts map[string]string `json:"accounts"`
+	Sites    map[string]site   `json:"sites"`
+	Origins  map[string]string `json:"origins"`
 	Plugins  map[string]bool   `json:"plugins"`
 }
 
@@ -39,6 +42,7 @@ type Entry struct {
 type session struct {
 	code, actor string
 	expires     time.Time
+	rate        rateWindow
 }
 
 type digest = [sha256.Size]byte
@@ -50,10 +54,10 @@ type Server struct {
 	assets http.Handler
 	mu     sync.Mutex
 	config
+	live     atomic.Pointer[catalog]
 	sessions map[digest]session
 	log      []Entry
-	window   time.Time
-	count    int
+	guest    rateWindow
 	streams  chan struct{}
 }
 
@@ -71,11 +75,11 @@ func (c config) role(name string) string {
 func (c config) validate() bool {
 	p := c.Settings
 	if p.Parts < 1 || p.Parts > 16 || p.Priority < -10 || p.Priority > 10 ||
-		c.Accounts == nil || len(c.Accounts) > 64 || len(c.Plugins) != len(builtins) {
+		c.Accounts == nil || len(c.Accounts) > 64 || len(c.Plugins) != 2 {
 		return false
 	}
 	for id := range c.Plugins {
-		if builtins[id] == nil {
+		if id != hoster && id != crawler {
 			return false
 		}
 	}
@@ -98,16 +102,18 @@ func New(db *download.Engine, origin, fixture string, assets http.Handler) (*Ser
 		return nil, err
 	}
 	if raw == nil {
-		s.config = config{Settings{Parts: 1, Notify: true}, make(map[string]string), make(map[string]bool)}
-		for k := range builtins {
-			s.Plugins[k] = false
-		}
+		s.config = config{Settings: Settings{Parts: 1, Notify: true}, Accounts: map[string]string{}, Plugins: map[string]bool{hoster: false, crawler: false}, Origins: map[string]string{hoster: sampleOrigin, crawler: sampleOrigin}, Sites: map[string]site{}}
 	} else {
 		s.config, err = api.Decode[config](raw)
-		if err != nil || !s.config.validate() {
+		if err != nil {
 			return nil, errConfig
 		}
 	}
+	set, err := s.prepare(s.config)
+	if err != nil {
+		return nil, err
+	}
+	s.live.Store(set)
 	return s, nil
 }
 
@@ -119,7 +125,8 @@ func (s *Server) audit(actor, action string, status int) {
 }
 
 func (s *Server) save(c config) int {
-	if !c.validate() {
+	set, err := s.prepare(c)
+	if err != nil {
 		return 400
 	}
 	data, err := json.Marshal(c)
@@ -127,6 +134,7 @@ func (s *Server) save(c config) int {
 		return 503
 	}
 	s.config = c
+	s.live.Store(set)
 	return 200
 }
 
@@ -135,16 +143,50 @@ type Pair struct {
 	Token string `json:"token"`
 }
 
+type rateWindow struct {
+	start time.Time
+	count int
+}
+
+func (w *rateWindow) allow(now time.Time, limit int) bool {
+	if now.Sub(w.start) >= time.Second {
+		w.start, w.count = now, 0
+	}
+	if w.count >= limit {
+		return false
+	}
+	w.count++
+	return true
+}
+
+func (s *Server) admit(key digest, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.active(key, now)
+	if !ok {
+		return s.guest.allow(now, 120)
+	}
+	if !record.rate.allow(now, 30) {
+		return false
+	}
+	s.sessions[key] = record
+	return true
+}
+
 func (s *Server) pair(now time.Time) (Pair, bool) {
+	pending := 0
 	used := make(map[string]bool)
 	for key, record := range s.sessions {
 		if !record.expires.After(now) {
 			delete(s.sessions, key)
 		} else {
 			used[record.code] = true
+			if record.actor == "" {
+				pending++
+			}
 		}
 	}
-	if len(s.sessions) >= 32 {
+	if pending >= 16 || len(s.sessions) >= 32 {
 		return Pair{}, false
 	}
 	p := Pair{Token: rand.Text()}

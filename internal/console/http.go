@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/geekjapan/JD-2J/internal/consolehttp"
 )
 
 func Origin(addr string, tls bool) (string, error) {
@@ -59,44 +61,10 @@ func send(w http.ResponseWriter, status int, data any) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
-func only(h http.Header, key, want string) bool {
-	values := h.Values(key)
-	return len(values) == 1 && values[0] == want
-}
-
-func (s *Server) check(r *http.Request) bool {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if scheme+"://"+r.Host != s.origin || r.RequestURI != r.URL.Path || r.URL.IsAbs() || r.URL.RawQuery != "" {
-		return false
-	}
-	h := r.Header
-	if len(h.Values("Origin")) != 0 && !only(h, "Origin", s.origin) {
-		return false
-	}
-	for key := range h {
-		if key == "Forwarded" || strings.HasPrefix(key, "X-Forwarded-") || key == "Proxy-Authorization" {
-			return false
-		}
-	}
-	if r.Method == "GET" {
-		return r.ContentLength == 0 && len(r.TransferEncoding) == 0
-	}
-	return r.Method == "POST" && only(h, "Origin", s.origin) && only(h, "X-JD2J", "1") &&
-		only(h, "Content-Type", "application/json") && len(h.Values("Content-Encoding")) == 0
-}
-
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Cache-Control", "no-store")
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-	h.Set("Referrer-Policy", "same-origin")
-	h.Set("Cross-Origin-Resource-Policy", "same-origin")
-	h.Set("X-Frame-Options", "DENY")
-	if !s.check(r) {
+	consolehttp.Protect(h)
+	if !consolehttp.Valid(s.origin, r) {
 		send(w, 403, nil)
 		return
 	}
@@ -112,14 +80,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 403, nil)
 		return
 	}
-	now := time.Now()
-	s.mu.Lock()
-	if now.Sub(s.window) >= time.Second {
-		s.window, s.count = now, 0
+	auth := r.Header.Values("Authorization")
+	var key digest
+	if len(auth) == 1 && strings.HasPrefix(auth[0], "Bearer ") {
+		key = sha256.Sum256([]byte(auth[0][7:]))
 	}
-	s.count++
-	busy := s.count > 120
-	s.mu.Unlock()
+	busy := !s.admit(key, time.Now())
 	if busy {
 		h.Set("Retry-After", "1")
 		send(w, 429, nil)
@@ -134,7 +100,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth := r.Header.Values("Authorization")
 	if r.URL.Path == "/v1/pair" && r.Method == "POST" {
 		if len(auth) != 0 || !decode(data, "", "", &struct{}{}) {
 			send(w, 400, nil)
@@ -154,7 +119,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, nil)
 		return
 	}
-	key := sha256.Sum256([]byte(auth[0][7:]))
 	if r.Method == "GET" && r.URL.Path == "/v1/events" {
 		s.events(w, r, key)
 		return
@@ -188,12 +152,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, key digest) {
 		jobs, err := s.jobs()
 		s.mu.Lock()
 		record, valid := s.active(key, time.Now())
-		prefs, plugins := s.Settings, s.Plugins
+		snapshot := s.config.display(s.role(record.actor))
 		s.mu.Unlock()
 		if err != nil || !valid || record.actor == "" {
 			return
 		}
-		data, err := json.Marshal(map[string]any{"jobs": jobs, "settings": prefs, "plugins": plugins})
+		snapshot["jobs"] = jobs
+		data, err := json.Marshal(snapshot)
 		if err != nil {
 			return
 		}

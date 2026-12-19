@@ -3,11 +3,15 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -38,12 +42,30 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	target, _ := url.Parse(location)
+	if target.Port() == "80" {
+		target.Host = target.Host[:len(target.Host)-3]
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "desktop listener unavailable")
+		os.Exit(1)
+	}
+	origin := "http://" + listener.Addr().String()
+	srv := &http.Server{Handler: window(origin, target, assets()), ReadTimeout: 10 * time.Second, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
+	defer srv.Close()
+	go func() {
+		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintln(os.Stderr, "desktop listener stopped")
+			os.Exit(1)
+		}
+	}()
 	app := application.New(application.Options{
 		Name: "JD-2J", Logger: slog.New(slog.DiscardHandler),
 		Mac: application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
 	})
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title: "JD-2J", URL: location, Width: 1130, Height: 760, MinWidth: 500, MinHeight: 460,
+		Title: "JD-2J · " + target.Host, URL: origin + "/", Width: 1130, Height: 760, MinWidth: 500, MinHeight: 460,
 		DefaultContextMenuDisabled: true,
 		Permissions: map[application.PermissionType]application.Permission{
 			application.PermissionCamera:        application.PermissionDeny,

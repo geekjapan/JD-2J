@@ -34,6 +34,7 @@
     if (body) Object.assign(headers, {"Content-Type":"application/json","X-JD2J":"1"});
     const res = await fetch("/v1/" + path, {
       headers, method:body ? "POST" : "GET", body:body ? JSON.stringify(body) : undefined,
+      signal:streaming ? undefined : AbortSignal.timeout(15000),
       redirect:"error",credentials:"omit",cache:"no-store",mode:"same-origin",keepalive:path==="leave"
     });
     if (active !== token) throw "ended";
@@ -44,13 +45,13 @@
   }
 
   function perform(button, fn) {
-    if (button.disabled) return;
-    button.disabled = true;
+    if (button.getAttribute("aria-disabled")==="true") return;
+    button.setAttribute("aria-disabled","true");
     Promise.resolve().then(fn).catch(e => {
       if (e === "ended") return;
       if (e === 401) disconnect();
       announce(errors[e] || "操作に失敗しました。デーモンの状態を確認してください。", true);
-    }).finally(() => { button.disabled = false; });
+    }).finally(() => { button.removeAttribute("aria-disabled"); });
   }
 
   function disconnect() {
@@ -69,16 +70,21 @@
     byId("grant").textContent = "";
     byId("composer").reset();
     byId("account").reset();
-    for (const id of ["log","accounts","jobs","plugin-list"]) byId(id).replaceChildren();
+    byId("site").reset();
+    byId("composer").elements.plugin.replaceChildren();
+    byId("composer").elements.site.replaceChildren();
+    for (const id of ["log","accounts","jobs","plugin-list","sites"]) byId(id).replaceChildren();
     byId("connect").focus();
   }
 
-  const leave = () => {
+  byId("leave").onclick = e => perform(e.currentTarget,async () => {
+    await request("leave",{});
+    disconnect();
+  });
+  window.addEventListener("pagehide",() => {
     if (token) request("leave",{}).catch(() => {});
     disconnect();
-  };
-  byId("leave").onclick = leave;
-  window.addEventListener("pagehide",leave);
+  });
   byId("address").textContent = location.origin;
   byId("connect").onclick = event => perform(event.currentTarget,async () => {
     const pair = await request("pair",{});
@@ -147,12 +153,8 @@
       }
       if (token !== active) return;
       byId("connection").textContent = "再接続中";
-      if (++failures >= 4) {
-        disconnect();
-        announce("接続が切れました。デーモンを確認してください。",true);
-        return;
-      }
-      await pause(1200);
+      if (++failures === 4) announce("再接続中です。デーモンを確認してください。",true);
+      await pause(failures >= 4 ? 5000 : 1200);
     }
   }
 
@@ -162,20 +164,40 @@
       const done = data.jobs.filter(j => old.get(j.id) !== j.state && ["complete","failed"].includes(j.state));
       if (done.length) announce(done.map(j => j.name + " · " + states[j.state]).join("、"));
     }
-    const changed = JSON.stringify(snapshot?.plugins) !== JSON.stringify(data.plugins);
+    const changed = ["plugins","origins"].some(key=>JSON.stringify(snapshot?.[key])!==JSON.stringify(data[key]));
+    const accountsChanged = JSON.stringify(snapshot?.sites)!==JSON.stringify(data.sites);
     snapshot = data;
     byId("count").textContent = data.jobs.filter(j=>j.state!=="complete").length;
     byId("finished").textContent = data.jobs.filter(j=>j.state==="complete").length;
     if (changed) plugins();
+    if (accountsChanged || changed) sites();
     if (page === "queue" || page === "done") render();
   }
 
   function composer(open) {
     byId("composer").hidden = !open;
     byId("add").setAttribute("aria-expanded",String(open));
-    if (open) byId("composer").elements.url.focus();
-    else byId("composer").reset();
+    if (open) {
+      const fields=byId("composer").elements;
+      fields.plugin.replaceChildren(new Option("直接ダウンロード",""));
+      for (const [id,enabled] of Object.entries(snapshot?.plugins || {})) {
+        const origin=snapshot.origins[id];
+        if (enabled && origin!=="https://files.example") fields.plugin.add(new Option(id+" · "+origin,id));
+      }
+      siteOptions();
+      fields.url.focus();
+    } else byId("composer").reset();
   }
+
+  function siteOptions() {
+    const fields=byId("composer").elements;
+    fields.site.replaceChildren(new Option("使用しない",""));
+    for (const [name,plugin] of Object.entries(snapshot?.sites || {})) {
+      if (fields.plugin.value===plugin) fields.site.add(new Option(name,name));
+    }
+    byId("use-site").hidden=fields.site.options.length===1;
+  }
+  byId("composer").elements.plugin.onchange=siteOptions;
 
   async function show(next) {
     page = next;
@@ -217,7 +239,7 @@
   }
 
   submit("composer",async fields => {
-    await request("jobs",{url:fields.url.value,name:fields.name.value,sha256:fields.sha256.value});
+    await request("jobs",{url:fields.url.value,name:fields.name.value,sha256:fields.sha256.value,plugin:fields.plugin.value,site:fields.site.value});
     composer(false);
     byId("add").focus();
     announce("キューに追加しました。");
@@ -286,6 +308,8 @@
 
   function plugins() {
     const list = byId("plugin-list");
+    const focused = document.activeElement.closest("[data-plugin]")?.dataset.plugin;
+    const wasRun = document.activeElement.classList.contains("primary");
     list.replaceChildren();
     for (const [id,enabled] of Object.entries(snapshot.plugins)) {
       const card = elem("div");
@@ -293,13 +317,23 @@
       card.dataset.plugin = id;
       const heading = elem("div");
       heading.append(elem("strong",id),elem("br"),elem("small",enabled ? "有効" : "無効"));
+      if (role!=="admin") heading.append(elem("p",snapshot.origins[id]));
       const actions = elem("div");
       actions.className = "actions";
       if (role === "admin") {
+        const label = elem("label","配信元（スキームとホスト、必要ならポート）");
+        const origin = elem("input");
+        origin.value = snapshot.origins[id];
+        origin.type = "url";
+        origin.disabled = enabled;
+        origin.autocomplete = "off";
+        origin.spellcheck = false;
+        label.append(origin);
+        heading.append(label);
         const toggle = elem("button",enabled ? "無効にする" : "有効にする");
         toggle.setAttribute("aria-label",id + " を" + toggle.textContent);
         toggle.onclick = () => perform(toggle,async () => {
-          await request("plugins",{id,enabled:!enabled});
+          await request("plugins",{id,enabled:!enabled,origin:origin.value});
           announce("プラグインの設定を保存しました。");
         });
         actions.append(toggle);
@@ -316,8 +350,34 @@
       }
       card.append(heading,actions);
       list.append(card);
+      if (id===focused) {
+        const target = wasRun && actions.querySelector(".primary") || actions.querySelector("button");
+        (target || byId("main")).focus();
+      }
     }
   }
+
+  function sites() {
+    byId("sites").replaceChildren();
+    if (role!=="admin") return;
+    for (const [name,plugin] of Object.entries(snapshot.sites)) {
+      const li=elem("li",name+" · "+snapshot.origins[plugin]);
+      const remove=elem("button","削除");
+      remove.setAttribute("aria-label",name+" の参照を削除");
+      remove.onclick=()=>perform(remove,async ()=>{
+        if (!window.confirm("参照を削除すると関連する転送は次の通信時に停止します。続けますか？")) return;
+        await request("sites",{name,plugin:"remove"});
+        byId("site").elements.alias.focus();
+      });
+      li.append(remove);
+      byId("sites").append(li);
+    }
+  }
+  submit("site",async f=>{
+    await request("sites",{name:f.alias.value,plugin:"example-hoster"});
+    byId("site").reset();
+    announce("取得先の参照を登録しました。");
+  });
 
   submit("defaults",async f => {
     await request("settings",{parts:Number(f.parts.value),priority:Number(f.priority.value),notify:f.notify.checked});
@@ -349,7 +409,7 @@
       byId("accounts").append(li);
     }
     const actions = {grant:"接続承認",revoke:"接続解除",rejected:"承認拒否",admin:"管理画面",jobs:"追加",
-      control:"転送操作",settings:"設定変更",accounts:"アカウント管理",plugins:"プラグイン設定",preview:"動作確認"};
+      control:"転送操作",settings:"設定変更",accounts:"アカウント管理",sites:"取得先の参照",plugins:"プラグイン設定",preview:"動作確認"};
     byId("log").replaceChildren(...data.log.reverse().map(item => {
       const li = elem("li");
       li.append(elem("small",new Date(item.time_ms).toLocaleString("ja-JP")),elem("span",item.actor),

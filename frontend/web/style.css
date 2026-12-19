@@ -15,7 +15,7 @@ svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width:
 button, input, select { font: inherit; color: inherit; border-radius: 9px; border:1px solid #84919c; background:white; min-height: 42px; padding: 8px 14px }
 button { font-weight:600; cursor:pointer; transition: background-color .15s }
 button:hover { background: #edf0f1 }
-button:disabled { opacity: .65; cursor: default }
+button:disabled, button[aria-disabled="true"] { opacity: .65; cursor: default }
 :focus-visible, .skip:focus { outline: 3px solid #1375cb; outline-offset: 3px }
 aside :focus-visible { outline-color: #ffa184 }
 .skip { position:fixed; top:-100px; left:14px; padding:10px 22px; background:white; z-index:5 }
@@ -74,8 +74,10 @@ progress { margin-top:4px; width:100%; min-width:0; height:8px; accent-color:#0c
 .controls { display:flex; gap:8px; flex-wrap:wrap }
 .controls button { padding:7px 12px; font-size:14px }
 .cancel { color:#99341e; border-color:transparent }
-#log li, #accounts li, .plugin { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:15px 0; border-bottom:1px solid var(--line) }
+#log li, #accounts li, #sites li, .plugin { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:15px 0; border-bottom:1px solid var(--line) }
 .plugin { padding:20px }
+.plugin > div:first-child { min-width:0; flex:1 1 280px }
+.plugin label { margin-top:10px }
 #log, #accounts { margin-top:14px; font-size:14px; overflow-wrap:anywhere }
 #notice:not(:empty), #error:not(:empty) { position:fixed; right:18px; bottom:22px; z-index:4; max-width:calc(100vw - 36px); border-radius:10px; padding:12px 18px; background:#154d42; color:white; box-shadow:0 3px 12px #17213424; pointer-events:none }
 #error:not(:empty) { background:#962c1b }

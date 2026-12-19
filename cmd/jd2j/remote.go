@@ -102,7 +102,7 @@ func (p *peer) events(ctx context.Context, w io.Writer, once bool) error {
 	return errRemote
 }
 
-func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) error {
+func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (result error) {
 	if _, err := console.Endpoint(origin); err != nil {
 		return err
 	}
@@ -122,7 +122,9 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) er
 	defer func() {
 		stop, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		_, _ = p.call(stop, "leave", "{}")
+		if _, err := p.call(stop, "leave", "{}"); err != nil {
+			result = errors.Join(result, errors.New("logout not confirmed, use revoke on the daemon"))
+		}
 	}()
 	if err = json.NewEncoder(w).Encode(map[string]string{"code": pair.Code}); err != nil {
 		return err
@@ -180,8 +182,8 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) er
 			}
 			b, _ := json.Marshal(data)
 			body = string(b)
-		case "add", "plugin", "account", "settings":
-			path = map[string]string{"add": "jobs", "plugin": "plugins", "account": "accounts", "settings": "settings"}[action]
+		case "add", "plugin", "account", "site", "settings":
+			path = map[string]string{"add": "jobs", "plugin": "plugins", "account": "accounts", "site": "sites", "settings": "settings"}[action]
 			body = arg
 			if action != "settings" && body == "" {
 				return errors.New("expected JSON object")
@@ -189,7 +191,7 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) er
 		case "admin":
 			path = "admin"
 		default:
-			return errors.New("expected list, next, watch, add, pause, resume, cancel, settings, account, plugin, preview, admin or quit")
+			return errors.New("expected list, next, watch, add, pause, resume, cancel, settings, account, site, plugin, preview, admin or quit")
 		}
 		raw, err = p.call(ctx, path, body)
 		if err != nil {

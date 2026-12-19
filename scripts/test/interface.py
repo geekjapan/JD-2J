@@ -25,6 +25,14 @@ MAC = sys.platform == 'darwin'
 
 class Fixture(Origin):
     def do_GET(self):
+        if self.path == '/file/alpha':
+            with self.server.lock:
+                self.server.events.append((self.path, 0, 4, time.monotonic()))
+            self.send_response(200)
+            self.send_header('Content-Length', '5')
+            self.end_headers()
+            self.wfile.write(b'alias')
+            return
         if self.path not in ('/busy?signed=PRIVATE', '/pause?signed=PRIVATE'):
             self.send_error(404)
             return
@@ -37,7 +45,7 @@ def eventually(condition, message, seconds=25):
     while time.monotonic() < end:
         if condition():
             return
-        time.sleep(0.05)
+        time.sleep(0.12)
     raise RuntimeError(message)
 
 
@@ -141,8 +149,29 @@ def check_cli(cli, url, daemon, folder, runner):
         peer.command('resume ' + job['id'])
         eventually(lambda: peer.command('list')[0]['state'] == 'complete', 'resume')
         runner.check(folder, 'check.bin')
+        peer.command('plugin ' + json.dumps(dict(id='example-hoster', origin=runner.origin, enabled=True)))
+        peer.command('site {"name":"library","plugin":"example-hoster"}')
+        peer.command(
+            'add '
+            + json.dumps(
+                dict(
+                    url=runner.origin + '/item/alpha',
+                    name='alias.bin',
+                    plugin='example-hoster',
+                    site='library',
+                )
+            )
+        )
+        def plan_done():
+            current = peer.command('list')[1]
+            require(current['state']!='failed','plugin transfer failed')
+            return current['state']=='complete'
+
+        eventually(plan_done, 'plugin transfer')
+        peer.command('site {"name":"library","plugin":"remove"}')
+        require(peer.command('settings')['sites'] == {}, 'site removal')
         add('background.bin', '/busy')
-        eventually(lambda: peer.command('next')['jobs'][1]['received'] > 0, 'background task')
+        eventually(lambda: peer.command('next')['jobs'][2]['received'] > 0, 'background task')
         peer.send('quit')
         require(peer.proc.wait(timeout=10) == 0, 'CLI exit')
 
@@ -227,21 +256,34 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             '--disable-component-update',
             '--disable-extensions',
             '--disable-default-apps',
-            '--window-size=1100,760',
+            '--window-size=390,844',
             '--user-data-dir=' + str(profile),
             url,
         ]
     else:
         env.update(
+            JD2J_TEST_MODE=mode,
+            JD2J_TEST_ORIGIN=runner.origin,
+            JD2J_TEST_DIGEST=DIGEST,
             WEBVIEW2_USER_DATA_FOLDER=str(profile),
             XDG_DATA_HOME=str(profile / 'data'),
             XDG_CACHE_HOME=str(profile / 'cache'),
         )
         args = [binary, url]
     launch = time.perf_counter()
-    proc = subprocess.Popen(args, env=env, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(
+        args,
+        env=env,
+        cwd=folder,
+        stdout=subprocess.DEVNULL if mode == 'browser' else subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+    )
     try:
-        first = daemon.line()
+        feedback = daemon if mode == 'browser' else Pipe(proc)
+        first = feedback.line()
         ready = time.perf_counter()
         require(
             first == 'ready' and proc.poll() is None,
@@ -255,22 +297,26 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
                 window_ms=round(1000 * (ready - launch), 3),
             )
             return record
-        challenge = daemon.line()
+        challenge = feedback.line()
         require(
             challenge.startswith('pair-'),
             challenge if challenge.startswith('failed-') else 'no pairing request',
         )
         daemon.grant(challenge[5:])
         for expected in ('paused', 'detached'):
-            actual = daemon.line()
+            actual = feedback.line()
             detail = actual if actual.startswith('failed-') else 'unexpected signal'
             require(actual == expected, mode + ' expected ' + expected + ', ' + detail)
             if expected == 'paused':
                 require(runner.server.blocked.is_set(), 'origin not at checkpoint')
                 runner.server.release.set()
         require(proc.poll() is None, 'early window exit')
+        daemon.send('revoke ' + challenge[5:])
+        require(daemon.line() == 'refused', 'session survived explicit logout')
     finally:
         terminate(proc)
+        if proc.stdout:
+            proc.stdout.close()
 
 
 def trial(mode, folder, runner, binaries, profile):
@@ -292,7 +338,7 @@ def trial(mode, folder, runner, binaries, profile):
             else:
                 result = window(
                     mode,
-                    binaries['desktop'],
+                    binaries['window'],
                     url,
                     daemon,
                     folder,
@@ -315,6 +361,11 @@ def trial(mode, folder, runner, binaries, profile):
                 runner.check(folder, 'check.bin')
                 runner.check(folder, 'background.bin')
                 require(
+                    (folder / 'alias.bin').read_bytes() == b'alias'
+                    and sum(path == '/file/alpha' for path, *_ in server.events) == 1,
+                    'plugin plan did not resolve exactly once',
+                )
+                require(
                     sum(path == '/pause' and offset == 0 for path, offset, _, _ in server.events) == 1,
                     'restarted at zero',
                 )
@@ -328,7 +379,8 @@ def trial(mode, folder, runner, binaries, profile):
 
 def build(folder):
     files = {
-        name: folder / (name + ('.exe' if WINDOWS else '')) for name in ('cli', 'desktop', 'probe', 'daemon')
+        name: folder / (name + ('.exe' if WINDOWS else ''))
+        for name in ('cli', 'desktop', 'probe', 'daemon', 'window')
     }
     os.environ.update(GOWORK='off', CGO_ENABLED='0')
     base = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false']
@@ -348,6 +400,7 @@ def build(folder):
         ['go', 'vet', '-mod=readonly', '-tags', tags, './...'],
         ['go', 'test', '-v', '-count=1', '-mod=readonly', '-tags', tags, './...'],
         [*base, '-tags', tags, '-ldflags', ld, '-o', files['desktop'], '.'],
+        [*base, '-tags', tags + ',interface_probe', '-ldflags', ld, '-o', files['window'], '.'],
         ['git', 'diff', '--exit-code', '--', 'go.mod', 'go.sum'],
     ]:
         subprocess.run(args, check=True, cwd=DESKTOP, env=env)

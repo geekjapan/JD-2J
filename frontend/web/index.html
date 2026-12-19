@@ -36,7 +36,7 @@
         <p>有効時間は2分間です。閲覧だけなら最後を <code>reader</code> に変更してください。設定を変更する場合は <code>admin</code> を使います。</p>
         <div class="dot">承認待ち</div>
       </div>
-      <small id="address"></small>
+      <small>表示元 <span id="address"></span></small>
     </section>
   </main>
   <div id="workspace" hidden>
@@ -63,6 +63,8 @@
       <form id="composer" class="card" hidden autocomplete="off">
         <h2>新しいダウンロード</h2>
         <label>リンク先（入力内容は非表示）<input name="url" type="password" autocomplete="off" inputmode="url" maxlength="8192" placeholder="https://example.com/file.zip" required spellcheck="false"></label>
+        <label>リンクの処理<select name="plugin"><option value="">直接ダウンロード</option></select></label>
+        <label id="use-site" hidden>取得先のアカウント参照<select name="site"></select></label>
         <label>保存するファイル名 <input name="name" maxlength="240" placeholder="file.zip" required spellcheck="false"></label>
         <label>SHA-256（任意）<input name="sha256" pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false" placeholder="64桁のハッシュ"></label>
         <div class="actions"><button type="button" id="dismiss">閉じる</button><button class="primary" type="submit">キューに追加</button></div>
@@ -85,7 +87,7 @@
         <ul id="jobs"></ul>
       </section>
       <section id="plugins" hidden>
-        <p>自作サンプルを有効にすると、外部通信なしでリンク解決を試せます。</p>
+        <p>許可した配信元の /item/識別子 を /file/識別子 に変換します。リンク追加時に選択してください。files.example は試行専用です。</p>
         <div id="plugin-list"></div>
       </section>
       <section id="settings" hidden>
@@ -105,6 +107,15 @@
             <button class="primary">追加・変更</button>
           </form>
           <ul id="accounts"></ul>
+        </div>
+        <div class="card">
+          <h2>取得先のアカウント参照</h2>
+          <p>有効な example-hoster に登録名を結び付けます。パスワードや実名を入力しないでください。認証情報の送信やログインは行いません。</p>
+          <form id="site" autocomplete="off">
+            <label>参照名（半角英小文字で始める）<input name="alias" required pattern="[a-z][a-z0-9_\-]{0,23}" maxlength="24" placeholder="library"></label>
+            <button class="primary">参照を追加</button>
+          </form>
+          <ul id="sites"></ul>
         </div>
       </section>
       <section id="history" hidden>

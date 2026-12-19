@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/download"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, assets http.Handler, fixture string) error {
@@ -58,12 +59,14 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 	if secure {
 		listener = tls.NewListener(listener, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}})
 	}
+	var handler *Server
+	options.Authority = func(principal, id string) (api.Grant, bool) { return handler.grant(principal, id) }
 	db, err := download.Open(*dir, options)
 	if err != nil {
 		return errors.New("cannot open private queue")
 	}
 	defer db.Close()
-	handler, err := New(db, origin, fixture, assets)
+	handler, err = New(db, origin, fixture, assets)
 	if err != nil {
 		return err
 	}

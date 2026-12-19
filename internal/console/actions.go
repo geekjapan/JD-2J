@@ -12,19 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/geekjapan/JD-2J/internal/broker"
 	"github.com/geekjapan/JD-2J/internal/download"
-	"github.com/geekjapan/JD-2J/internal/network"
-	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
-	"github.com/geekjapan/JD-2J/plugins/examples"
 )
-
-const sampleOrigin = "https://files.example"
-
-var builtins = map[string]api.Plugin{
-	"example-hoster":  examples.Hoster{Origin: sampleOrigin},
-	"example-crawler": examples.Crawler{Origin: sampleOrigin},
-}
 
 // Request bodies are flat objects. Reject duplicate, differently cased and null fields.
 func decode(raw []byte, required, optional string, out any) bool {
@@ -110,7 +99,7 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 			}
 			return 200, jobs
 		case "/v1/settings":
-			return 200, map[string]any{"settings": s.Settings, "plugins": s.Plugins}
+			return 200, s.config.display(role)
 		case "/v1/admin":
 			if role != "admin" {
 				s.audit(actor, "admin", 403)
@@ -124,7 +113,7 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 	switch path {
 	case "/v1/jobs", "/v1/control", "/v1/preview":
 		ok = role == "operator" || role == "admin"
-	case "/v1/accounts", "/v1/plugins", "/v1/settings":
+	case "/v1/accounts", "/v1/sites", "/v1/plugins", "/v1/settings":
 		ok = role == "admin"
 	default:
 		return 404, nil
@@ -133,32 +122,17 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 		s.audit(actor, path[4:], 403)
 		return 403, nil
 	}
-	status, value := s.action(r, raw)
+	status, value := s.action(r, actor, raw)
 	s.audit(actor, path[4:], status)
 	return status, value
 }
 
-func (s *Server) action(r *http.Request, raw []byte) (int, any) {
+func (s *Server) action(r *http.Request, actor string, raw []byte) (int, any) {
 	c := s.config
 	empty := struct{}{}
 	switch r.URL.Path {
 	case "/v1/jobs":
-		spec := download.Spec{Priority: s.Settings.Priority, Parts: s.Settings.Parts}
-		if !decode(raw, "url name", "parts priority sha256 size", &spec) || spec.Validate() != nil || spec.Parts == 0 {
-			return 400, nil
-		}
-		u, _ := network.Parse(spec.URL)
-		if s.policy.Check(u) != nil {
-			return 403, nil
-		}
-		job, err := s.db.Add(spec)
-		if errors.Is(err, download.ErrCollision) || errors.Is(err, download.ErrName) {
-			return 409, nil
-		}
-		if err != nil {
-			return 503, nil
-		}
-		return 201, safe(job)
+		return s.enqueue(r, actor, raw)
 	case "/v1/control":
 		var input struct{ ID, Action string }
 		if !decode(raw, "id action", "", &input) || input.ID == "" || len(input.ID) > 96 ||
@@ -179,16 +153,9 @@ func (s *Server) action(r *http.Request, raw []byte) (int, any) {
 		}
 		return s.save(c), empty
 	case "/v1/plugins":
-		var input struct {
-			ID      string
-			Enabled bool
-		}
-		if !decode(raw, "id enabled", "", &input) || builtins[input.ID] == nil {
-			return 400, nil
-		}
-		c.Plugins = maps.Clone(c.Plugins)
-		c.Plugins[input.ID] = input.Enabled
-		return s.save(c), empty
+		return s.changePlugin(raw), empty
+	case "/v1/sites":
+		return s.changeSite(raw), empty
 	case "/v1/accounts":
 		var input struct{ Name, Role string }
 		if !decode(raw, "name role", "", &input) || !account.MatchString(input.Name) {
@@ -217,15 +184,10 @@ func (s *Server) action(r *http.Request, raw []byte) (int, any) {
 		if !decode(raw, "id", "", &input) {
 			return 400, nil
 		}
-		p := builtins[input.ID]
-		if p == nil || !s.Plugins[input.ID] {
+		if !s.Plugins[input.ID] {
 			return 403, nil
 		}
-		m := p.Manifest()
-		request := api.Request{API: api.Version, Method: m.Methods[0], URL: sampleOrigin + "/item/alpha"}
-		result, err := broker.Execute(r.Context(), p, request, func() api.Grant {
-			return api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
-		})
+		_, _, result, err := s.resolve(r.Context(), actor, input.ID, "", s.Origins[input.ID]+"/item/alpha")
 		if err != nil || result.Plan == nil {
 			return 422, nil
 		}

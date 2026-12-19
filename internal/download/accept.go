@@ -134,6 +134,10 @@ func (e *Engine) Reserve(principal, key string, x Intent) error {
 }
 
 func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
+	return e.accept(principal, key, x, 0)
+}
+
+func (e *Engine) accept(principal, key string, x Intent, priority int) (Receipt, error) {
 	data, err := e.approval(principal, key, x)
 	if err != nil {
 		return Receipt{}, err
@@ -170,6 +174,7 @@ func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
 	}
 	if changed == 1 && x.Plan != nil {
 		spec := specFor(x.Plan)
+		spec.Priority = priority
 		if err = e.free(spec.Name); err != nil {
 			return Receipt{}, err
 		}

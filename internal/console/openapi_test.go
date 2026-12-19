@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -58,7 +59,11 @@ func TestOpenAPI(t *testing.T) {
 		}
 		return node
 	}
-	s := testServer(t, local)
+	ts := httptest.NewUnstartedServer(nil)
+	s := testServer(t, "http://"+ts.Listener.Addr().String())
+	ts.Config.Handler = s
+	ts.Start()
+	defer ts.Close()
 	token := ""
 	test := func(path, role, body string, status int) []byte {
 		t.Helper()
@@ -77,7 +82,9 @@ func TestOpenAPI(t *testing.T) {
 			validate(at(op, "requestBody", "content", "application/json", "schema"), []byte(body))
 		}
 		if path == "events" {
-			payload, _ := json.Marshal(map[string]any{"jobs": []any{}, "plugins": s.Plugins, "settings": s.Settings})
+			_, frame, closeStream := stream(t, ts, token)
+			defer closeStream()
+			payload := []byte(strings.TrimPrefix(frame(), "data: "))
 			validate(at(op, "responses", "200", "content", "text/event-stream", "x-data-schema"), payload)
 			return nil
 		}
@@ -96,9 +103,11 @@ func TestOpenAPI(t *testing.T) {
 	}
 	test("settings", "reader", "", 200)
 	test("settings", "admin", `{"parts":2,"priority":0,"notify":true}`, 200)
-	test("events", "reader", "", 200)
 	test("plugins", "admin", `{"id":"example-crawler","enabled":true}`, 200)
 	test("preview", "operator", `{"id":"example-crawler"}`, 200)
+	test("plugins", "admin", `{"id":"example-hoster","enabled":true,"origin":"https://files.example"}`, 200)
+	test("sites", "admin", `{"name":"library","plugin":"example-hoster"}`, 200)
+	test("settings", "reader", "", 200)
 	test("accounts", "admin", `{"name":"qa","role":"reader"}`, 200)
 	test("admin", "admin", "", 200)
 	var job struct{ ID string }
@@ -107,6 +116,7 @@ func TestOpenAPI(t *testing.T) {
 	}
 	test("control", "operator", `{"id":"`+job.ID+`","action":"pause"}`, 200)
 	test("jobs", "reader", "", 200)
+	test("events", "reader", "", 200)
 	test("leave", "pending", "{}", 200)
 	for name, methods := range data["paths"].(map[string]any) {
 		for method := range methods.(map[string]any) {

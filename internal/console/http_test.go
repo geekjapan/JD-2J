@@ -5,15 +5,19 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/download"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 const local = "http://127.0.0.1:9080"
@@ -30,12 +34,17 @@ func privateDir(t *testing.T) string {
 
 func testServer(t *testing.T, origin string) *Server {
 	t.Helper()
-	db, err := download.Open(privateDir(t), download.Options{})
+	return boundServer(t, origin, "")
+}
+
+func boundServer(t *testing.T, origin, fixture string) *Server {
+	var s *Server
+	db, err := download.Open(privateDir(t), download.Options{FixtureOrigin: fixture, Authority: func(principal, id string) (api.Grant, bool) { return s.grant(principal, id) }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	s, err := New(db, origin, "", nil)
+	s, err = New(db, origin, fixture, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +111,7 @@ func TestOriginAndForgery(t *testing.T) {
 		}
 	}
 	s := testServer(t, local)
-	for _, path := range []string{"jobs", "control", "settings", "accounts", "plugins", "preview", "leave"} {
+	for _, path := range []string{"jobs", "control", "settings", "accounts", "sites", "plugins", "preview", "leave"} {
 		call(t, s, "", path, sample, 401)
 	}
 	for _, path := range []string{"jobs", "events", "admin", "session", "settings"} {
@@ -153,7 +162,7 @@ func TestAccessAndPreferences(t *testing.T) {
 	op := pair(t, s, "operator")
 	for _, p := range []Pair{view, op} {
 		call(t, s, p.Token, "admin", "", 403)
-		for _, path := range []string{"settings", "accounts", "plugins"} {
+		for _, path := range []string{"settings", "accounts", "sites", "plugins"} {
 			call(t, s, p.Token, path, "{}", 403)
 		}
 	}
@@ -219,12 +228,22 @@ func TestSessionAndRequestLimits(t *testing.T) {
 		t.Fatal("revived expired session")
 	}
 	call(t, s, p.Token, "session", "", 401)
-	for range 32 {
+	admin := pair(t, s, "admin")
+	caller := pair(t, s, "operator")
+	for range 16 {
 		pair(t, s, "")
 	}
 	call(t, s, "", "pair", "{}", 429)
-	s.window, s.count = time.Now(), 120
+	s.guest = rateWindow{time.Now(), 120}
 	call(t, s, "", "jobs", "", 429)
+	call(t, s, caller.Token, "jobs", sample, 201)
+	call(t, s, admin.Token, "admin", "", 200)
+	key = sha256.Sum256([]byte(caller.Token))
+	a = s.sessions[key]
+	a.rate = rateWindow{time.Now(), 30}
+	s.sessions[key] = a
+	call(t, s, caller.Token, "jobs", "", 429)
+	call(t, s, admin.Token, "leave", "{}", 200)
 	for range 110 {
 		s.Command("grant PRIVATE admin")
 	}
@@ -233,50 +252,177 @@ func TestSessionAndRequestLimits(t *testing.T) {
 	}
 }
 
-func TestEventStreamAndRevocation(t *testing.T) {
-	ts := httptest.NewUnstartedServer(nil)
-	s := testServer(t, "http://"+ts.Listener.Addr().String())
-	ts.Config.Handler = s
-	ts.Start()
-	defer ts.Close()
-	p := pair(t, s, "admin")
+func stream(t *testing.T, ts *httptest.Server, token string) (*bufio.Reader, func() string, func()) {
+	t.Helper()
 	r, err := http.NewRequestWithContext(t.Context(), "GET", ts.URL+"/v1/events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Header.Set("Authorization", "Bearer "+p.Token)
+	r.Header.Set("Authorization", "Bearer "+token)
 	client := ts.Client()
 	client.Timeout = 8 * time.Second
 	res, err := client.Do(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
 	if res.Header.Get("Content-Type") != "text/event-stream" {
+		res.Body.Close()
 		t.Fatal("events unavailable")
 	}
 	scan := bufio.NewReader(res.Body)
 	frame := func() string {
 		line, err := scan.ReadString('\n')
 		blank, sep := scan.ReadString('\n')
-		if err != nil || sep != nil || blank != "\n" || !strings.HasPrefix(line, "data: ") || !json.Valid([]byte(line[6:])) || strings.Contains(line, "PRIVATE") || strings.Contains(line, p.Token) {
+		if err != nil || sep != nil || blank != "\n" || !strings.HasPrefix(line, "data: ") || !json.Valid([]byte(line[6:])) || strings.Contains(line, "PRIVATE") || strings.Contains(line, token) {
 			t.Fatal("invalid event")
 		}
 		return line
 	}
+	return scan, frame, func() { res.Body.Close() }
+}
+
+func TestEventStreamAndRevocation(t *testing.T) {
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var a, b int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &a, &b); err != nil || b-a+1 != 1<<20 || a != 0 && a != 1<<20 {
+			w.WriteHeader(400)
+			return
+		}
+		if a != 0 {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/2097152", a, b))
+		w.Header().Set("ETag", `"progress"`)
+		w.WriteHeader(206)
+		w.Write(make([]byte, 1<<20))
+	}))
+	defer fixture.Close()
+	defer release()
+	ts := httptest.NewUnstartedServer(nil)
+	s := boundServer(t, "http://"+ts.Listener.Addr().String(), fixture.URL)
+	ts.Config.Handler = s
+	ts.Start()
+	defer ts.Close()
+	p := pair(t, s, "admin")
+	scan, frame, closeStream := stream(t, ts, p.Token)
+	defer closeStream()
 	if !strings.Contains(frame(), `"jobs":[]`) {
 		t.Fatal("missing first snapshot")
 	}
 	start := time.Now()
-	call(t, s, p.Token, "jobs", sample, 201)
+	var added download.Job
+	if err := json.Unmarshal(call(t, s, p.Token, "jobs", strings.Replace(sample, "https://download.invalid", fixture.URL, 1), 201), &added); err != nil {
+		t.Fatal("job reply")
+	}
 	if !strings.Contains(frame(), "a.bin") {
 		t.Fatal("missing update")
 	}
 	t.Log("snapshot latency (us)", time.Since(start).Microseconds())
+	done := make(chan error, 1)
+	start = time.Now()
+	go func() { done <- s.db.Run(t.Context(), added.ID) }()
+	for {
+		line := frame()
+		var data struct{ Jobs []download.Job }
+		if json.Unmarshal([]byte(line[6:]), &data) != nil || len(data.Jobs) != 1 || data.Jobs[0].ID != added.ID {
+			t.Fatal("progress for wrong job")
+		}
+		job := data.Jobs[0]
+		if job.Received == 0 {
+			continue
+		}
+		if job.State != "running" || job.Received != 1<<20 || job.Total != 2<<20 {
+			t.Fatal("missing progress")
+		}
+		t.Log("progress latency (us)", time.Since(start).Microseconds())
+		break
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(frame(), `"complete"`) {
+		t.Fatal("completion event")
+	}
 	if !s.Command("revoke " + p.Code) {
 		t.Fatal("revoke")
 	}
-	if _, err = scan.ReadByte(); err != io.EOF {
+	if _, err := scan.ReadByte(); err != io.EOF {
 		t.Fatal("session still streaming")
+	}
+}
+
+func TestPluginGrantRecheck(t *testing.T) {
+	var count atomic.Int32
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		if r.URL.Path != "/file/alpha" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("unauthorized transfer")
+		}
+		io.WriteString(w, "ok")
+	}))
+	defer fixture.Close()
+	s := boundServer(t, local, fixture.URL)
+	admin, op, reader := pair(t, s, "admin"), pair(t, s, "operator"), pair(t, s, "reader")
+	payload := `{"url":"` + fixture.URL + `/item/alpha","name":"alias.bin","plugin":"example-hoster","site":"library"}`
+	enable := `{"id":"example-hoster","enabled":true,"origin":"` + fixture.URL + `"}`
+	reg := `{"name":"library","plugin":"example-hoster"}`
+	call(t, s, op.Token, "jobs", payload, 403)
+	call(t, s, admin.Token, "plugins", strings.Replace(enable, fixture.URL, "http://127.0.0.1:1", 1), 400)
+	call(t, s, admin.Token, "plugins", enable, 200)
+	call(t, s, op.Token, "jobs", payload, 403)
+	call(t, s, admin.Token, "sites", reg, 200)
+	call(t, s, admin.Token, "sites", reg, 409)
+	for _, bad := range []string{"-1", "0", "17"} {
+		call(t, s, op.Token, "jobs", strings.Replace(payload, "{", `{"parts":`+bad+",", 1), 400)
+	}
+	call(t, s, op.Token, "jobs", strings.Replace(payload, "{", `{"parts":2,`, 1), 403)
+	call(t, s, admin.Token, "plugins", strings.Replace(enable, fixture.URL, sampleOrigin, 1), 409)
+	call(t, s, op.Token, "jobs", strings.Replace(payload, "/item/", "/unmatched/", 1), 403)
+	call(t, s, op.Token, "jobs", strings.Replace(payload, "example-hoster", "unknown", 1), 403)
+	if list, _ := s.db.List(); len(list) != 0 {
+		t.Fatal("refused plugin fell back to HTTP")
+	}
+	if bytes.Contains(call(t, s, reader.Token, "settings", "", 200), []byte("library")) {
+		t.Fatal("reader saw account references")
+	}
+	ref := s.Sites["library"].Ref
+	if bytes.Contains(call(t, s, op.Token, "settings", "", 200), []byte(ref)) {
+		t.Fatal("exposed internal reference")
+	}
+	var j download.Job
+	if json.Unmarshal(call(t, s, op.Token, "jobs", payload, 201), &j) != nil {
+		t.Fatal("enqueue")
+	}
+	call(t, s, admin.Token, "sites", `{"name":"library","plugin":"remove"}`, 200)
+	call(t, s, admin.Token, "sites", reg, 200)
+	if s.Sites["library"].Ref == ref {
+		t.Fatal("reused site reference")
+	}
+	_ = s.db.Run(t.Context(), j.ID)
+	if job, err := s.db.Get(j.ID); err != nil || job.State != "failed" || count.Load() != 0 {
+		t.Fatal("reused removed account")
+	}
+	call(t, s, admin.Token, "plugins", `{"id":"example-crawler","enabled":true,"origin":"`+fixture.URL+`"}`, 200)
+	request := `{"url":"` + fixture.URL + `/item/alpha","name":"crawler.bin","plugin":"example-crawler"}`
+	if json.Unmarshal(call(t, s, op.Token, "jobs", request, 201), &j) != nil {
+		t.Fatal("enqueue")
+	}
+	if err := s.db.Run(t.Context(), j.ID); err != nil || count.Load() != 1 {
+		t.Fatal("crawler plan transfer")
+	}
+	if json.Unmarshal(call(t, s, op.Token, "jobs", strings.Replace(request, "crawler.bin", "another.bin", 1), 201), &j) != nil {
+		t.Fatal("enqueue")
+	}
+	call(t, s, admin.Token, "plugins", `{"id":"example-crawler","enabled":false}`, 200)
+	_ = s.db.Run(t.Context(), j.ID)
+	if job, err := s.db.Get(j.ID); err != nil || job.State != "failed" || count.Load() != 1 {
+		t.Fatal("sent after disable")
 	}
 }

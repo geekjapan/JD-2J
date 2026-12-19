@@ -17,7 +17,7 @@ func TestRemoteIsolation(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { seen.Add(1) }))
 	defer other.Close()
 	const token = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	for _, mode := range []string{"redirect", "malformed", "reflected", "broken-stream", "denied", "bad-role"} {
+	for _, mode := range []string{"redirect", "malformed", "reflected", "broken-stream", "denied", "bad-role", "logout"} {
 		t.Run(mode, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Origin") != "http://"+r.Host || r.Method == "POST" && r.Header.Get("X-JD2J") != "1" {
@@ -42,6 +42,10 @@ func TestRemoteIsolation(t *testing.T) {
 					}
 					io.WriteString(w, `{"role":"operator"}`)
 				case "/v1/leave":
+					if mode == "logout" {
+						http.Error(w, token, 429)
+						return
+					}
 					io.WriteString(w, "{}")
 				case "/v1/events":
 					w.Header().Set("Content-Type", "text/event-stream")
@@ -61,6 +65,9 @@ func TestRemoteIsolation(t *testing.T) {
 			cmd := "list\n"
 			if mode == "broken-stream" {
 				cmd = "next\n"
+			}
+			if mode == "logout" {
+				cmd = "quit\n"
 			}
 			var output strings.Builder
 			if err := remote(t.Context(), s.URL, strings.NewReader(cmd), &output); err == nil || strings.Contains(err.Error()+output.String(), token) {
