@@ -33,3 +33,9 @@
 [3 OS の測定](../verification/M8.md)で、GUI 込みの初回中央値は macOS 202.51 MB、Windows 334.94 MB、Linux 578.90 MB。再起動を含む30回すべてが設計目標の150 MBを超えた。初回のデーモンは11.73〜16.25 MBで、Windows と Linux は WebView を含む補助プロセス、macOS はウィンドウ本体の占める割合が大きい。画面のロードを含む初回起動も macOS で約1.73秒、Windows で約0.67秒を要した。ローカルの macOS での別測定は初回約0.22秒で、実行環境による差がある。
 
 Headless の CLI は各試行で50 MB・500 ms 以内、バイナリは最大16.302 MBで30 MB以内だった。500 ms は Headless の目標として扱う。GUI の目標は維持し、常駐が不要な利用者はウィンドウを閉じて転送を続けられる。利用中のブラウザーから接続する場合には別の WebView の起動を省けるが、ブラウザー側の増分は未測定。今後はネイティブウィジェットで同じ操作を実装した場合のメモリと保守コスト、共有ページを補正した値を比較する。WebView の隔離を弱めてメモリを削減する設定は採用しない。
+
+## デスクトップの依存と公開範囲
+
+[Go モジュール](../../frontend/desktop/go.mod)の外部依存7件について、[固定したハッシュ](../../frontend/desktop/go.sum)と取得したモジュールのルートのライセンス表示を照合した。Wails v3.1.0 の [LICENSE](https://github.com/wailsapp/wails/blob/v3.1.0/LICENSE) は MIT で、取得したファイルの SHA-256 は `cede95c28e6e9d67d1c1e49e8ba3c20250c7d4080c3faca1579b6732327ae40d`。ほかは go-ole が MIT、coder/websocket は ISC、purego は Apache-2.0、godbus/dbus は BSD の2条項、x/sys と x/term は BSD の3条項の表示がある。
+
+今回の公開物は新規ソース、依存先・ハッシュ、文書と試験結果に限定する。Wails を含む実行物を配布する際は著作権・許諾表示を保持し、個別の同梱資産、NOTICE、OS ごとのライブラリと配布条件を[権利方針](../LICENSE_POLICY.md)に従って別に確認する。今回のモジュール単位の確認でバイナリ配布を承認していない。

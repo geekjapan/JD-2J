@@ -46,6 +46,8 @@ Windows は実行ファイル名に `.exe` を付け、ユーザープロファ�
 
 接続が承認されると、標準入力から1行ずつ指示を受け取る。出力は JSON Lines。各行は単独の指示で、失敗すると接続を終了する。以下の `ID` は `list` または `add` の応答の `id` を使用する。
 
+通常の転送と設定の参照は `operator` で行える。設定の変更、`plugin`、`site`、`account`、`admin` を試す場合は、管理する端末の新しい接続要求をデーモン側で `grant CODE admin` と承認する。権限を持たない接続でこれらを実行すると拒否され、CLI が終了する。
+
 ```text
 list
 add {"url":"https://example.org/file.bin","name":"file.bin","parts":2}
