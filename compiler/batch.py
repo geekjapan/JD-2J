@@ -109,10 +109,11 @@ def product(folder, runtime, owner, record):
         names['wasm'] = 'plugin.wasm'
     inputs = {k: (directory / name).read_bytes() for k, name in names.items()}
     hashes = {k: sha256(value).hexdigest() for k, value in inputs.items()}
+    hashes['typed'] = digest(folder / Path(*owner.split('.')[-2:]).with_suffix('.typed'))
     program = json.loads(inputs['ir'])
     manifest = program['manifest']
     if (
-        any(hashes[k] != report[k] for k in hashes)
+        any(hashes[k] != report.get(k) for k in hashes)
         or report['source'] != record['source']['sha256']
         or report['redistribution'] != 'HOLD'
         or [m['name'] for m in report['methods']] != record['scope']['methods']

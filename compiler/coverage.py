@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -75,7 +76,19 @@ def execute(binary, runtime, request):
     if fault:
         return dict(fault=fault)
     try:
-        return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
+        job = next(k for k, route in ROUTES.items() if route[1] == request['method'])
+        observed = lab.convert(job, result)
+        if (
+            (job == 'host' and result['cookie'])
+            or (job != 'host' and result['exclusive'])
+            or (job == 'crawl' and result['available'])
+            or (
+                job == 'retry'
+                and (not result['follow'] or result['available'] != (observed['error'] is None))
+            )
+        ):
+            return dict(fault='runtime_invalid_output')
+        return observed
     except (KeyError, TypeError, ValueError, RecursionError):
         return dict(fault='runtime_invalid_output')
 
@@ -102,11 +115,15 @@ def selected_calls(comparison, records):
     for owner, (job, _) in lab.ENTRIES.items():
         selections = []
         for runtime in batch.RUNTIMES:
-            if not records[owner]['variants'][runtime]['artifact']:
+            artifact = records[owner]['variants'][runtime]['artifact']
+            if not artifact:
                 continue
             folder = comparison.with_name(comparison.name + '-' + runtime)
             source = records[owner]['source']
-            typed = batch.read(folder / Path(*owner.split('.')[-2:]).with_suffix('.typed'))
+            blob = (folder / Path(*owner.split('.')[-2:]).with_suffix('.typed')).read_bytes()
+            if sha256(blob).hexdigest() != artifact['hashes'].get('typed'):
+                raise Rejected('dependency_mismatch')
+            typed = json.loads(blob)
             methods = batch.read(folder / 'converted' / job / 'analysis.json')['methods']
             if (
                 typed[:4] != ['typed/1', 'r' + str(source['revision']), owner, source['sha256']]

@@ -79,7 +79,7 @@ func (c Check) metadata(input *url.URL) ([]ir.Node, string, error) {
 	input.Host = dest.Host
 	body := []ir.Node{node("normalize", "void", literal("text", input.String()))}
 	base, err := network.Parse(f.Base)
-	if err != nil || base.Scheme != "https" || strings.ContainsAny(f.Base, "?#\\") || base.RawPath != "" {
+	if err != nil || base.Scheme != "https" || strings.ContainsAny(f.Base, "?#\\") || base.RawPath != "" || strings.Contains(base.Path, "\\") {
 		return nil, "", api.Invalid
 	}
 	parts := []string{f.Group, f.Object, f.Version}
@@ -92,6 +92,9 @@ func (c Check) metadata(input *url.URL) ([]ir.Node, string, error) {
 		}
 	}
 	candidate := base.JoinPath(parts...).String()
+	if candidate != strings.TrimSuffix(base.String(), "/")+"/"+strings.Join(parts, "/") {
+		return nil, "", api.Invalid
+	}
 	if _, err = network.Parse(candidate); err != nil {
 		return nil, "", api.Invalid
 	}

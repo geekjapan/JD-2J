@@ -90,6 +90,7 @@ class Coverage(unittest.TestCase):
                     tree = ['typed/1', 'r1', owner, records[owner]['source']['sha256'], entries]
                     p.write_text(json.dumps(dict(methods=methods)))
                     f.write_text(json.dumps(tree))
+                    records[owner]['variants'][runtime]['artifact']['hashes']['typed'] = batch.digest(f)
             self.assertEqual(
                 coverage.selected_calls(base, records), {k: {'p.member()int'} for k in lab.ENTRIES}
             )
@@ -98,6 +99,12 @@ class Coverage(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, 'dependency_mismatch'):
                 coverage.selected_calls(base, records)
             f.write_text(json.dumps(tree))
+            with self.assertRaisesRegex(Rejected, 'dependency_mismatch'):
+                coverage.selected_calls(base, records)
+            for rt in batch.RUNTIMES:
+                directory = base.with_name('batch-' + rt)
+                (directory / f.relative_to(folder)).write_bytes(f.read_bytes())
+                (directory / p.relative_to(folder)).write_bytes(p.read_bytes())
             with self.assertRaisesRegex(Rejected, 'dependency_mismatch'):
                 coverage.selected_calls(base, records)
 
@@ -134,6 +141,11 @@ class Coverage(unittest.TestCase):
             proc([], 0, b'{"transfer_allowed":false}'),
             proc([], 0, b'null'),
             proc([], 0, b'not JSON'),
+            proc([], 0, b'{"transfer_allowed":false,"replay":true,"result":NaN}'),
+            proc([], 1, b'{"transfer_allowed":false,"replay":true,"result":-Infinity}', b'sentinel'),
+            subprocess.TimeoutExpired(
+                'sentinel', 15, output=b'{"transfer_allowed":false,"replay":true,"result":Infinity}'
+            ),
         ):
             with (
                 self.subTest(unsafe=unsafe),
@@ -208,11 +220,18 @@ class Coverage(unittest.TestCase):
             cookie=True,
             follow=True,
             exclusive=False,
-            available=False,
+            available=True,
             transfer_allowed=False,
             replay=True,
         )
         proc = subprocess.CompletedProcess
+        with patch('compiler.coverage.subprocess.run') as run:
+            for change in (dict(available=False), dict(follow=False), dict(exclusive=True)):
+                run.return_value = proc([], 0, json.dumps(dict(ok, **change)).encode())
+                self.assertEqual(
+                    coverage.execute('inspector', 'dsl', {'method': 'check_availability'}),
+                    {'fault': 'runtime_invalid_output'},
+                )
         attempts = [
             OSError('sentinel'),
             subprocess.TimeoutExpired('sentinel', 15),

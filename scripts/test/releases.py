@@ -294,8 +294,11 @@ def unpack(root, archive, head):
     )
     profile = root / 'smoke'
     profile.mkdir(mode=0o700)
+    empty = profile / 'empty'
+    empty.mkdir(mode=0o700)
     env = dict(
         os.environ,
+        PATH=str(empty),
         JAVA_HOME='',
         JDK_HOME='',
         CLASSPATH='',
@@ -322,6 +325,7 @@ def unpack(root, archive, head):
             terminate(window)
         daemon.send('stop')
         require(daemon.proc.wait(20) == 0, 'shutdown failed')
+    print('portable-gui: daemon and WebView started with empty PATH directory', flush=True)
     return len(sbom['components'])
 
 

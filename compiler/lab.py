@@ -100,6 +100,7 @@ def lower(cache, folder, owner, rights, exe, runtime):
         ir=sha256(raw).hexdigest(),
         dsl=sha256(dsl).hexdigest(),
         source=rights['sha256'],
+        typed=sha256(typed).hexdigest(),
         redistribution='HOLD',
     )
     (artifacts / 'analysis.json').write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
@@ -152,7 +153,12 @@ def read_observation(raw, *, packaged=False):
                     raise Rejected('runtime_unsafe_result')
         return data
 
-    value = json.loads(raw.decode('utf-8'), object_pairs_hook=fields)
+    def reject_number(_):
+        raise ValueError('expected integer')
+
+    value = json.loads(
+        raw.decode('utf-8'), object_pairs_hook=fields, parse_constant=reject_number, parse_float=reject_number
+    )
     if duplicate:
         raise ValueError('duplicate field')
     return value

@@ -70,9 +70,14 @@ func TestInspectionBoundaries(t *testing.T) {
 			deny(c, "", api.Invalid)
 		}
 		c.File.Object = "id"
+		for _, path := range []string{"/a//b", "/a/./b", "/a/../b", "/a/%2E%2E/b", "/a%5Cb"} {
+			c.File.Base = "https://files.example" + path
+			deny(c, "", api.Invalid)
+		}
+		c.File.Base = "https://files.example/b/"
 		c.File.Name = "a\ufffe\uffff.bin"
 		r, err = Run(t.Context(), c, runtime, "")
-		if err != nil || r.Result.Metadata == nil || r.Result.Metadata.Name != c.File.Name {
+		if err != nil || r.Result.Metadata == nil || r.Result.Metadata.Name != c.File.Name || r.Candidate != "https://files.example/b/dir/id/v" {
 			t.Fatalf("%s changed filename: %v %v", runtime, r.Result.Metadata, err)
 		}
 		c.File.Name = "aux.bin"
@@ -80,6 +85,28 @@ func TestInspectionBoundaries(t *testing.T) {
 		c.File.Name = "file.bin"
 		*c.File.Size = -1
 		deny(c, "", api.Invalid)
+	}
+}
+
+func TestInspectionReplayPath(t *testing.T) {
+	for _, runtime := range []string{"dsl", "wasm"} {
+		for _, path := range []string{"/資料", "/a%2Fb", "/a%2fb"} {
+			c := sample(api.CheckAvailability, 200)
+			c.URL = base + path
+			c.Replay.Steps[0].URL = c.URL
+			r, err := Run(t.Context(), c, runtime, "")
+			if err != nil || !r.Available || len(r.Requests) != 1 {
+				t.Fatalf("%s %s: %v", runtime, path, err)
+			}
+			u, _ := network.Parse(c.URL)
+			if r.Requests[0][1] != u.RequestURI() {
+				t.Fatalf("path changed: %v", r.Requests)
+			}
+			c.Replay.Steps[0].URL = base + "/a/b"
+			if _, err = Run(t.Context(), c, runtime, ""); err != broker.Mismatch("requests") {
+				t.Fatalf("different path accepted: %v", err)
+			}
+		}
 	}
 }
 
