@@ -118,7 +118,7 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 	var session string
 	for i, sample := range samples {
 		req, res := sample.Request, sample.Response
-		if req == nil || req.Context().Err() != nil || req.URL == nil || req.Method != http.MethodGet || req.Body != nil && req.Body != http.NoBody ||
+		if req == nil || req.Context().Err() != nil || req.URL == nil || req.URL.Opaque != "" || network.Origin(req.URL) != approvedOrigin || req.Method != http.MethodGet || req.Body != nil && req.Body != http.NoBody ||
 			req.ContentLength != 0 || len(req.Trailer) != 0 || len(req.TransferEncoding) != 0 ||
 			req.Host != "" && req.Host != req.URL.Host || !headers(req.Header, "Cookie", "User-Agent", "Accept-Encoding") {
 			return nil, api.Denied

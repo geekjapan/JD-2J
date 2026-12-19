@@ -72,19 +72,26 @@ func (h *playback) callerExpired(ctx context.Context, ms int64) bool {
 	if h.callers == nil {
 		h.callers = make(map[time.Time]int64)
 	}
-	start, seen := h.callers[limit]
+	key := limit.UTC()
+	start, seen := h.callers[key]
 	if !seen {
 		if len(h.callers) >= 64 {
 			return true
 		}
 		start = h.elapsed
-		h.callers[limit] = start
+		h.callers[key] = start
 	}
 	if start < 0 || time.Until(limit) <= time.Duration(h.elapsed-start+ms)*time.Millisecond {
-		h.callers[limit] = -1
+		h.callers[key] = -1
 		return true
 	}
 	return false
+}
+
+func (h *playback) DeadlineExpired(ctx context.Context) bool {
+	h.guard.Lock()
+	defer h.guard.Unlock()
+	return h.expired() || h.callerExpired(ctx, 0)
 }
 
 func (h *playback) Sleep(ctx context.Context, ms int64) error {

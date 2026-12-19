@@ -16,6 +16,7 @@ import (
 	"github.com/geekjapan/JD-2J/internal/observation"
 	"github.com/geekjapan/JD-2J/internal/quota"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+	"github.com/geekjapan/JD-2J/pkg/sdk"
 	"github.com/geekjapan/JD-2J/plugins/examples"
 )
 
@@ -150,6 +151,7 @@ func TestRefuseUnsafeCapture(t *testing.T) {
 		func(s []Sample) { s[0].Request.Header.Add("Authorization", marker) },
 		func(s []Sample) { s[0].Request.Method = "POST" },
 		func(s []Sample) { s[0].Request.URL.Host = "another.invalid" },
+		func(s []Sample) { s[0].Request.URL.Opaque = "//source.example/other" },
 		func(s []Sample) { s[0].Response.Header.Set("Location", "https://unapproved.invalid/") },
 		func(s []Sample) { s[0].Response.Header.Set("Set-Cookie", "private="+marker+"; Max-Age=12; Path=/") },
 		func(s []Sample) { s[0].Response.Header.Add("Set-Cookie", "other="+marker) },
@@ -240,11 +242,66 @@ func TestCallerBudget(t *testing.T) {
 	if _, err := h.Fetch(first, api.Fetch{}); err != api.Limit {
 		t.Fatal("intervening wait ignored", err)
 	}
-	if err := h.Sleep(second, 800); err != api.Limit || h.NowMS() != fixtureEpoch+1650 {
+	d, _ := second.Deadline()
+	equivalent, stopEquivalent := context.WithDeadline(t.Context(), d.UTC())
+	defer stopEquivalent()
+	if err := h.Sleep(equivalent, 800); err != api.Limit || h.NowMS() != fixtureEpoch+1650 {
 		t.Fatal("split deadline or clock", err)
 	}
 	if err := h.Sleep(second, 0); err != api.Limit {
 		t.Fatal("expired caller accepted", err)
+	}
+}
+
+type retryAfterExpiry struct{ examples.Crawler }
+
+func (p retryAfterExpiry) Manifest() api.Manifest {
+	m := p.Crawler.Manifest()
+	m.Permissions.Features = []string{"http", "links", "sleep"}
+	m.Limits.Requests = 1
+	return m
+}
+
+func (p retryAfterExpiry) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Result, error) {
+	short, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	if err := h.Sleep(short, 10); err != nil {
+		return api.Result{}, err
+	}
+	if err := h.Sleep(ctx, 170); err != nil {
+		return api.Result{}, err
+	}
+	f := api.Fetch{URL: r.URL, Method: "GET"}
+	if _, err := h.Fetch(short, f); err != api.Limit {
+		return api.Result{}, api.Invalid
+	}
+	res, err := h.Fetch(ctx, f)
+	if err != nil || res.Status != 200 {
+		return api.Result{}, api.Invalid
+	}
+	return api.Result{API: api.Version, Links: []string{r.URL}}, nil
+}
+
+func TestExpiredRetryBudget(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+	p := retryAfterExpiry{examples.Crawler{Origin: server.URL}}
+	m := p.Manifest()
+	g := grant(m)
+	r := api.Request{API: api.Version, Method: api.CrawlLinks, URL: server.URL + "/item/a"}
+	h, c := newHost(m, g)
+	defer c.CloseIdleConnections()
+	h.transport = server.Client().Transport
+	live, err := sdk.Execute(t.Context(), p, r, h, g)
+	if err != nil || len(live.Links) != 1 {
+		t.Fatal("live parent retry", err)
+	}
+	script := Replay{Clock: fixtureEpoch, Steps: []Exchange{{URL: r.URL, WaitMS: 180, Code: 200}}}
+	run, err := Inspect(t.Context(), p, r, observation.Input{}, script)
+	if err != nil || len(run.Requests) != 1 || !reflect.DeepEqual(run.Result, live) {
+		t.Fatal("virtual parent retry", err)
 	}
 }
 

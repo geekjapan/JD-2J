@@ -42,6 +42,9 @@ func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFu
 	stop := context.AfterFunc(caller, propagate)
 	if caller.Err() != nil {
 		propagate()
+	} else if clock, ok := h.host.(interface{ DeadlineExpired(context.Context) bool }); ok && clock.DeadlineExpired(caller) {
+		// Replay can reach a virtual deadline before a wall timer, including before debiting a request.
+		cancel(context.DeadlineExceeded)
 	}
 	if deadline, ok := caller.Deadline(); ok {
 		if outer, exists := ctx.Deadline(); !exists || deadline.Before(outer) {
