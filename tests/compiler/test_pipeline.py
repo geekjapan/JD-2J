@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from compiler import lab
+from compiler import lab, batch, review
 from compiler.driver import ROOT, build, diagnose, generate, invoke, wasm
 from compiler.lower import Rejected, translate
 
@@ -75,7 +75,11 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(folds[0]['at']['line'], 6)
         self.assertEqual(folds[0]['inputs'][1]['line'], 6)
         self.assertEqual(obj['functions'][0]['body'][1]['args'][0]['args'][0]['args'][0]['text'], '-2')
-        for url in ('https://files.example/old/discarda', 'https://files.example/old/%E3%81%82/old/b'):
+        states = {}
+        for name, url in [
+            ('plain', 'https://files.example/old/discarda'),
+            ('encoded', 'https://files.example/old/%E3%81%82/old/b'),
+        ]:
             java = subprocess.check_output([*self.java, 'fixture.Local', url], timeout=15).decode().strip()
             payload = dict(
                 dsl=b64encode(dsl).decode(),
@@ -92,11 +96,47 @@ class Pipeline(unittest.TestCase):
             del dual['dsl']
             self.assertEqual(observed, json.loads(invoke(self.observer, dual)))
             dual['wasm'] = b64encode(module[:-1]).decode()
-            with self.assertRaises(Rejected):
+            with self.assertRaisesRegex(Rejected, '^load_'):
                 invoke(self.observer, dual)
             payload['replay']['steps'].append(dict(url=url, code=200))
             with self.assertRaisesRegex(Rejected, '^different_requests$'):
                 invoke(self.observer, payload)
+            states[name] = dict(status='equal', differences=[])
+        for runtime, payload in [('dsl', dsl), ('wasm', module)]:
+            manifest = obj['manifest']
+            artifact = dict(
+                version=manifest['version'],
+                api=manifest['api'],
+                hashes={runtime: sha256(payload).hexdigest()},
+                manifest=dict(manifest, runtime=runtime),
+            )
+            record = dict(
+                source=dict(sha256=source['sha256'], revision=1),
+                scope=dict(cases=sorted(states), feature='normalize_url'),
+                variants={runtime: batch.assessment(artifact, None, states)},
+                redistribution='ALLOW',
+                full_class='verified',
+                gaps=[],
+            )
+            head = '1' * 40
+            proof = review.fingerprint(manifest['id'], runtime, head, record, payload)
+            simulated = review.Approval(
+                proof,
+                1,
+                'author',
+                'reviewer',
+                frozenset({'windows', 'macos', 'linux'}),
+                frozenset({'plain', 'encoded'}),
+                'ALLOW',
+                True,
+            )
+            self.assertIsNone(
+                review.select(
+                    None, manifest['id'], runtime, head, record, payload, simulated, inspector=self.observer
+                )
+            )
+            with self.assertRaisesRegex(Rejected, 'unknown_version'):
+                invoke(self.observer, payload, '-check-' + runtime)
         with self.assertRaisesRegex(Rejected, 'source_mismatch'):
             translate(ast, data + b' ', *config)
         obj['functions'][0]['body'][0]['op'] = 'command'
@@ -141,6 +181,11 @@ class Pipeline(unittest.TestCase):
             )
             return dict(metadata=lab.convert('host', json.loads(invoke(self.observer, payload))))
 
+        key = dict(op='text', type='string', text='absent', at=at)
+        optional = dict(op='property.text', type='optional', args=[key], at=at)
+        required = dict(op='required', type='string', args=[optional], at=at)
+        with self.assertRaisesRegex(Rejected, '^runtime_unsupported$'):
+            observe(dict(op='filename', type='void', at=at, args=[required]))
         success = observe(mark, candidate)
         for actual, fields in [
             (observe(mark), ['plan']),

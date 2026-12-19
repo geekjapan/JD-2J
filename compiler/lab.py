@@ -183,11 +183,40 @@ def convert(job, obs):
     return out
 
 
+FAULTS = {
+    'different_cookie',
+    'different_requests',
+    'runtime_denied',
+    'runtime_limit',
+    'runtime_invalid',
+    'runtime_unsupported',
+    'runtime_unknown_version',
+    'runtime_unavailable',
+    'runtime_expired',
+    'runtime_cancelled',
+    'runtime_retry_unsafe',
+    'runtime_intent_conflict',
+    'runtime_unknown_operation',
+    'runtime_needs_reconciliation',
+}
+
+
+def differences(java, native):
+    failures = differential.compare(java, native, metadata=True)
+    for name, result in native.items():
+        if name not in replay.CASES or not isinstance(result, dict) or result.keys() != {'fault'}:
+            continue
+        fault = result['fault']
+        if fault in FAULTS and differential.complete(name, java.get(name), metadata=True):
+            failures[name] = [fault.removeprefix('different_')]
+    return failures
+
+
 def compare(folder, exe, rejected, runtime):
     java = json.loads((folder / 'java-observed.json').read_bytes())
     if not isinstance(java, dict):
         raise Rejected('invalid_oracle')
-    native, mismatches = {}, {}
+    native, attempts = {}, {}
     for name, case in replay.CASES.items():
         job = case['job']
         if job in rejected:
@@ -195,23 +224,27 @@ def compare(folder, exe, rejected, runtime):
             continue
         try:
             artifacts = folder / 'converted' / job
-            data = packet(case, (artifacts / 'plugin.yaml').read_bytes())
+            dsl = (artifacts / 'plugin.yaml').read_bytes()
+            data = packet(case, dsl)
+            hashes = dict(dsl=sha256(dsl).hexdigest())
             if runtime == 'wasm':
+                module = (artifacts / 'plugin.wasm').read_bytes()
                 del data['dsl']
-                data['wasm'] = b64encode((artifacts / 'plugin.wasm').read_bytes()).decode()
+                data['wasm'] = b64encode(module).decode()
+                hashes['wasm'] = sha256(module).hexdigest()
+            attempts[name] = hashes
             native[name] = convert(job, json.loads(invoke(exe, data)))
         except (OSError, subprocess.SubprocessError):
             continue
         except Rejected as error:
-            if error.reason in ('different_cookie', 'different_requests') and differential.complete(
-                name, java.get(name), metadata=True
-            ):
-                mismatches[name] = [error.reason.removeprefix('different_')]
+            if error.reason in FAULTS:
+                native[name] = dict(fault=error.reason)
             elif error.reason != 'backend_failure':
                 native[name] = None
         except (KeyError, TypeError, ValueError):
             native[name] = None
-    failures = differential.compare(java, native, metadata=True) | mismatches
+    (folder / 'attempts.json').write_text(json.dumps(attempts, sort_keys=True, indent=2) + '\n')
+    failures = differences(java, native)
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
     if failures:
         return failures, {}
@@ -303,11 +336,22 @@ def experiment(cache, rows, folder, runtime='dsl'):
                 try:
                     reports.append(lower(cache, folder, owner, rights, compiler, runtime))
                 except Rejected as error:
+                    if error.reason in {
+                        'tree_mismatch',
+                        'source_mismatch',
+                        'manifest_mismatch',
+                        'invalid_tree',
+                        'nondeterministic',
+                    }:
+                        raise
                     if error.reason == 'backend_failure':
                         continue
                     rejected[ENTRIES[owner][0]] = str(error)
             failures, negative = compare(folder, observer, rejected, runtime)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except ValueError:
+        # A failed input, image or oracle pin is not a translation result.
+        raise Rejected('experiment_integrity') from None
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         if not folder.exists():
             folder.mkdir(mode=0o700)
         if not folder.is_dir() or folder.is_symlink():

@@ -16,7 +16,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 
 ## プラグインの仕様と検証
 
-[Runtime API](docs/PLUGIN_API.md)、[Plugin IR](docs/PLUGIN_IR.md)、[DSL](docs/DSL_SPEC.md) は版1.0です。自作の [Hoster・Crawler](plugins/examples/plugins.go) と [DSL の例](plugins/examples/direct.yaml) を使って、許可範囲とデータの往復を検証できます。受入結果は [M1 の転送](docs/verification/M1.md)、[M2 の契約](docs/verification/M2.md)、[M3 の Java 互換試験](docs/verification/M3.md)、[M4 の DSL 実行](docs/verification/M4.md)、[M5 の変換と比較](docs/verification/M5.md)、[M6 の WASM](docs/verification/M6.md) に記録しています。通常版では上流 Java クラスの実行を無効にしています。
+[Runtime API](docs/PLUGIN_API.md)、[Plugin IR](docs/PLUGIN_IR.md)、[DSL](docs/DSL_SPEC.md) は版1.0です。自作の [Hoster・Crawler](plugins/examples/plugins.go) と [DSL の例](plugins/examples/direct.yaml) を使って、許可範囲とデータの往復を検証できます。受入結果は [M1 の転送](docs/verification/M1.md)、[M2 の契約](docs/verification/M2.md)、[M3 の Java 互換試験](docs/verification/M3.md)、[M4 の DSL 実行](docs/verification/M4.md)、[M5 の変換と比較](docs/verification/M5.md)、[M6 の WASM](docs/verification/M6.md)、[M7 の一括検証](docs/verification/M7.md) に記録しています。通常版では上流 Java クラスの実行を無効にしています。
 
 [Java からの変換試験](docs/COMPILER.md) には IR 1.1 と DSL・[WASM](docs/WASM.md) の観測専用の入口を使います。合成応答で属性や抽出結果を比較でき、ファイルの転送はできません。
 
