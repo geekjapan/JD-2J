@@ -149,6 +149,11 @@ def parse_index(data):
         table[name] = ('src/' + path, digest, frozenset(dependencies.split(',')) - {''})
     if not table:
         raise Rejected('empty_index')
+    # The fixed lab class path can still contain classes retired before both revisions.
+    for _, _, dependencies in table.values():
+        for target in dependencies:
+            if target.startswith(('jd.plugins.', 'org.jdownloader.plugins.')) and target not in table:
+                raise Rejected('unresolved_dependency')
     return table
 
 

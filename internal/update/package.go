@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/geekjapan/JD-2J/internal/filename"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"github.com/geekjapan/JD-2J/runtime/dsl"
 	"github.com/geekjapan/JD-2J/runtime/wasm"
@@ -21,6 +22,10 @@ const MaxBytes = ed25519.SignatureSize + len(domain) + api.MaxDocument
 var sha = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var commit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var id = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+
+func validID(s string) bool {
+	return id.MatchString(s) && filename.Valid(s)
+}
 
 type draft struct {
 	Plugin     string `json:"plugin"`
@@ -53,7 +58,7 @@ type bundle struct {
 var ceiling = api.Limits{Millis: 2000, MemoryBytes: 8 << 20, Steps: 1024, Requests: 0, ResponseBytes: 65536}
 
 func (d draft) load() (api.Plugin, error) {
-	if !id.MatchString(d.Plugin) || d.Sequence < 1 || d.Revision < 1 || d.Revision > 999999999 ||
+	if !validID(d.Plugin) || d.Sequence < 1 || d.Revision < 1 || d.Revision > 999999999 ||
 		d.RollbackOf != 0 && (d.RollbackOf <= d.Revision || d.RollbackOf > 999999999) ||
 		d.Issued < 1 || d.Expires <= d.Issued || d.Expires-d.Issued > 31*86400 || d.Rollout < 1 || d.Rollout > 100 ||
 		!sha.MatchString(d.Tree) || !sha.MatchString(d.Review) || !commit.MatchString(d.Head) || d.Pull < 1 ||
@@ -143,7 +148,7 @@ type Policy struct {
 
 func (policy Policy) Valid() bool {
 	permissions := api.Permissions{Origins: []string{policy.Origin}, Features: []string{"links"}}
-	return id.MatchString(policy.Plugin) && (policy.Runtime == "dsl" || policy.Runtime == "wasm") &&
+	return validID(policy.Plugin) && (policy.Runtime == "dsl" || policy.Runtime == "wasm") &&
 		policy.Cohort >= 0 && policy.Cohort < 100 && len(policy.Key) == ed25519.PublicKeySize &&
 		strings.HasPrefix(policy.Origin, "https://") && permissions.Validate() == nil
 }

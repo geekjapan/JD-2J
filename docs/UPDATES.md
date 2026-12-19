@@ -6,7 +6,7 @@
 
 1. 私有の開発環境で `python3 -m compiler.track trunk` を実行し、[固定版](../upstream/manifests/snapshots.json)との版差を確認します。1回の照会で終了します。認証情報を保存しません。SVN の応答だけで版を信頼せず、取得元・UUID・リビジョン・件数・全ファイルの集約 SHA-256 を独立に確認します。
 2. [M0 の隔離環境](verification/M0-LAB.md)にある固定版の依存関係を使います。新旧の版ごとに、checkout の外にある所有者専用の別ディレクトリを用意します。初回は取得先をまだ作成せず、信頼した制御プロセスから `compiler.track.follow(lab, before, after, old_pin, new_pin, store, recipes)` を呼びます。`lab` は固定環境のルート、`store` はその直下のリモートなしの bare Git です。パスは `pathlib.Path`。新旧の pin には `url`、`uuid`、`revision`、`files`、`sha256` を渡します。既存の `git` と `ref` があれば一緒に照合します。
-3. 初回の各 SVN コマンドには15分の上限を設けています。すべての照合が済んだ時点で一時ディレクトリを取得先へ移すため、中断時には同じ引数で再試行できます。直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。固定した隔離環境の javac で `jd/plugins/` と `org/jdownloader/plugins/` の Java ファイル（ide・test・tests ディレクトリを除く）を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
+3. 初回の各 SVN コマンドには15分の上限を設けています。すべての照合が済んだ時点で一時ディレクトリを取得先へ移すため、中断時には同じ引数で再試行できます。直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。固定した隔離環境の javac で `jd/plugins/` と `org/jdownloader/plugins/` の Java ファイル（ide・test・tests ディレクトリを除く）を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。解析対象の名前空間に属す参照は同じ版のソース宣言を必須とし、固定版のバイナリにだけ存在するクラスは拒否します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
 4. `recipes` はクラス名から [Recipe](../compiler/crawler.py) への対応です。信頼した側で、対象の全ツリー、権利、クラス全体の対象範囲、Java の比較結果を固定します。更新対象は `normalize(String)` で同一 HTTPS 配信元のリンクを1件返す Crawler に限定しています。選んだクラスの型付き構文木も同じ隔離環境で抽出し、DSL と WASM を通常の実行環境に読み込んで各入力を比較します。未審査や不一致は保留です。取得物から認可やテストの期待値を生成しません。
 5. 結果には非公開のパスや生成物が含まれます。記録は隔離領域に限定し、公開用の集計を分けます。照会開始からの所要時間と、SVN の `svn:date` から検証済み更新の生成までの追従時間を区別します。後者はサーバーと端末の時計に依存します。時刻が逆転した場合や生成成功が0件の場合は未測定です。検知や変換だけでは署名できません。
 
@@ -14,14 +14,14 @@
 
 [審査処理](../compiler/review.py)には対象の PR、コミット、作成者と別の確認者、3 OS の試験、全対象ケース、権利判断、マージの事実を信頼した側から渡します。`compiler.distribution.package` は記録とバイト列を再照合し、署名対象を独立の署名処理に渡します。鍵の供給・管理や GitHub 上の承認の取得は呼出側の責任です。配布物から鍵や承認を取り込まないでください。
 
-以下は独立に確認した公開鍵と配布物がある場合の POSIX シェルの例です。`QUEUE` は既存の専用ディレクトリ、`NEW_DIR` はまだ存在しないローカルの出力先です。ダウンロード先に配布物や信頼情報を置かないでください。
+以下は独立に確認した公開鍵と配布物がある場合の POSIX シェルの例です。`BIN` はリポジトリ外にある自分専用の空のディレクトリ、`QUEUE` は既存の専用ディレクトリ、`NEW_DIR` はまだ存在しないローカルの出力先です。ダウンロード先に配布物や信頼情報を置かないでください。
 
 ```sh
-go build -o pluginctl ./cmd/pluginctl
+go build -o "${BIN:?}/pluginctl" ./cmd/pluginctl
 set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://files.example
-./pluginctl install "$@" < "$SIGNED_PACKAGE"
-./pluginctl crawl "$@" https://files.example/old/a
-./pluginctl stage "$@" "$NEW_DIR"
+"$BIN/pluginctl" install "$@" < "$SIGNED_PACKAGE"
+"$BIN/pluginctl" crawl "$@" https://files.example/old/a
+"$BIN/pluginctl" stage "$@" "$NEW_DIR"
 ```
 
 - `install` は標準入力、または `-registry https://registry.example` の直下にある `ID.RUNTIME.jd2j` を読みます。レジストリ用の通信は公開 HTTPS に限定し、転送先の変更は拒否します。プラグインがネットワークを利用する権限はありません。

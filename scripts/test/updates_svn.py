@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/compiler'))
 
 from compiler.lower import Rejected
 from compiler.crawler import Crawlers
-from compiler.track import Snapshot, change_time, checkout, follow, head, synchronize
-from test_track import MAPPER, approved, fixture
+from compiler.track import Snapshot, change_time, checkout, follow, head, official_index, synchronize
+from test_track import MAPPER, approved, fixture, snapshot
 from tools.m0.mirror import files, tree_digest
 
 
@@ -197,9 +197,28 @@ def trial(root, lab):
         )
 
 
+def stale_reference(root, lab):
+    source = fixture(root / 'stale', 2)
+    (source / 'src/jd/plugins/Child.java').write_text(
+        'package jd.plugins; public class Child { DownloadLink retired; }', encoding='utf-8'
+    )
+    try:
+        official_index(lab, snapshot(root, 40, source))
+    except Rejected as err:
+        if err.reason == 'unresolved_dependency':
+            print('svn-retired fixed class without source rejected')
+            return
+        raise
+    raise RuntimeError('resolved a plugin class absent from the candidate tree')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--lab', type=Path, help='use the private pinned M0 analysis environment')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        trial(Path(directory).resolve(), args.lab.resolve() if args.lab else None)
+        root = Path(directory).resolve()
+        lab = args.lab.resolve() if args.lab else None
+        trial(root, lab)
+        if lab is not None:
+            stale_reference(root, lab)

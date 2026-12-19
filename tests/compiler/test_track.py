@@ -8,7 +8,7 @@ import unittest
 
 from compiler.crawler import Crawlers, Recipe
 from compiler.lower import Rejected
-from compiler.track import PINS, Snapshot, compare, require_pin, synchronize
+from compiler.track import PINS, Snapshot, compare, index, require_pin, synchronize
 from tools.m0.mirror import files, tree_digest
 
 
@@ -156,6 +156,8 @@ class Tracking(unittest.TestCase):
             ('manual_review', replace(self.recipe, full_class=False)),
             ('manual_review', replace(self.recipe, license='NONE')),
             ('manual_review', replace(self.recipe, license='Unknown')),
+            ('manual_review', replace(self.recipe, copyright='noassertion')),
+            ('manual_review', replace(self.recipe, terms=' UNKNOWN ')),
             (
                 'differential_failure',
                 replace(self.recipe, cases={'x': (ORIGIN + '/old/a', ORIGIN + '/bad')}),
@@ -240,6 +242,22 @@ class Tracking(unittest.TestCase):
         self.assertEqual(report['modified'], ['jd.plugins.decrypter.Child'])
         self.assertEqual(report['raw_only'], [])
         self.assertEqual(list(report['rebuild']), report['modified'])
+
+    def test_retired_class_on_frozen_classpath(self):
+        classes = self.root / 'tools'
+        baseline = self.root / 'baseline'
+        source = self.root / 'Retired.java'
+        source.write_text('package jd.plugins; public class Retired {}', encoding='utf-8')
+        for folder, path in [(classes, PINS.parents[2] / 'tools/m0/lab/Impact.java'), (baseline, source)]:
+            folder.mkdir()
+            subprocess.run(['javac', '-proc:none', '-d', folder, path], timeout=30, check=True)
+        self.assertIn(MAPPER, index(self.new, classes, baseline))
+        root = fixture(self.root / 'resurrected', 2)
+        (root / 'src/jd/plugins/Child.java').write_text(
+            'package jd.plugins; public class Child extends Retired {}', encoding='utf-8'
+        )
+        with self.assertRaisesRegex(Rejected, 'unresolved_dependency'):
+            index(snapshot(self.root, 40, root), classes, baseline)
 
     def test_do_not_guess(self):
         with self.assertRaisesRegex(Rejected, 'unexpected_revision'):

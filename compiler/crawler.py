@@ -92,9 +92,8 @@ class Crawlers:
             or recipe.full_class is not True
             or not recipe.cases
             or not all(recipe.cases)
-            or not recipe.copyright.strip()
-            or not recipe.terms.strip()
-            or not known_license(recipe.license)
+            or not all(known_license(field) for field in (recipe.license, recipe.copyright, recipe.terms))
+            or len(recipe.terms.encode()) > 65536
         ):
             raise Rejected('manual_review')
         inventory = snapshot.checked_files()

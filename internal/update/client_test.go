@@ -60,6 +60,20 @@ func fixture(t *testing.T) (Policy, []byte) {
 	return Policy{Key: pub, Plugin: m.ID, Runtime: m.Runtime, Origin: origin}, append(ed25519.Sign(key, body), body...)
 }
 
+func TestPortablePluginID(t *testing.T) {
+	p, _ := fixture(t)
+	for _, name := range []string{"con", "aux", "nul", "com1", "lpt3", "prn"} {
+		p.Plugin = name
+		if p.Valid() {
+			t.Fatalf("reserved package filename %s", name)
+		}
+	}
+	p.Plugin = "aux-cache"
+	if !p.Valid() {
+		t.Fatal("ordinary portable name rejected")
+	}
+}
+
 func TestRegistryFetch(t *testing.T) {
 	p, signed := fixture(t)
 	ctx := t.Context()
