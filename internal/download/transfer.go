@@ -70,10 +70,18 @@ func (p pacedReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+type stage interface {
+	io.ReaderAt
+	io.WriterAt
+	Sync() error
+	Truncate(int64) error
+	Stat() (os.FileInfo, error)
+}
+
 type transfer struct {
 	*Engine
 	job           Job
-	file          *os.File
+	file          stage
 	raw, expected string
 	size          *int64
 	rep           representation
@@ -95,6 +103,9 @@ func (e *Engine) download(ctx context.Context, j Job) (int64, string, error) {
 		return 0, "", err
 	}
 	t.file = f
+	if e.wrapStage != nil {
+		t.file = e.wrapStage(f)
+	}
 	defer f.Close()
 	if !strong(t.rep.ETag) || t.rep.Total < 1 {
 		if err = t.start(ctx, true); err != nil {
@@ -186,14 +197,23 @@ func (t *transfer) reset(rep representation) error {
 	if _, err = tx.Exec("DELETE FROM blocks WHERE id=?", t.job.ID); err != nil {
 		return ErrDisk
 	}
-	if _, err = tx.Exec("UPDATE jobs SET etag=?,source=?,total=? WHERE id=?", rep.ETag, rep.Source, rep.Total, t.job.ID); err != nil {
+	if _, err = tx.Exec("UPDATE jobs SET etag='',source='',total=-1,sha='' WHERE id=?", t.job.ID); err != nil {
 		return ErrDisk
 	}
 	if tx.Commit() != nil {
 		return ErrDisk
 	}
-	if t.file.Truncate(0) != nil {
+	if err = t.point("after-invalidate"); err != nil {
+		return err
+	}
+	if t.file.Truncate(0) != nil || t.file.Sync() != nil {
 		return ErrDisk
+	}
+	if err = t.point("after-reset"); err != nil {
+		return err
+	}
+	if err = t.change("UPDATE jobs SET etag=?,source=?,total=? WHERE id=? AND state='running'", rep.ETag, rep.Source, rep.Total, t.job.ID); err != nil {
+		return err
 	}
 	t.rep = rep
 	return nil
@@ -325,7 +345,11 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 	}
 	defer rows.Close()
 	var next int64
-	var bad []int64
+	type checkpoint struct {
+		start, end int64
+		sum        string
+	}
+	var saved []checkpoint
 	for rows.Next() {
 		var start, end int64
 		var sum string
@@ -335,29 +359,32 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 		if start < next || start%blockSize != 0 || start >= t.rep.Total || end != blockEnd(start, t.rep.Total) || complete && start != next {
 			return ErrIntegrity
 		}
-		actual, e := digest(ctx, t.file, start, end-start)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if e != nil || actual != sum {
-			if complete {
-				return ErrIntegrity
-			}
-			bad = append(bad, start)
-		} else if have != nil {
-			have[start] = true
-		}
+		saved = append(saved, checkpoint{start, end, sum})
 		next = end
 	}
-	if rows.Err() != nil {
+	if rows.Err() != nil || rows.Close() != nil {
 		return ErrDisk
 	}
 	if complete && next != t.rep.Total {
 		return ErrIntegrity
 	}
-	for _, start := range bad {
-		if err = t.change("DELETE FROM blocks WHERE id=? AND start=?", t.job.ID, start); err != nil {
-			return err
+	if err := t.point("before-check"); err != nil {
+		return err
+	}
+	for _, b := range saved {
+		actual, e := digest(ctx, t.file, b.start, b.end-b.start)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if e != nil || actual != b.sum {
+			if complete {
+				return ErrIntegrity
+			}
+			if err = t.change("DELETE FROM blocks WHERE id=? AND start=?", t.job.ID, b.start); err != nil {
+				return err
+			}
+		} else if have != nil {
+			have[b.start] = true
 		}
 	}
 	return nil

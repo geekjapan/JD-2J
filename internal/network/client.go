@@ -3,6 +3,8 @@ package network
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -15,12 +17,14 @@ import (
 )
 
 var ErrDenied = errors.New("network policy denied request")
+var ErrUnavailable = errors.New("connection failed")
 
 type Policy struct {
 	// Origins is nil for user-directed public transfers. An empty list grants nothing.
 	Origins        []string
 	FixtureOrigin  string
 	MaxConnections int
+	FixtureRoots   *x509.CertPool
 }
 
 func Parse(raw string) (*url.URL, error) {
@@ -109,7 +113,7 @@ func (t *transport) dialContext(ctx context.Context, network, address string) (n
 	}
 	ips, err := t.lookup(ctx, "ip", host)
 	if err != nil {
-		return nil, errors.New("name lookup failed")
+		return nil, ErrUnavailable
 	}
 	if len(ips) == 0 {
 		return nil, ErrDenied
@@ -130,7 +134,7 @@ func (t *transport) dialContext(ctx context.Context, network, address string) (n
 			return nil, ctx.Err()
 		}
 	}
-	return nil, errors.New("connection failed")
+	return nil, ErrUnavailable
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -152,6 +156,9 @@ func Client(p Policy) *http.Client {
 	t.base = &http.Transport{DialContext: t.dialContext, DisableCompression: true, ForceAttemptHTTP2: true,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second, IdleConnTimeout: 30 * time.Second,
 		MaxConnsPerHost: p.MaxConnections, MaxResponseHeaderBytes: 1 << 20}
+	if p.FixtureOrigin != "" && p.FixtureRoots != nil {
+		t.base.TLSClientConfig = &tls.Config{RootCAs: p.FixtureRoots, MinVersion: tls.VersionTLS12}
+	}
 	return &http.Client{Transport: t, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 8 {
 			return ErrDenied

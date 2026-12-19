@@ -1,6 +1,6 @@
 # 開発手順
 
-1. [M0 の Issue](docs/milestones/M0-ISSUES.md) で対象と受入条件を確認し、作業ブランチを作る。並行作業は worktree で分ける。
+1. [実装順](docs/ROADMAP.md) と [対象 Issue](https://github.com/geekjapan/JD-2J/issues) で対象と受入条件を確認し、作業ブランチを作る。並行作業は worktree で分ける。
 2. 合成入力で再現するテストを追加する。エラー、中断、入力の欠落も確認する。通常の検証から第三者サイトやユーザーの設定にアクセスしない。
 3. 動作、制限、未実施の項目を記録する。API や IR を破壊的に変更する場合は、先に ADR で互換性と移行手順を決める。
 4. 対象 Issue、実行したコマンド、結果、残るリスクを PR に書く。変更者以外のレビューと対象 SHA の検証を受ける。計画書第24章の条件がそろうまで完了にしない。
@@ -14,12 +14,15 @@ Git を導入し、[Python 3.13.17](https://www.python.org/downloads/)、[JDK 21
 ```sh
 git clone https://github.com/geekjapan/JD-2J.git
 cd JD-2J
+python3 scripts/test/core.py --bench
 python3 scripts/test/check.py
 ```
 
-Windows は最後の行を `python scripts/test/check.py` に置き換える。PR 検証では対象のブランチまたは SHA を選んでから実行する。初回は Go のモジュールとチェックサムの取得が必要。取得後は環境変数 `GOPROXY=off` で再試験できる。
+Windows は `python3` を `python` に置き換える。PR 検証では対象のブランチまたは SHA を選んでから実行する。初回は Go のモジュールとチェックサムの取得が必要。取得後は環境変数 `GOPROXY=off` で再試験できる。
 
-[共通の入口](scripts/test/check.py) は Python のコンパイル、合成データの単体・統合テスト、Java の警告をエラー扱いにした解析ツールのコンパイル、候補抽出・変換の成功と拒否、文書のリンクと依存関係を検査する。続いて CGO と Go workspace を無効にし、gofmt、モジュール照合、go vet、go test、依存ファイルの差分を検査する。POSIX 以外では非公開台帳の作成を拒否することを試す。
+[Core の検証](scripts/test/core.py) は Java を使わずにビルドし、合成配信元で CLI を別プロセスから操作する。短時間の検査は `--bench` を外す。CGO 対応環境では `CGO_ENABLED=1 go test -race ./...` で競合も調べる。
+
+[M0 の回帰検査](scripts/test/check.py) は Python のコンパイル、合成データの単体・統合テスト、Java の警告をエラー扱いにした解析ツールのコンパイル、候補抽出・変換の成功と拒否、文書のリンクと依存関係を検査する。続いて CGO と Go workspace を無効にし、gofmt、モジュール照合、go vet、go test、依存ファイルの差分を検査する。POSIX 以外では非公開台帳の作成を拒否することを試す。
 
 追加の静的解析はリポジトリ直下から実行する。GitHub の認証、実サイト、リリース用の鍵は不要。govulncheck は公開の脆弱性データベースを参照する。
 

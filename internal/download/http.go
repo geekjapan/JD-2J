@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/network"
@@ -102,7 +104,11 @@ func request(ctx context.Context, client *http.Client, raw string, start, end in
 		if errors.Is(err, network.ErrDenied) {
 			return nil, network.ErrDenied
 		}
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		var netErr net.Error
+		var op *net.OpError
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, network.ErrUnavailable) ||
+			errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+			errors.As(err, &netErr) && netErr.Timeout() || errors.As(err, &op) && (op.Op == "read" || op.Op == "write" || op.Op == "dial") {
 			return nil, &retryable{ErrTransfer, 0}
 		}
 		return nil, ErrTransfer

@@ -1,6 +1,7 @@
 """Exercise the built CLI against a synthetic origin with no JVM on its search path."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.server
 import json
@@ -57,8 +58,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_header('ETag', TAG)
         self.end_headers()
         try:
-            for _ in range(start, last + 1, len(BLOCK)):
-                if self.path != '/pause' and self.path != '/bulk':
+            for offset in range(start, last + 1, len(BLOCK)):
+                if offset and self.path not in ('/pause', '/bulk'):
                     time.sleep(0.002)
                 self.wfile.write(BLOCK)
         except (ConnectionError, OSError):
@@ -158,13 +159,22 @@ class Runner:
         require(any(start == paused['received'] for _, start, _, _ in requests), 'no resumed range')
         print('native-e2e: add pause restart resume verify duplicate-completion PASS', flush=True)
 
-    def idle(self, folder):
-        start = time.monotonic()
-        proc = self.spawn(folder, '-watch')
+    @contextmanager
+    def worker(self, folder):
         line = queue.Queue()
+        start = time.monotonic()
+        proc = subprocess.Popen(
+            self.cmd(folder, 'run', '-batch', '-connections', '2', '-jobs', '2'),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=self.env,
+            cwd=folder,
+        )
 
         def read():
-            line.put(proc.stdout.readline())
+            for record in proc.stdout:
+                line.put(record)
+            line.put(b'')
 
         th = threading.Thread(target=read, daemon=True)
         th.start()
@@ -174,21 +184,27 @@ class Runner:
             time.sleep(2)
             rss = memory(proc.pid)
             require(proc.poll() is None, 'worker terminated during sampling')
+            yield (proc, line), round(ms, 3), rss
+            proc.stdin.close()
+            require(proc.wait(timeout=10) == 0, 'worker shutdown failed')
         finally:
             if proc.poll() is None:
-                proc.terminate()
+                proc.kill()
             proc.wait(timeout=10)
             th.join(timeout=3)
+            proc.stdin.close()
             proc.stdout.close()
-        return round(ms, 3), rss
 
-    def transfers(self, folder, names):
+    def transfers(self, folder, names, worker):
         for name in names:
             self.add(folder, name)
         self.server.events.clear()
-        started = time.monotonic()
-        jobs = self.call(folder, 'run', '-connections', '2', '-jobs', '2')
-        seconds = time.monotonic() - started
+        proc, line = worker
+        proc.stdin.write(b'run\n')
+        proc.stdin.flush()
+        seconds = json.loads(line.get(timeout=120))['elapsed_ns'] / 1e9
+        require(seconds > 0, 'invalid duration')
+        jobs = self.call(folder, 'list')
         for name in names:
             require(
                 sum(j['name'] == name and j['state'] == 'complete' for j in jobs) == 1, 'transfer not complete'
@@ -223,13 +239,14 @@ class Runner:
                     path = Path(work)
                     if profile == 'warm':
                         shutil.copytree(seed, path, dirs_exist_ok=True)
-                    ms, rss = self.idle(path)
-                    single = self.transfers(path, ['one'])
-                    parallel = self.transfers(path, ['two', 'three'])
+                    with self.worker(path) as (worker, ms, rss):
+                        single = self.transfers(path, ['one'], worker)
+                        parallel = self.transfers(path, ['two', 'three'], worker)
                     result[profile].append([ms, rss, single, parallel])
                     print('run', cycle + 1, profile, ms, rss, single, parallel, flush=True)
         with tempfile.TemporaryDirectory(dir=base) as work:
-            result['unpaced_s'] = self.transfers(Path(work), ['bulk'])
+            with self.worker(Path(work)) as (worker, _, _):
+                result['unpaced_s'] = self.transfers(Path(work), ['bulk'], worker)
         print('native-metrics ' + json.dumps(result, separators=(',', ':')), flush=True)
 
 

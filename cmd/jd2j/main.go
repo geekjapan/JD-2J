@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ const usage = `jd2j <command> [options] [argument]
   add URL      enqueue only
   run [ID]     download a job or a snapshot of all queued jobs
   run -watch   keep accepting new jobs until interrupted
+  run -batch   drain one snapshot per "run" line on stdin, then report elapsed time
   list         list jobs without URLs
   status ID    read one job
   pause ID     request a pause
@@ -41,9 +43,10 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	flags.SetOutput(io.Discard)
 	dir := flags.String("dir", ".", "private download directory")
 	var spec download.Spec
-	var watch bool
+	var watch, batch bool
 	if action == "run" {
 		flags.BoolVar(&watch, "watch", false, "watch for queued jobs until interrupted")
+		flags.BoolVar(&batch, "batch", false, "run one queue snapshot per run line on stdin")
 	}
 	var opt download.Options
 	access := action == "get" || action == "run"
@@ -91,7 +94,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			return err
 		}
 	case "run":
-		if flags.NArg() > 1 || watch && flags.NArg() != 0 {
+		if flags.NArg() > 1 || (watch || batch) && flags.NArg() != 0 || watch && batch {
 			return bad
 		}
 	case "list":
@@ -134,8 +137,14 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	case "pause", "cancel", "resume":
 		return emit(db.Control(id, action))
 	}
+	ready := func() error { return emit(map[string]string{"state": "ready"}, nil) }
+	if batch {
+		stop := context.AfterFunc(ctx, func() { os.Stdin.Close() })
+		defer stop()
+		return batches(ctx, db, os.Stdin, w, ready)
+	}
 	if watch {
-		err = db.Watch(ctx, func() error { return emit(map[string]string{"state": "ready"}, nil) })
+		err = db.Watch(ctx, ready)
 		if errors.Is(err, context.Canceled) {
 			return nil
 		}
@@ -149,6 +158,26 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		output = emit(db.Get(id))
 	}
 	return errors.Join(err, output)
+}
+
+func batches(ctx context.Context, db *download.Engine, r io.Reader, w io.Writer, ready func() error) error {
+	if err := ready(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		if scanner.Text() != "run" {
+			return errors.New("expected run")
+		}
+		start := time.Now()
+		if err := db.Run(ctx, ""); err != nil {
+			return err
+		}
+		if err := json.NewEncoder(w).Encode(map[string]int64{"elapsed_ns": time.Since(start).Nanoseconds()}); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
 }
 
 func main() {

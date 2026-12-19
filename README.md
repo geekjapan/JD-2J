@@ -1,6 +1,18 @@
 # JD-2J
 
-JD-2J は、Java を常駐させずに動く軽量なダウンロードマネージャーを目指すプロジェクトです。Windows、macOS、Linux を対象に、Go での転送と既存プラグインの段階的な移植を検証しています。現在の成果物は調査用ツールです。配布用のダウンローダーはまだありません。
+JD-2J は、Java を常駐させずに動く軽量なダウンロードマネージャーを目指すプロジェクトです。Windows、macOS、Linux を対象に、Go での転送と既存プラグインの段階的な移植を検証しています。開発版の CLI で HTTP/HTTPS ファイルを転送できます。
+
+## ファイルをダウンロードする
+
+Go 1.26 でビルドし、自分だけが書き込める既存のディレクトリを指定してください。Java は不要です。以下の URL は例示用です。取得を許可されたファイルの URL に置き換えてください。
+
+```sh
+go build -o jd2j ./cmd/jd2j
+mkdir -m 700 downloads
+./jd2j get -dir downloads -parts 4 https://example.org/data.bin
+```
+
+Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登録、別プロセスからの停止・再開、保存先と通信の制限は [CLI ガイド](docs/CLI.md) にまとめています。
 
 ## M0 で分かったこと
 
@@ -15,6 +27,7 @@ JD-2J は、Java を常駐させずに動く軽量なダウンロードマネー
 Git、Python 3.13、JDK 21、Go 1.26 を用意し、リポジトリのルートで実行します。初回は Go の依存モジュールを取得します。
 
 ```sh
+python3 scripts/test/core.py
 python3 scripts/test/check.py
 ```
 

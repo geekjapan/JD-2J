@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"github.com/geekjapan/JD-2J/internal/network"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -103,7 +105,9 @@ func TestDownload(t *testing.T) {
 					t.Fatal("bad certificate trusted")
 				}
 				absent(t, filepath.Join(dir, "untrusted"))
-				e.client = srv.Client()
+				roots := x509.NewCertPool()
+				roots.AddCert(srv.Certificate())
+				e.client = network.Client(network.Policy{FixtureOrigin: srv.URL, FixtureRoots: roots})
 			}
 			size := int64(2)
 			j := add(t, e, Spec{URL: srv.URL + "/first", Name: "確認.txt", Size: &size, SHA256: hash([]byte("ok"))})
@@ -231,7 +235,11 @@ func TestPublicationRace(t *testing.T) {
 	if !errors.Is(e.Run(t.Context(), j.ID), ErrCollision) {
 		t.Fatal("different inode accepted")
 	}
-	state(t, e, j.ID, "publishing")
+	state(t, e, j.ID, "failed")
+	if _, err := e.Control(j.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	absent(t, filepath.Join(dir, stageName(j.ID)))
 	assertFile(t, dir, j.Name, []byte("ok"))
 }
 
@@ -249,7 +257,7 @@ func TestRestartAtCommitBoundaries(t *testing.T) {
 		}
 		t.Fatalf("crash point not reached: %v", e.Run(t.Context(), ""))
 	}
-	for _, point := range []string{"after-write", "after-sync", "after-checkpoint", "before-link", "after-link", "after-complete"} {
+	for _, point := range []string{"after-invalidate", "after-reset", "after-write", "after-sync", "after-checkpoint", "before-link", "after-pin", "after-link", "after-complete"} {
 		t.Run(point, func(t *testing.T) {
 			var count atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); serveRange(w, r, payload, `"a"`) }))
@@ -257,6 +265,9 @@ func TestRestartAtCommitBoundaries(t *testing.T) {
 			dir := private(t)
 			e := openTest(t, dir, srv, Options{})
 			j := add(t, e, Spec{URL: srv.URL, Name: "out", SHA256: hash(payload)})
+			if err := os.WriteFile(filepath.Join(dir, stageName(j.ID)), bytes.Repeat([]byte{0xff}, len(payload)+17), 0600); err != nil {
+				t.Fatal(err)
+			}
 			if err := e.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -269,7 +280,7 @@ func TestRestartAtCommitBoundaries(t *testing.T) {
 			}
 			e = openTest(t, dir, srv, Options{})
 			before := count.Load()
-			broken := point == "after-write" || point == "after-sync"
+			broken := point == "after-write" || point == "after-sync" || point == "after-invalidate" || point == "after-reset"
 			if broken && state(t, e, j.ID, "running").Received != 0 {
 				t.Fatal("checkpoint ahead of bytes")
 			}

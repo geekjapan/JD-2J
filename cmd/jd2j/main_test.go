@@ -31,7 +31,7 @@ func TestCLI(t *testing.T) {
 	if err != nil || string(b) != "jd2j" {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"run", "-unexpected"}, {"get", "-dir", dir, "http://person:private@host/"}, {"add", "-dir", dir, "-name", "../x", srv.URL}, {"status"}, {"run", "a", "b"}} {
+	for _, args := range [][]string{{"run", "-watch", "-batch"}, {"run", "-batch", "x"}, {"run", "-unexpected"}, {"get", "-dir", dir, "http://person:private@host/"}, {"add", "-dir", dir, "-name", "../x", srv.URL}, {"status"}, {"run", "a", "b"}} {
 		if err := run(t.Context(), args, &out); err == nil || strings.Contains(err.Error(), "private") {
 			t.Fatal("bad input accepted or leaked")
 		}

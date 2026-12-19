@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -60,7 +59,7 @@ func openStorage(dir string) (*storage, error) {
 		return nil, ErrName
 	}
 	info, err := os.Lstat(abs)
-	if err != nil || !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0 {
+	if err != nil || !info.IsDir() || !trustedPath(abs, info, false) {
 		return nil, ErrName
 	}
 	root, err := os.OpenRoot(abs)
@@ -76,11 +75,11 @@ func openStorage(dir string) (*storage, error) {
 	if here, e := root.Stat("."); e != nil || !os.SameFile(info, here) {
 		return nil, ErrName
 	}
-	if e := root.Mkdir(privateDir, 0700); e != nil && !errors.Is(e, fs.ErrExist) {
+	if e := mkdirPrivate(root, abs); e != nil && !errors.Is(e, fs.ErrExist) {
 		return nil, ErrDisk
 	}
 	meta, e := root.Lstat(privateDir)
-	if e != nil || !meta.IsDir() || runtime.GOOS != "windows" && meta.Mode().Perm()&0077 != 0 {
+	if e != nil || !meta.IsDir() || !trustedPath(filepath.Join(abs, privateDir), meta, true) {
 		return nil, ErrName
 	}
 	ok = true
@@ -112,9 +111,13 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		if e != nil {
 			return nil, ErrDisk
 		}
+		if err := s.checkFile(f, path); err != nil {
+			f.Close()
+			return nil, err
+		}
 		return f, nil
 	}
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || !trustedPath(filepath.Join(s.dir, path), info, true) {
 		return nil, ErrName
 	}
 	flags := os.O_RDONLY
@@ -133,7 +136,16 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 	return f, nil
 }
 
-func digest(ctx context.Context, f *os.File, off, length int64) (string, error) {
+func (s *storage) checkFile(f *os.File, path string) error {
+	actual, err := f.Stat()
+	named, ne := s.root.Lstat(path)
+	if err != nil || ne != nil || !actual.Mode().IsRegular() || !os.SameFile(actual, named) || !singleLink(f, actual) || !trustedPath(filepath.Join(s.dir, path), named, true) {
+		return ErrName
+	}
+	return nil
+}
+
+func digest(ctx context.Context, f io.ReaderAt, off, length int64) (string, error) {
 	r := io.NewSectionReader(f, off, length)
 	h := sha256.New()
 	for length > 0 {
@@ -167,7 +179,7 @@ func verify(ctx context.Context, f *os.File, size int64, expected string) (strin
 	return sum, nil
 }
 
-func (s *storage) publish(ctx context.Context, id, name string, size int64, sum string) error {
+func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum string) (result error) {
 	if !validName(name) || sum == "" {
 		return ErrName
 	}
@@ -183,20 +195,40 @@ func (s *storage) publish(ctx context.Context, id, name string, size int64, sum 
 	if err != nil {
 		return ErrDisk
 	}
-	staged, err := s.root.Lstat(stageName(id))
-	if err != nil || !staged.Mode().IsRegular() || !os.SameFile(expected, staged) {
+	if err = s.point("before-pin"); err != nil {
+		return err
+	}
+	// Pin the open, verified inode under the worker's private name before exposing it.
+	pin := stageName(id) + ".verified"
+	err = s.root.Link(stageName(id), pin)
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return ErrDisk
+	}
+	pinned, pe := s.root.Lstat(pin)
+	same := pe == nil && pinned.Mode().IsRegular() && os.SameFile(expected, pinned)
+	if err == nil || same {
+		defer func() {
+			if s.root.Remove(pin) != nil && result == nil {
+				result = ErrDisk
+			}
+		}()
+	}
+	if !same {
 		return ErrName
+	}
+	if err = s.point("after-pin"); err != nil {
+		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
 	// Only a surviving hard link proves this publication belongs to the interrupted job.
-	if err = s.root.Link(stageName(id), name); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err = s.root.Link(pin, name); err != nil && !errors.Is(err, fs.ErrExist) {
 		return ErrDisk
 	}
 	final, err := s.root.Lstat(name)
 	if err != nil || !final.Mode().IsRegular() || !os.SameFile(expected, final) {
 		return ErrCollision
 	}
-	return nil
+	return syncDestination(s.root)
 }

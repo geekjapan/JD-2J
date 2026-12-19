@@ -1,0 +1,305 @@
+package download
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type fullDisk struct {
+	*os.File
+	mode    string
+	written bool
+}
+
+func (f *fullDisk) WriteAt(p []byte, off int64) (int, error) {
+	f.written = true
+	switch f.mode {
+	case "short":
+		return f.File.WriteAt(p[:len(p)-1], off)
+	case "full":
+		return 0, syscall.ENOSPC
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f *fullDisk) Sync() error {
+	if f.written && f.mode == "sync" {
+		return syscall.ENOSPC
+	}
+	return f.File.Sync()
+}
+
+func TestCheckpointFailures(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, payload, `"a"`) }))
+	defer srv.Close()
+	for _, mode := range []string{"full", "short", "sync", "sql"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := private(t)
+			e := openTest(t, dir, srv, Options{})
+			e.wrapStage = func(f *os.File) stage { return &fullDisk{File: f, mode: mode} }
+			if mode == "sql" {
+				if _, err := e.db.Exec("CREATE TRIGGER fail BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT,'disk full'); END"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			j := add(t, e, Spec{URL: srv.URL, Name: "file"})
+			if err := e.Run(t.Context(), j.ID); !errors.Is(err, ErrDisk) {
+				t.Fatal(err)
+			}
+			if state(t, e, j.ID, "failed").Received != 0 {
+				t.Fatal("bad checkpoint")
+			}
+			absent(t, filepath.Join(dir, j.Name))
+			e.wrapStage = nil
+			if _, err := e.db.Exec("DROP TRIGGER IF EXISTS fail"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Control(j.ID, "resume"); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Run(t.Context(), j.ID); err != nil {
+				t.Fatal(err)
+			}
+			assertFile(t, dir, j.Name, payload)
+		})
+	}
+}
+
+func TestStageSwap(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "safe"})
+	var protected bool
+	e.fault = func(p string) error {
+		if p != "before-pin" {
+			return nil
+		}
+		path := filepath.Join(dir, stageName(j.ID))
+		if err := os.Rename(path, path+".moved"); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(32)) {
+				protected = true
+				return nil
+			}
+			return err
+		}
+		return os.WriteFile(path, []byte("xx"), 0600)
+	}
+	err := e.Run(t.Context(), j.ID)
+	if protected {
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertFile(t, dir, j.Name, []byte("ok"))
+	} else {
+		if !errors.Is(err, ErrName) {
+			t.Fatal(err)
+		}
+		absent(t, filepath.Join(dir, j.Name))
+	}
+	absent(t, filepath.Join(dir, stageName(j.ID)+".verified"))
+}
+
+func TestControlDuringVerification(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, payload, `"same"`) }))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "file"})
+	ready := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	e.fault = func(p string) error {
+		if p == "before-check" {
+			once.Do(func() { close(ready); <-unblock })
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx, j.ID) }()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		close(unblock)
+		t.Fatal(ctx.Err())
+	}
+	changed := make(chan error, 1)
+	go func() { _, err := e.Control(j.ID, "pause"); changed <- err }()
+	select {
+	case err := <-changed:
+		close(unblock)
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		close(unblock)
+		t.Fatal("checkpoint validation held the DB lock")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	state(t, e, j.ID, "paused")
+}
+
+func TestCancelRunning(t *testing.T) {
+	var calls atomic.Int32
+	active := make(chan struct{})
+	stopped := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			serveRange(w, r, payload, `"one"`)
+			return
+		}
+		if calls.Load() == 2 {
+			close(active)
+			<-r.Context().Done()
+			close(stopped)
+			return
+		}
+		t.Error("request after cancel")
+	}))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{Retries: 3})
+	j := add(t, e, Spec{URL: srv.URL, Name: "file"})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx, j.ID) }()
+	select {
+	case <-active:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := e.Control(j.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("server connection not closed")
+	}
+	if err := e.Run(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 || state(t, e, j.ID, "cancelled").Retries != 0 {
+		t.Fatal("cancel retried")
+	}
+	absent(t, filepath.Join(dir, j.Name))
+	absent(t, filepath.Join(dir, stageName(j.ID)))
+}
+
+func TestRetryBounds(t *testing.T) {
+	for _, mode := range []string{"reset", "exhaust", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if mode == "reset" {
+					if n == 1 {
+						c, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						defer c.Close()
+						if err = c.(*net.TCPConn).SetLinger(0); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					_, _ = io.WriteString(w, "ok")
+					return
+				}
+				if mode == "deadline" {
+					w.Header().Set("Retry-After", "20")
+				}
+				w.WriteHeader(503)
+			}))
+			defer srv.Close()
+			e := openTest(t, private(t), srv, Options{Retries: 2, Timeout: 5 * time.Second})
+			j := add(t, e, Spec{URL: srv.URL, Name: "file"})
+			err := e.Run(t.Context(), j.ID)
+			want := map[string]int32{"reset": 2, "exhaust": 3, "deadline": 1}[mode]
+			if (err == nil) != (mode == "reset") || calls.Load() != want {
+				t.Fatalf("%v calls=%d", err, calls.Load())
+			}
+			final := "failed"
+			if mode == "reset" {
+				final = "complete"
+			}
+			if state(t, e, j.ID, final).Retries != int(want-1) {
+				t.Fatal("incorrect retry count")
+			}
+		})
+	}
+}
+
+func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
+	dir := private(t)
+	var calls atomic.Int32
+	var e *Engine
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n < 4 {
+			if _, err := e.Add(Spec{URL: "http://" + r.Host + "/new", Name: fmt.Sprint(n), Priority: 10}); err != nil {
+				t.Error(err)
+			}
+		}
+		if n == 2 && r.URL.Path != "/low" {
+			t.Error("new arrival overtook queued job")
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	e = openTest(t, dir, srv, Options{Jobs: 1})
+	high := add(t, e, Spec{URL: srv.URL, Name: "high", Priority: 10})
+	low := add(t, e, Spec{URL: srv.URL + "/low", Name: "low", Priority: -10})
+	var once sync.Once
+	e.fault = func(p string) error {
+		if p == "before-link" {
+			once.Do(func() {
+				if err := os.WriteFile(filepath.Join(dir, high.Name), []byte("older"), 0600); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func() error { return nil }) }()
+	for calls.Load() < 5 && ctx.Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("queue stalled")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	state(t, e, high.ID, "failed")
+	state(t, e, low.ID, "complete")
+	assertFile(t, dir, high.Name, []byte("older"))
+}

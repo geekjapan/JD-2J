@@ -40,12 +40,13 @@ type Job struct {
 
 type Engine struct {
 	*storage
-	db      *sql.DB
-	opt     Options
-	client  *http.Client
-	slots   chan struct{}
-	limiter limiter
-	fault   func(string) error
+	db        *sql.DB
+	opt       Options
+	client    *http.Client
+	slots     chan struct{}
+	limiter   limiter
+	fault     func(string) error
+	wrapStage func(*os.File) stage
 }
 
 const schema = `
@@ -69,7 +70,7 @@ func (s *storage) checkPrivate(file string) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || !trustedPath(filepath.Join(s.dir, name), info, true) {
 		return ErrName
 	}
 	f, err := s.root.Open(name)
@@ -107,7 +108,16 @@ func Open(dir string, opt Options) (*Engine, error) {
 			s.root.Close()
 		}
 	}()
-	for _, name := range []string{"queue.db", "queue.db-journal", "worker.lock"} {
+	dbPath := filepath.Join(privateDir, "queue.db")
+	f, createErr := s.root.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if createErr == nil {
+		if f.Close() != nil {
+			return nil, ErrDisk
+		}
+	} else if !errors.Is(createErr, fs.ErrExist) {
+		return nil, ErrDisk
+	}
+	for _, name := range []string{"queue.db", "queue.db-journal", "queue.db-wal", "queue.db-shm", "worker.lock"} {
 		if err = s.checkPrivate(name); err != nil {
 			return nil, err
 		}
@@ -139,10 +149,13 @@ func Open(dir string, opt Options) (*Engine, error) {
 			return nil, ErrDisk
 		}
 	}
-	if runtime.GOOS != "windows" {
-		if err = s.root.Chmod(filepath.Join(privateDir, "queue.db"), 0600); err != nil {
-			return nil, ErrDisk
-		}
+	if err = s.checkPrivate("queue.db"); err != nil {
+		return nil, err
+	}
+	named, err := os.Lstat(filepath.Join(s.dir, dbPath))
+	actual, ae := s.root.Lstat(dbPath)
+	if err != nil || ae != nil || !os.SameFile(actual, named) {
+		return nil, ErrName
 	}
 	ok = true
 	policy := network.Policy{FixtureOrigin: opt.FixtureOrigin, MaxConnections: opt.Connections}
@@ -240,7 +253,11 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	if err := e.change("UPDATE jobs "+expr, id); err != nil {
 		return Job{}, err
 	}
-	return e.Get(id)
+	j, err := e.Get(id)
+	if err == nil && j.State == "cancelled" {
+		err = e.discard(id)
+	}
+	return j, err
 }
 
 func (e *Engine) lock() (*os.File, error) {
@@ -248,6 +265,10 @@ func (e *Engine) lock() (*os.File, error) {
 	f, err := e.root.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, ErrDisk
+	}
+	if err = e.checkFile(f, path); err != nil {
+		f.Close()
+		return nil, err
 	}
 	if err = lockFile(f); err != nil {
 		f.Close()
@@ -279,8 +300,8 @@ func (e *Engine) recover() error {
 		if rows.Scan(&id) != nil || !validName(id) {
 			return ErrState
 		}
-		if err := e.root.Remove(stageName(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return ErrDisk
+		if err := e.discard(id); err != nil {
+			return err
 		}
 	}
 	if rows.Err() != nil {
@@ -447,7 +468,10 @@ func (e *Engine) runJob(parent context.Context, id string) error {
 	if check != nil {
 		return check
 	}
-	if latest.State == "paused" || latest.State == "cancelled" {
+	if latest.State == "cancelled" {
+		return e.discard(id)
+	}
+	if latest.State == "paused" {
 		return nil
 	}
 	return err
@@ -458,6 +482,11 @@ func (e *Engine) finish(ctx context.Context, j Job) error {
 		return err
 	}
 	if err := e.publish(ctx, j.ID, j.Name, j.Total, j.SHA256); err != nil {
+		if errors.Is(err, ErrCollision) || errors.Is(err, ErrIntegrity) || errors.Is(err, ErrName) {
+			if update := e.change("UPDATE jobs SET state='failed',failure=? WHERE id=? AND state='publishing'", err.Error(), j.ID); update != nil {
+				return update
+			}
+		}
 		return err
 	}
 	if err := e.point("after-link"); err != nil {
@@ -469,7 +498,13 @@ func (e *Engine) finish(ctx context.Context, j Job) error {
 	if err := e.point("after-complete"); err != nil {
 		return err
 	}
-	if err := e.root.Remove(stageName(j.ID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	return e.discard(j.ID)
+}
+func (e *Engine) discard(id string) error {
+	if !validName(id) {
+		return ErrName
+	}
+	if err := e.root.Remove(stageName(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return ErrDisk
 	}
 	return nil
