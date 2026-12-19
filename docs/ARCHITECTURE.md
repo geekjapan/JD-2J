@@ -34,7 +34,8 @@ M0 は入力照合、台帳、解析、限定した IR と比較までを検証�
 | ADR | 採択した範囲 | 後続で決めること |
 |---|---|---|
 | [0001](adr/0001-provenance.md) | 上流版の識別、隔離と権利審査 | ミラー公開、ライセンス選択、署名付きの取得元 |
-| [0002](adr/0002-transfer.md) | Core による転送、権限、再試行 | 計画のワイヤー形式、ストリーミングの例外 |
-| [0003](adr/0003-runtime.md) | ランタイム選択、型解決、API と IR の変更 | 製品用スキーマ、IPC、OS ごとの Legacy 分離 |
+| [0002](adr/0002-transfer.md) | Core による転送、権限、再試行 | ストリーミングの例外 |
+| [0003](adr/0003-runtime.md) | ランタイム選択、型解決、API と IR の変更 | OS ごとの Legacy 分離 |
+| [0004](adr/0004-contracts.md) | [プラグイン契約](PLUGIN_API.md)、[IR](PLUGIN_IR.md)、[DSL](DSL_SPEC.md)、受付の永続化 | IPC の認証と外部作用の照合 |
 
 [脅威モデル](THREAT_MODEL.md)、[技術評価](verification/M0-STACK.md)、[実装順と停止条件](ROADMAP.md)を併用する。判断を変更する場合は新しい ADR から旧記録を参照し、旧記録に置換先を追記する。

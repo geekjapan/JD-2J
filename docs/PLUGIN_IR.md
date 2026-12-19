@@ -1,0 +1,33 @@
+# Plugin IR 1.0
+
+[Go のモデルと検証器](../pkg/pluginir/program.go) を Core、変換器、実行環境の境界に置く。M0 の `m0.1` は実験用で、この形式への暗黙の読替えは行わない。API・版の扱いは [ADR 0003](adr/0003-runtime.md) に従う。
+
+## 文書の形
+
+`schema` は文字列 `1.0`。`manifest` は [API 1.0](PLUGIN_API.md) の Manifest。`functions` は宣言した `methods` と同じ順序・件数で、各要素に `method` と空でない `body` を持つ。関数の入口は呼び出す操作で一意に決まる。式や文には `at`、`op`、`type` を必ず付ける。`at.line` と `at.column` は Manifest の `source.file` 上の1始まりの位置。生成器は入力の位置、元ファイルのハッシュ、リビジョン、権利情報を保持する。
+
+[JSON Schema 2020-12](https://json-schema.org/draft/2020-12) の構造検査を先に行える。外部参照は以下のファイルをローカルで解決する。スキーマ ID は取得先を示さない。実行時は構造検査に加え、型・スコープ・権限と現在の許可の照合が必要。
+
+| 文書 | スキーマ |
+|---|---|
+| 権限 | [permissions](../schemas/permissions/1.0.json) |
+| 宣言 | [plugin-manifest](../schemas/plugin-manifest/1.0.json) |
+| v1 で転送できる計画 | [download-plan](../schemas/download-plan/1.0.json) |
+| IR | [plugin-ir](../schemas/plugin-ir/1.0.json) |
+| DSL の JSON 表現 | [dsl](../schemas/dsl/1.0.json) |
+
+## 正規化と検証
+
+正規形は UTF-8、改行なし、余分な空白なしの JSON。フィールドは Go 構造体の宣言順、マップキーは文字列昇順、エスケープは Go 1.26 の `encoding/json.Marshal` の規則に従う。`omitempty` の空値は省略し、配列は原順を保持する。操作名と許可集合は重複のない昇順。Unicode の正規化や URL のデコードは行わない。
+
+受信したバイト列をデコード後の再出力と比較する。重複キー、大小文字の誤り、未知フィールド、別のエスケープ、末尾データ、精度を失う数値をそのまま受理しない。数値リテラルは符号付き10進表記の文字列で、先頭の `+`、不要なゼロ、負のゼロ、範囲外は禁止。文字列が空の場合は `text` を省略する。編集用表現は [DSL 仕様](DSL_SPEC.md) を参照。
+
+文書は1 MiB、命令は4,096個、入れ子は深さ32まで。命令の入力は順序付き `args`。`body` と `else` は文の列。未対応命令、引数の数・型の不一致、未定義変数、権限不足、制限超過は失敗とする。命令に由来する診断は元位置と固定の分類を持つ。構文として読めない文書では元位置を推測しない。
+
+## Protobuf フレーム
+
+[定義](../api/protobuf/frame.proto) と [Go コーデック](../pkg/protocol/frame.go) はバージョン1。フィールド番号順に `version`、`request_id`、`kind`、`canonical_json`、必要時の `authentication` を1回ずつ記録する。`kind` は `ir`、`manifest`、`plan`、`request`、`result`、`error` のいずれか。JSON 本体を共通にして、型ごとに別の正規化方式が生じるのを防ぐ。
+
+[Protobuf のエンコーディング](https://protobuf.dev/programming-guides/encoding/) のうちこのプロトコルで認めるのは1通りだけ。未知の番号・版、重複、順序違反、短い入力、非最短表現は拒否する。上限は1 MiBと256バイト。認証欄はオフラインの往復検査では省略できる。32バイトの欄が存在するだけでは認証済みにならない。実際の IPC では別途認証と要求 ID の照合を要する。転送や操作を許すかどうかは [Core の受付](../internal/download/accept.go) で決める。
+
+[契約試験](../tests/contracts/contracts_test.go) は [protocompile](https://pkg.go.dev/github.com/bufbuild/protocompile@v0.14.1) で原定義をコンパイルし、公式 Go ランタイムの動的メッセージと手書きの固定フレームのバイト列を照合する。[JSON Schema 検証器](https://pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6@v6.0.3) と protocompile は試験でのみ使用する。

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
 	"io"
 	"net/http"
@@ -179,7 +180,7 @@ func TestInvalidResponses(t *testing.T) {
 
 func TestFileBoundaries(t *testing.T) {
 	for _, s := range []string{"", "../escape", "a/b", `a\b`, ".", "..", ".jd2j", "name:stream", "LPT1.xls", "COM²", "NUL.abc", "ends.", " aux", "a\x00b", "x\u202ey", "CON.txt"} {
-		if validName(s) {
+		if filename.Valid(s) {
 			t.Errorf("accepted %q", s)
 		}
 	}

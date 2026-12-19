@@ -85,18 +85,31 @@ type transfer struct {
 	raw, expected string
 	size          *int64
 	rep           representation
+	client        *http.Client
+	retries       int
+	resume        bool
 }
 
 func (e *Engine) download(ctx context.Context, j Job) (int64, string, error) {
 	if err := e.free(j.Name); err != nil {
 		return 0, "", err
 	}
-	t := transfer{Engine: e, job: j}
+	t := transfer{Engine: e, job: j, client: e.client, retries: e.opt.Retries, resume: true}
 	if e.db.QueryRow("SELECT url,expected,size,etag,source,total FROM jobs WHERE id=?", j.ID).Scan(&t.raw, &t.expected, &t.size, &t.rep.ETag, &t.rep.Source, &t.rep.Total) != nil {
 		return 0, "", ErrDisk
 	}
 	if j.Parts < 1 || j.Parts > 16 {
 		return 0, "", ErrState
+	}
+	if t.raw == acceptedPlan {
+		expires, err := t.authorize()
+		if err != nil {
+			return 0, "", err
+		}
+		defer t.client.CloseIdleConnections()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, expires)
+		defer cancel()
 	}
 	f, err := e.openStage(j.ID, true)
 	if err != nil {
@@ -107,8 +120,8 @@ func (e *Engine) download(ctx context.Context, j Job) (int64, string, error) {
 		t.file = e.wrapStage(f)
 	}
 	defer f.Close()
-	if !strong(t.rep.ETag) || t.rep.Total < 1 {
-		if err = t.start(ctx, true); err != nil {
+	if !t.resume || !strong(t.rep.ETag) || t.rep.Total < 1 {
+		if err = t.start(ctx, t.resume); err != nil {
 			return 0, "", err
 		}
 	}
@@ -144,7 +157,7 @@ func (t *transfer) retry(ctx context.Context, op func() error) error {
 			return ctx.Err()
 		}
 		var transient *retryable
-		if !errors.As(err, &transient) || attempt >= t.opt.Retries {
+		if !errors.As(err, &transient) || attempt >= t.retries {
 			return err
 		}
 		wait := max(transient.wait, 100*time.Millisecond<<attempt)
@@ -154,7 +167,7 @@ func (t *transfer) retry(ctx context.Context, op func() error) error {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
 			return err
 		}
-		e := t.change("UPDATE jobs SET retries=retries+1 WHERE id=? AND retries<? AND state='running'", t.job.ID, t.opt.Retries)
+		e := t.change("UPDATE jobs SET retries=retries+1 WHERE id=? AND retries<? AND state='running'", t.job.ID, t.retries)
 		if e != nil {
 			if errors.Is(e, ErrState) {
 				return err

@@ -1,0 +1,215 @@
+package download
+
+import (
+	"bytes"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/geekjapan/JD-2J/internal/network"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+)
+
+// Authority resolves current policy for a Core-authenticated principal, never a plugin claim.
+type Authority func(principal, pluginID string) (api.Grant, bool)
+
+type Effect struct {
+	Kind        string `json:"kind"`
+	Job         string `json:"job"`
+	Account     string `json:"account"`
+	Target      string `json:"target"`
+	AmountMinor int64  `json:"amount_minor"`
+	Currency    string `json:"currency"`
+	ExpiresMS   int64  `json:"expires_ms"`
+}
+
+type Intent struct {
+	Manifest api.Manifest `json:"manifest"`
+	Plan     *api.Plan    `json:"plan,omitempty"`
+	Effect   *Effect      `json:"effect,omitempty"`
+}
+
+type Receipt struct {
+	ID      string `json:"id"`
+	State   string `json:"state"`
+	Attempt int    `json:"attempt"`
+}
+
+var ticketFormat = regexp.MustCompile(`^[a-f0-9]{32}$`)
+var reference = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,96}$`)
+var currency = regexp.MustCompile(`^[A-Z]{3}$`)
+
+// A missing grant on restart must never turn a plugin plan into a direct transfer.
+const acceptedPlan = "jd2j:accepted"
+
+func (e *Engine) check(principal string, x Intent) error {
+	if e.opt.Authority == nil || !api.Identifier(principal) {
+		return api.Denied
+	}
+	g, ok := e.opt.Authority(principal, x.Manifest.ID)
+	if !ok {
+		return api.Denied
+	}
+	if (x.Plan == nil) == (x.Effect == nil) {
+		return api.Invalid
+	}
+	now := time.Now()
+	if p := x.Plan; p != nil {
+		if err := g.Plan(x.Manifest, *p, now); err != nil {
+			return err
+		}
+		if specFor(p).Validate() != nil {
+			return api.Invalid
+		}
+		if p.BytesPerSecond > 0 && (e.opt.BytesPerSecond == 0 || e.opt.BytesPerSecond > p.BytesPerSecond) {
+			return api.Denied
+		}
+		return nil
+	}
+	if err := g.Check(x.Manifest); err != nil {
+		return err
+	}
+	f := x.Effect
+	if !reference.MatchString(f.Job) || !reference.MatchString(f.Account) || strings.ContainsAny(f.Target, "?#") || !x.Manifest.Permissions.Allows(f.Target, f.Kind) {
+		return api.Denied
+	}
+	if now.UnixMilli() >= f.ExpiresMS {
+		return api.Expired
+	}
+	switch f.Kind {
+	case "charge":
+		if f.AmountMinor < 1 || !currency.MatchString(f.Currency) {
+			return api.Invalid
+		}
+	case "authenticate", "write":
+		if f.AmountMinor != 0 || f.Currency != "" {
+			return api.Invalid
+		}
+	default:
+		return api.Unsupported
+	}
+	return nil
+}
+
+func specFor(p *api.Plan) Spec {
+	return Spec{URL: p.URL, Name: p.Name, Parts: p.Connections, Size: p.Size, SHA256: p.SHA256}
+}
+
+func (e *Engine) approval(principal, key string, x Intent) ([]byte, error) {
+	if !ticketFormat.MatchString(key) {
+		return nil, api.UnknownOperation
+	}
+	if err := e.check(principal, x); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(x)
+	if err != nil || len(data) > api.MaxDocument {
+		return nil, api.Invalid
+	}
+	return data, nil
+}
+
+// Reserve binds a caller's durable ticket to an immutable intent. It never starts a job.
+func (e *Engine) Reserve(principal, key string, x Intent) error {
+	data, err := e.approval(principal, key, x)
+	if err != nil {
+		return err
+	}
+	var stored []byte
+	err = e.db.QueryRow(`INSERT INTO operations(principal,ticket,id,intent,state)
+ VALUES(?,?,?,?,'reserved') ON CONFLICT(principal,ticket) DO UPDATE SET ticket=excluded.ticket
+ RETURNING intent`, principal, api.Sum([]byte(key)), rand.Text(), data).Scan(&stored)
+	if err != nil {
+		return ErrDisk
+	}
+	if !bytes.Equal(stored, data) {
+		return api.Conflict
+	}
+	return nil
+}
+
+func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
+	data, err := e.approval(principal, key, x)
+	if err != nil {
+		return Receipt{}, err
+	}
+	ticket := api.Sum([]byte(key))
+	tx, err := e.db.Begin()
+	if err != nil {
+		return Receipt{}, ErrDisk
+	}
+	defer tx.Rollback()
+	// Take SQLite's writer lock before reading the receipt, including on concurrent retries.
+	r, err := tx.Exec(`UPDATE operations SET state='accepted'
+ WHERE principal=? AND ticket=? AND intent=? AND state='reserved'`, principal, ticket, data)
+	if err != nil {
+		return Receipt{}, ErrDisk
+	}
+	changed, err := r.RowsAffected()
+	if err != nil {
+		return Receipt{}, ErrDisk
+	}
+	var receipt Receipt
+	var stored []byte
+	err = tx.QueryRow("SELECT id,state,attempt,intent FROM operations WHERE principal=? AND ticket=?", principal, ticket).Scan(&receipt.ID, &receipt.State, &receipt.Attempt, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Receipt{}, api.UnknownOperation
+	}
+	if err != nil {
+		return Receipt{}, ErrDisk
+	}
+	if !bytes.Equal(data, stored) {
+		return Receipt{}, api.Conflict
+	}
+	if err := e.check(principal, x); err != nil {
+		return Receipt{}, err
+	}
+	if changed == 1 && x.Plan != nil {
+		spec := specFor(x.Plan)
+		if err = e.free(spec.Name); err != nil {
+			return Receipt{}, err
+		}
+		spec.URL = acceptedPlan
+		if err = enqueue(tx, receipt.ID, spec); err != nil {
+			return Receipt{}, err
+		}
+	}
+	if tx.Commit() != nil {
+		return Receipt{}, ErrDisk
+	}
+	return receipt, nil
+}
+
+func (t *transfer) authorize() (time.Time, error) {
+	var data []byte
+	var principal string
+	if t.db.QueryRow("SELECT principal,intent FROM operations WHERE id=? AND state='accepted'", t.job.ID).Scan(&principal, &data) != nil {
+		return time.Time{}, api.Denied
+	}
+	x, err := api.Decode[Intent](data)
+	if err != nil || x.Plan == nil {
+		return time.Time{}, api.Invalid
+	}
+	if err = t.check(principal, x); err != nil {
+		return time.Time{}, err
+	}
+	p := x.Plan
+	if t.job.Name != p.Name || t.job.Parts != p.Connections || t.expected != p.SHA256 || (t.size == nil) != (p.Size == nil) || t.size != nil && *t.size != *p.Size {
+		return time.Time{}, api.Conflict
+	}
+	t.client = network.Client(network.Policy{
+		FixtureOrigin: t.opt.FixtureOrigin, Origins: x.Manifest.Permissions.Origins, MaxConnections: min(t.opt.Connections, p.Connections),
+		Reauthorize: func(u *url.URL) bool {
+			return t.check(principal, x) == nil && x.Manifest.Permissions.Allows(u.String(), "download")
+		},
+	})
+	t.raw = p.URL
+	t.resume = p.Resume
+	t.retries = min(t.retries, p.Retries)
+	return time.UnixMilli(p.ExpiresMS), nil
+}

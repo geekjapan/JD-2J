@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package jd2j.v1;
+
+message Frame {
+  uint32 version = 1;
+  string request_id = 2;
+  string kind = 3;
+  bytes canonical_json = 4;
+  bytes authentication = 5;
+}

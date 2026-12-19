@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jd-2j.invalid/schemas/download-plan/1.0.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api",
+    "url",
+    "method",
+    "name",
+    "expires_ms",
+    "split",
+    "resume",
+    "connections",
+    "bytes_per_second",
+    "retryable",
+    "retries"
+  ],
+  "properties": {
+    "api": {
+      "const": "1.0"
+    },
+    "url": {
+      "type": "string",
+      "pattern": "^https?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
+      "maxLength": 8192
+    },
+    "method": {
+      "const": "GET"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "mime": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "expires_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "split": {
+      "type": "boolean"
+    },
+    "resume": {
+      "type": "boolean"
+    },
+    "connections": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16
+    },
+    "bytes_per_second": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "retryable": {
+      "const": true
+    },
+    "retries": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "split": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "connections": {
+            "const": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "resume": {
+            "const": true
+          }
+        }
+      }
+    }
+  ]
+}
