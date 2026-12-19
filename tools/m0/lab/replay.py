@@ -80,7 +80,8 @@ def sidecar(record, port, timeout=30):
     log = Path('/work/bridge.log')
     with log.open('wb') as out:
         proc = subprocess.Popen(
-            ['java', 'Bridge', str(port)], start_new_session=True, stdin=subprocess.PIPE, stdout=out, stderr=out
+            ['java', '-Djd2j.observations=true', 'Bridge', str(port)],
+            start_new_session=True, stdin=subprocess.PIPE, stdout=out, stderr=out
         )
         try:
             proc.communicate((record + '\n').encode(), timeout=timeout)
@@ -155,6 +156,11 @@ def main():
             raise
         print('abnormal exit: group gone', flush=True)
     results = observe(run_java)
+    Path('/out/java-observed.json').write_text(json.dumps(results, sort_keys=True, indent=2) + '\n')
+    # Preserve the pinned M0 projection separately from the richer compatibility record.
+    for name, row in results.items():
+        if CASES[name]['job'] == 'host':
+            row.pop('metadata')
     Path('/out/java.json').write_text(json.dumps(results, sort_keys=True, indent=2) + '\n')
 
 

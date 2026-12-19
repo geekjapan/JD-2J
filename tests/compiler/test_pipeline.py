@@ -138,7 +138,14 @@ class Pipeline(unittest.TestCase):
             (observe(candidate), ['available']),
             (observe(dict(op='not.found', type='void', at=at)), ['available', 'error', 'plan']),
         ]:
-            self.assertEqual(lab.differential.compare(success, actual)['metadata'], fields)
+            self.assertEqual(lab.differential.compare(success, actual, metadata=True)['metadata'], fields)
+        absent = dict(op='not.found', type='void', at=at)
+        change = dict(
+            op='filename', type='void', at=at, args=[dict(op='text', type='string', text='other.bin', at=at)]
+        )
+        left, right = observe(absent), observe(change, absent)
+        self.assertIsNone(right['metadata']['plan'])
+        self.assertEqual(lab.differential.compare(left, right, metadata=True)['metadata'], ['metadata'])
 
     def test_abstract_method(self):
         file = self.root / 'Abstract.java'

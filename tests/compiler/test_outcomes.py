@@ -25,7 +25,10 @@ class Outcomes(unittest.TestCase):
         return summary
 
     def test_missing_container_runtime(self):
-        with TemporaryDirectory() as temp, patch.object(lab, 'launch', side_effect=FileNotFoundError('sentinel')):
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(lab, 'launch', side_effect=FileNotFoundError('sentinel')),
+        ):
             summary = self.failed_run(Path(temp) / 'fresh')
             self.assertEqual(summary['counts']['not-run'], 8)
             self.assertFalse(summary['rejected'])
@@ -33,10 +36,15 @@ class Outcomes(unittest.TestCase):
     def test_oracle_and_translation_exit(self):
         for message in ('', 'sentinel unsupported JVM', 'JD2J_REJECT unsupported syntax at 3:2'):
             translation = message.startswith('JD2J_REJECT')
-            with TemporaryDirectory() as temp, patch.object(lab, 'launch', side_effect=RuntimeError('sentinel')):
+            with (
+                TemporaryDirectory() as temp,
+                patch.object(lab, 'launch', side_effect=RuntimeError('sentinel')),
+            ):
                 folder = Path(temp)
                 if message:
-                    (folder / 'translation-error').write_bytes(f'decrypter/PinterestComShorturl\r\n{message}\r\n'.encode())
+                    (folder / 'translation-error').write_bytes(
+                        f'decrypter/PinterestComShorturl\r\n{message}\r\n'.encode()
+                    )
                 summary = self.failed_run(folder)
                 self.assertEqual(summary['counts']['not-run'], 5 if translation else 8)
                 if translation:
@@ -45,10 +53,17 @@ class Outcomes(unittest.TestCase):
 
     def test_observer_failure_preserves_other_cases(self):
         oracle = dict(cookie=True, requests=[], error=None, retry_ms=None)
-        different = dict(result=dict(status='ok'), cookie=False, requests=[])
+        different = dict(
+            result=dict(api='1.0', status='ok'),
+            cookie=False,
+            requests=[],
+            follow=True,
+            exclusive=False,
+            available=False,
+        )
         with TemporaryDirectory() as temp:
             folder = Path(temp)
-            (folder / 'java.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
+            (folder / 'java-observed.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
             for job in ('host', 'crawl', 'retry'):
                 target = folder / 'converted' / job
                 target.mkdir(parents=True)
@@ -92,20 +107,37 @@ class Outcomes(unittest.TestCase):
         changed['metadata']['plan'] = {}
         self.assertEqual(lab.differential.compare(expected, changed)['metadata'], ['unsupported'])
 
+    def test_api_mismatch_never_equal(self):
+        for result in ({'status': 'ok'}, {'status': 'ok', 'api': '1.1'}):
+            response = dict(
+                result=result, cookie=True, requests=[], follow=True, exclusive=False, available=False
+            )
+            with self.assertRaisesRegex(ValueError, 'invalid result'):
+                lab.convert('retry', response)
+
     def test_replay_differences(self):
         oracle = dict(cookie=True, requests=[], error='temporary', retry_ms=0)
-        zero = dict(result=dict(status='temporary'), cookie=True, requests=[])
+        zero = dict(
+            result=dict(api='1.0', status='temporary'),
+            cookie=True,
+            requests=[],
+            follow=True,
+            exclusive=False,
+            available=False,
+        )
         self.assertEqual(lab.convert('retry', zero), oracle)
         with TemporaryDirectory() as temp:
             folder = Path(temp)
-            (folder / 'java.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
+            (folder / 'java-observed.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
             target = folder / 'converted' / 'retry'
             target.mkdir(parents=True)
             (target / 'plugin.yaml').write_text('{"manifest":{"methods":["check_availability"]}}')
             with (
                 patch.object(lab, 'launch'),
                 patch.object(lab, 'build', return_value=(None, None)),
-                patch.object(lab, 'invoke', side_effect=[Rejected('different_requests'), Rejected('different_cookie')]),
+                patch.object(
+                    lab, 'invoke', side_effect=[Rejected('different_requests'), Rejected('different_cookie')]
+                ),
             ):
                 summary = self.failed_run(folder)
             self.assertEqual(summary['counts']['different'], 2)

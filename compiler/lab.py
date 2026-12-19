@@ -128,26 +128,49 @@ def packet(case, dsl):
 
 
 def convert(job, obs):
-    result = obs['result']
-    if not isinstance(result, dict) or result.get('plan') is not None or result['status'] not in ('ok', 'not-found', 'temporary'):
+    flags = {'follow', 'exclusive', 'cookie', 'available'}
+    keys = flags | {'result', 'requests'}
+    if job == 'host' and 'candidate' in obs:
+        keys.add('candidate')
+    if not isinstance(obs, dict) or obs.keys() != keys or any(type(obs[k]) is not bool for k in flags):
         raise ValueError('invalid observation')
+    result = obs['result']
+    allowed = {'api', 'status', 'retry_after_ms'} | {
+        'host': {'url', 'metadata'},
+        'crawl': {'links'},
+        'retry': set(),
+    }[job]
+    if (
+        not isinstance(result, dict)
+        or result.keys() - allowed
+        or result.get('api') != '1.0'
+        or result.get('status') not in ('ok', 'not-found', 'temporary')
+    ):
+        raise ValueError('invalid result')
     out = dict(
         error=None if result['status'] == 'ok' else result['status'],
         retry_ms=result.get('retry_after_ms', 0 if result['status'] == 'temporary' else None),
         requests=obs['requests'],
     )
     if job == 'host':
-        if type(obs['available']) is not bool:
-            raise ValueError('invalid availability')
-        out.update(normalized=result.get('url', ''), follow=obs['follow'], exclusive=obs['exclusive'], plan=None)
+        metadata = result['metadata']
+        if not isinstance(metadata, dict) or metadata.keys() - {'name', 'size'}:
+            raise ValueError('invalid metadata')
+        out.update(
+            normalized=result['url'],
+            follow=obs['follow'],
+            exclusive=obs['exclusive'],
+            plan=None,
+            metadata=dict(name=metadata.get('name'), size=metadata.get('size')),
+        )
         if obs['available']:
             out['available'] = 'TRUE'
         if 'candidate' in obs:
-            metadata = result['metadata']
-            if not isinstance(metadata, dict):
-                raise ValueError('invalid metadata')
             out['plan'] = dict(
-                url=obs['candidate'], filename=metadata.get('name'), size=metadata.get('size'), transfer_allowed=False
+                url=obs['candidate'],
+                filename=metadata.get('name'),
+                size=metadata.get('size'),
+                transfer_allowed=False,
             )
     else:
         out['cookie'] = obs['cookie']
@@ -157,7 +180,7 @@ def convert(job, obs):
 
 
 def compare(folder, exe, rejected):
-    java = json.loads((folder / 'java.json').read_bytes())
+    java = json.loads((folder / 'java-observed.json').read_bytes())
     if not isinstance(java, dict):
         raise Rejected('invalid_oracle')
     native, mismatches = {}, {}
@@ -172,13 +195,15 @@ def compare(folder, exe, rejected):
         except (OSError, subprocess.SubprocessError):
             continue
         except Rejected as error:
-            if error.reason in ('different_cookie', 'different_requests') and differential.complete(name, java.get(name)):
+            if error.reason in ('different_cookie', 'different_requests') and differential.complete(
+                name, java.get(name), metadata=True
+            ):
                 mismatches[name] = [error.reason.removeprefix('different_')]
             elif error.reason != 'backend_failure':
                 native[name] = None
         except (KeyError, TypeError, ValueError):
             native[name] = None
-    failures = differential.compare(java, native) | mismatches
+    failures = differential.compare(java, native, metadata=True) | mismatches
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
     if failures:
         return failures, {}
@@ -187,7 +212,7 @@ def compare(folder, exe, rejected):
     changed['redirect'] = dict(native['redirect'], links=[])
     changed['metadata'] = dict(native['metadata'], plan={})
     changed.pop('missing')
-    negative = differential.compare(java, changed)
+    negative = differential.compare(java, changed, metadata=True)
     if negative != {'redirect': ['links'], 'metadata': ['unsupported'], 'missing': ['not-run']}:
         raise Rejected('bad_negative_control')
     return {}, negative
@@ -220,7 +245,9 @@ def record(folder, reports, rejected, failures, negative):
         counts[state] += 1
         outcomes[name] = state
     summary = dict(
-        targets=dict(classes=len(ENTRIES), methods=sum(len(v[1]) for v in ENTRIES.values()), cases=len(outcomes)),
+        targets=dict(
+            classes=len(ENTRIES), methods=sum(len(v[1]) for v in ENTRIES.values()), cases=len(outcomes)
+        ),
         classes=len(reports),
         methods=len(methods),
         branches=sum(len(r['branches']) for r in reports),
@@ -245,7 +272,12 @@ def record(folder, reports, rejected, failures, negative):
 
 def run(cache, ledger, folder):
     os.umask(0o077)
-    if cache.is_relative_to(ROOT) or folder.parent != cache or folder.exists() or cache.stat().st_mode & 0o077:
+    if (
+        cache.is_relative_to(ROOT)
+        or folder.parent != cache
+        or folder.exists()
+        or cache.stat().st_mode & 0o077
+    ):
         raise ValueError('private fresh folder required')
     experiment(cache, sources(cache, ledger), folder)
 
@@ -270,7 +302,10 @@ def experiment(cache, rows, folder):
         if not folder.is_dir() or folder.is_symlink():
             raise Rejected('lab_unavailable') from None
         rejected.update(failure(folder))
-        failures = {name: ['unsupported' if case['job'] in rejected else 'not-run'] for name, case in replay.CASES.items()}
+        failures = {
+            name: ['unsupported' if case['job'] in rejected else 'not-run']
+            for name, case in replay.CASES.items()
+        }
         negative = {}
     record(folder, reports, rejected, failures, negative)
 

@@ -13,12 +13,22 @@ FIELDS = {
 }
 
 
-def complete(name, row):
+def complete(name, row, *, metadata=False):
     if not isinstance(row, dict):
         return False
     fields = FIELDS[CASES[name]['job']] | {'requests', 'error', 'retry_ms'}
-    if 'plan' in fields and 'available' in row:
-        fields.add('available')
+    if 'plan' in fields:
+        if 'available' in row:
+            fields.add('available')
+        if metadata:
+            fields.add('metadata')
+            data = row.get('metadata')
+            if not isinstance(data, dict) or data.keys() != {'name', 'size'}:
+                return False
+            if data['name'] is not None and not isinstance(data['name'], str):
+                return False
+            if data['size'] is not None and type(data['size']) is not int:
+                return False
     if row.keys() != fields or not isinstance(row['requests'], list):
         return False
     if row['error'] not in (None, 'not-found', 'temporary'):
@@ -57,7 +67,7 @@ def complete(name, row):
     return True
 
 
-def compare(left, right):
+def compare(left, right, *, metadata=False):
     failures = {}
     if (left.keys() | right.keys()) - CASES.keys():
         failures['extra'] = ['unsupported']
@@ -66,7 +76,7 @@ def compare(left, right):
             failures[name] = ['not-run']
             continue
         a, b = left[name], right[name]
-        if not complete(name, a) or not complete(name, b):
+        if not complete(name, a, metadata=metadata) or not complete(name, b, metadata=metadata):
             failures[name] = ['unsupported']
             continue
         different = sorted(k for k in a.keys() | b.keys() if k not in a or k not in b or a[k] != b[k])
