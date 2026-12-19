@@ -259,10 +259,17 @@ func (e *Engine) List() ([]Job, error) {
 }
 
 func (e *Engine) change(query string, args ...any) error {
-	if err := e.yieldControl(context.Background()); err != nil {
+	return e.changeContext(context.Background(), query, args...)
+}
+
+func (e *Engine) changeContext(ctx context.Context, query string, args ...any) error {
+	if err := e.yieldControl(ctx); err != nil {
 		return err
 	}
-	r, err := e.db.Exec(query, args...)
+	r, err := e.db.ExecContext(ctx, query, args...)
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return context.Cause(ctx)
+	}
 	if err != nil {
 		return ErrDisk
 	}
@@ -429,10 +436,13 @@ func (e *Engine) recover() error {
 	return nil
 }
 
-func (e *Engine) pending(id string) ([]string, error) {
-	rows, err := e.db.Query(`SELECT id FROM jobs WHERE state IN ('queued','publishing') AND (?='' OR id=?)
+func (e *Engine) pending(ctx context.Context, id string) ([]string, error) {
+	rows, err := e.db.QueryContext(ctx, `SELECT id FROM jobs WHERE state IN ('queued','publishing') AND (?='' OR id=?)
  ORDER BY state='publishing' DESC,priority DESC,created,id`, id, id)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		return nil, ErrDisk
 	}
 	defer rows.Close()
@@ -440,9 +450,15 @@ func (e *Engine) pending(id string) ([]string, error) {
 	for rows.Next() {
 		var key string
 		if rows.Scan(&key) != nil {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
 			return nil, ErrDisk
 		}
 		ids = append(ids, key)
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	if rows.Err() != nil {
 		return nil, ErrDisk
@@ -509,7 +525,12 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 			<-results
 		}
 	}()
-	ids, err := e.pending(id)
+	stopOnDisk := func(err error) {
+		if poll != nil && errors.Is(err, ErrDisk) {
+			cancel(err)
+		}
+	}
+	ids, err := e.pending(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -520,11 +541,8 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 			ids = ids[1:]
 			active[key] = true
 			go func() {
-				err := e.runJob(ctx, key)
-				// Stop admission even if the scheduler is waiting for the database.
-				if poll != nil && errors.Is(err, ErrDisk) {
-					cancel(err)
-				}
+				err := e.runJob(ctx, key, stopOnDisk)
+				stopOnDisk(err)
 				results <- result{key, err}
 			}()
 		}
@@ -537,7 +555,7 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 		case <-poll:
 			// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
 			if len(ids) == 0 && len(active) < e.opt.Jobs {
-				ids, err = e.pending("")
+				ids, err = e.pending(ctx, "")
 				if err != nil {
 					return err
 				}
@@ -566,7 +584,7 @@ func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, sh
 	return context.Cause(ctx)
 }
 
-func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc, done chan<- struct{}) {
+func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc, stopOnDisk func(error), done chan<- error) {
 	defer close(done)
 	t := time.NewTicker(75 * time.Millisecond)
 	defer t.Stop()
@@ -576,7 +594,14 @@ func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc
 			return
 		case <-t.C:
 			var state string
-			if e.db.QueryRow("SELECT state FROM jobs WHERE id=?", id).Scan(&state) != nil || state != "running" {
+			err := e.db.QueryRowContext(ctx, "SELECT state FROM jobs WHERE id=?", id).Scan(&state)
+			if err != nil && ctx.Err() == nil {
+				stopOnDisk(ErrDisk)
+				cancel()
+				done <- ErrDisk
+				return
+			}
+			if state != "running" {
 				cancel()
 				return
 			}
@@ -584,8 +609,11 @@ func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc
 	}
 }
 
-func (e *Engine) runJob(parent context.Context, id string) error {
-	job, err := e.Get(id)
+func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error)) error {
+	job, err := scan(e.db.QueryRowContext(parent, jobColumns+"WHERE id=?", id))
+	if parent.Err() != nil {
+		return context.Cause(parent)
+	}
 	if err != nil {
 		return err
 	}
@@ -595,12 +623,12 @@ func (e *Engine) runJob(parent context.Context, id string) error {
 	if job.State != "queued" {
 		return nil
 	}
-	if err = e.change("UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
+	if err = e.changeContext(parent, "UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(parent, e.opt.Timeout)
-	done := make(chan struct{})
-	go e.watch(ctx, id, cancel, done)
+	done := make(chan error)
+	go e.watch(ctx, id, cancel, stopOnDisk, done)
 	size, sum, err := e.download(ctx, job)
 	if err == nil {
 		err = ctx.Err()
@@ -608,8 +636,15 @@ func (e *Engine) runJob(parent context.Context, id string) error {
 	if err == nil {
 		err = e.change("UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, size, id)
 	}
+	// A control request may affect the job state, but must not suppress a storage failure.
+	stopOnDisk(err)
 	cancel()
-	<-done
+	if monitor := <-done; monitor != nil {
+		if err == nil {
+			return monitor
+		}
+		err = monitor
+	}
 	if err == nil {
 		job.Total = size
 		job.SHA256 = sum
@@ -630,9 +665,11 @@ func (e *Engine) runJob(parent context.Context, id string) error {
 		return check
 	}
 	if latest.State == "cancelled" {
-		return e.discard(id)
+		if cleanup := e.discard(id); cleanup != nil {
+			return cleanup
+		}
 	}
-	if latest.State == "paused" {
+	if (latest.State == "paused" || latest.State == "cancelled") && !errors.Is(err, ErrDisk) {
 		return nil
 	}
 	return err

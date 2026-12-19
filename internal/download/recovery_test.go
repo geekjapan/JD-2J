@@ -305,6 +305,86 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	assertFile(t, dir, high.Name, []byte("older"))
 }
 
+func TestMonitorReadFailure(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := e.db.Exec("ALTER TABLE jobs RENAME TO unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	reported := make(chan error, 1)
+	go e.watch(ctx, "missing", cancel, func(err error) { reported <- err }, done)
+	if err := <-done; !errors.Is(err, ErrDisk) || !errors.Is(<-reported, ErrDisk) || ctx.Err() != context.Canceled {
+		t.Fatal("monitor lost a read failure", err)
+	}
+}
+
+func TestUnclaimedAtShutdown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected request")
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "unclaimed"})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn, err := e.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wait := e.db.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() { done <- e.runJob(ctx, j.ID, func(error) {}) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for e.db.Stats().WaitCount == wait {
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	conn.Close()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+	state(t, e, j.ID, "queued")
+}
+
+func TestDiskFailureDuringControl(t *testing.T) {
+	for _, action := range []string{"pause", "cancel"} {
+		for _, stage := range []string{"before-check", "after-write"} {
+			t.Run(action+"/"+stage, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					serveRange(w, r, payload, `"stable"`)
+				}))
+				defer srv.Close()
+				e := openTest(t, private(t), srv, Options{Jobs: 1})
+				j := add(t, e, Spec{URL: srv.URL, Name: "file", Parts: 2})
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				var hit atomic.Bool
+				e.fault = func(step string) error {
+					if step == stage && hit.CompareAndSwap(false, true) {
+						if _, err := e.Control(j.ID, action); err != nil {
+							t.Error(err)
+						}
+						return ErrDisk
+					}
+					return nil
+				}
+				if err := e.Watch(ctx, func() error { return nil }, nil); !errors.Is(err, ErrDisk) {
+					t.Errorf("storage failure lost: %v", err)
+				}
+				state(t, e, j.ID, map[string]string{"pause": "paused", "cancel": "cancelled"}[action])
+			})
+		}
+	}
+}
+
 func TestWatchRefillAndShutdown(t *testing.T) {
 	t.Run("explicit", func(t *testing.T) { watchShutdown(t, false) })
 	t.Run("disk_error", func(t *testing.T) { watchShutdown(t, true) })

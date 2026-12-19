@@ -153,6 +153,9 @@ func (t *transfer) retry(ctx context.Context, op func() error) error {
 			return err
 		}
 		err := op()
+		if errors.Is(err, ErrDisk) {
+			return err
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -419,7 +422,7 @@ func (t *transfer) ranges(ctx context.Context) error {
 	starts := make(chan int64)
 	var group sync.WaitGroup
 	var first error
-	var once sync.Once
+	var mu sync.Mutex
 	for range min(t.job.Parts, t.opt.Connections) {
 		group.Go(func() {
 			for start := range starts {
@@ -433,7 +436,12 @@ func (t *transfer) ranges(ctx context.Context) error {
 					})
 				})
 				if err != nil {
-					once.Do(func() { first = err; cancel() })
+					mu.Lock()
+					if first == nil || errors.Is(err, ErrDisk) {
+						first = err
+					}
+					mu.Unlock()
+					cancel()
 					return
 				}
 			}
@@ -452,7 +460,7 @@ send:
 	}
 	close(starts)
 	group.Wait()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !errors.Is(first, ErrDisk) {
 		return ctx.Err()
 	}
 	return first
