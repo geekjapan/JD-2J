@@ -41,6 +41,9 @@ class Pipeline(unittest.TestCase):
             [*self.java, 'Translate', file, self.root, 'r1', owner, 'normalize'], capture_output=True, timeout=30
         )
         if proc.returncode:
+            self.assertNotIn(str(file).encode(), proc.stderr)
+            self.assertNotIn(b'Exception', proc.stderr)
+            self.assertNotIn(b'Translate.java', proc.stderr)
             raise diagnose(proc.stderr)
         return proc.stdout
 
@@ -68,7 +71,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(folds[0]['at']['line'], 6)
         self.assertEqual(folds[0]['inputs'][1]['line'], 6)
         self.assertEqual(obj['functions'][0]['body'][1]['args'][0]['args'][0]['args'][0]['text'], '-2')
-        for url in ('https://files.example/old/a', 'https://files.example/old/%E3%81%82/old/b'):
+        for url in ('https://files.example/old/discarda', 'https://files.example/old/%E3%81%82/old/b'):
             java = subprocess.check_output([*self.java, 'fixture.Local', url], timeout=15).decode().strip()
             payload = dict(
                 dsl=b64encode(dsl).decode(),
@@ -90,6 +93,8 @@ class Pipeline(unittest.TestCase):
         file = self.root / 'Bad.java'
         samples = [
             ('return Unknown.call(v);', 'unresolved_dependency'),
+            ('return v.replace(,);', 'unsupported_syntax'),
+            ('return 42;', 'semantic_mismatch'),
             ('return v.toLowerCase();', 'unsupported_api'),
             ('return v.replaceAll("x","y");', 'semantic_mismatch'),
             ('if (v == "x") return "y"; return v;', 'semantic_mismatch'),

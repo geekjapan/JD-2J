@@ -1,0 +1,73 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from compiler import lab
+from compiler.lower import Rejected
+
+
+class Outcomes(unittest.TestCase):
+    def failed_run(self, folder):
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            lab.experiment(folder.parent, {}, folder)
+        summary = json.loads((folder / 'summary.json').read_bytes())
+        self.assertEqual(json.loads(output.getvalue()), summary)
+        self.assertEqual(summary['targets'], dict(classes=3, methods=5, cases=8))
+        self.assertEqual(summary['outcomes'].keys(), lab.replay.CASES.keys())
+        self.assertEqual(sum(summary['counts'].values()), 8)
+        self.assertNotIn('sentinel', output.getvalue())
+        return summary
+
+    def test_oracle_and_translation_exit(self):
+        for translation in (False, True):
+            with TemporaryDirectory() as temp, patch.object(lab, 'launch', side_effect=RuntimeError('sentinel')):
+                folder = Path(temp)
+                if translation:
+                    (folder / 'translation-error').write_text(
+                        'decrypter/PinterestComShorturl\nunsupported syntax at 3:2\n'
+                    )
+                summary = self.failed_run(folder)
+                self.assertEqual(summary['counts']['not-run'], 5 if translation else 8)
+                if translation:
+                    self.assertEqual(summary['outcomes']['redirect'], 'unsupported')
+                    self.assertEqual(summary['rejected'], dict(crawl='unsupported_syntax at 3:2'))
+
+    def test_observer_failure_preserves_other_cases(self):
+        oracle = dict(cookie=True, requests=[], error=None, retry_ms=None)
+        different = dict(result=dict(status='ok'), cookie=False, requests=[])
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'java.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
+            for job in ('host', 'crawl', 'retry'):
+                target = folder / 'converted' / job
+                target.mkdir(parents=True)
+                (target / 'plugin.yaml').write_text('{"manifest":{"methods":["normalize_url"]}}')
+            errors = [
+                Rejected('unsupported'),
+                subprocess.TimeoutExpired('sentinel', 1),
+                b'{"sentinel":true}',
+                b'null',
+                b'{}',
+                b'bad json',
+                json.dumps(different).encode(),
+                json.dumps(dict(different, cookie=True)).encode(),
+            ]
+            with (
+                patch.object(lab, 'launch'),
+                patch.object(lab, 'build', return_value=(None, None)),
+                patch.object(lab, 'invoke', side_effect=errors) as observe,
+            ):
+                summary = self.failed_run(folder)
+                self.assertEqual(observe.call_count, 8)
+            self.assertEqual(summary['counts'], {'equal': 1, 'different': 1, 'not-run': 1, 'unsupported': 5})
+            self.assertEqual(summary['failures']['rate-limit'], ['cookie'])
+            self.assertEqual(summary['outcomes']['existing'], 'not-run')
+            self.assertEqual(summary['outcomes']['metadata'], 'unsupported')
+            self.assertEqual(summary['outcomes']['missing'], 'unsupported')
+            self.assertEqual(summary['cases'], ['after-redirect'])

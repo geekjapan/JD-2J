@@ -13,7 +13,30 @@
       "const": "1.1"
     },
     "manifest": {
-      "$ref": "https://jd-2j.invalid/schemas/plugin-manifest/1.0.json"
+      "$ref": "https://jd-2j.invalid/schemas/plugin-manifest/1.0.json",
+      "properties": {
+        "methods": {
+          "maxItems": 1,
+          "items": {
+            "$ref": "#/$defs/method"
+          }
+        },
+        "dependencies": false,
+        "permissions": {
+          "properties": {
+            "features": {
+              "items": {
+                "enum": [
+                  "metadata",
+                  "links",
+                  "http",
+                  "session"
+                ]
+              }
+            }
+          }
+        }
+      }
     },
     "functions": {
       "type": "array",
@@ -26,21 +49,7 @@
         ],
         "properties": {
           "method": {
-            "enum": [
-              "match_url",
-              "normalize_url",
-              "resolve_link",
-              "crawl_links",
-              "fetch_metadata",
-              "authenticate",
-              "refresh_session",
-              "check_availability",
-              "prepare_download",
-              "handle_download_error",
-              "get_plugin_capabilities",
-              "get_rate_limit",
-              "get_account_status"
-            ]
+            "$ref": "#/$defs/method"
           },
           "body": {
             "type": "array",
@@ -53,7 +62,7 @@
         }
       },
       "minItems": 1,
-      "maxItems": 13
+      "maxItems": 1
     }
   },
   "$defs": {
@@ -107,8 +116,6 @@
             "link",
             "filename",
             "size",
-            "download",
-            "sleep",
             "return",
             "let",
             "set",
@@ -187,6 +194,14 @@
           "maximum": 256
         }
       }
+    },
+    "method": {
+      "enum": [
+        "normalize_url",
+        "crawl_links",
+        "fetch_metadata",
+        "check_availability"
+      ]
     }
   }
 }

@@ -2,7 +2,7 @@ package fixture;
 
 public final class Local {
     public static String normalize(String input) {
-        String changed = input.replace("/old/", "/v1/");
+        String changed = input.replace("/old/", "/v1/").replace("discard", "");
         if (2147483647 * 2 == -2 || 9 * 9 == 1) {
             return changed;
         }

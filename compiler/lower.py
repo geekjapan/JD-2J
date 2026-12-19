@@ -89,6 +89,8 @@ class Lower:
         if kind in ('STRING_LITERAL', 'BOOLEAN_LITERAL', 'INT_LITERAL', 'LONG_LITERAL'):
             literal = {'int': 'i32', 'long': 'i64', 'boolean': 'bool', 'java.lang.String': 'text'}[typ]
             value = str(a[0]).lower() if literal == 'bool' else str(a[0])
+            if literal == 'text' and not value:
+                return emit(src, 'text', 'string')
             return emit(src, literal, 'string' if literal == 'text' else literal, text=value)
         if kind == 'IDENTIFIER':
             ref = env.get(a[0])

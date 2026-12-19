@@ -2,6 +2,7 @@ package compiler_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -165,7 +166,23 @@ func TestObservationSchemas(t *testing.T) {
 	if err := validate(doc); err != nil {
 		t.Fatal(err)
 	}
-	if validate(bytes.Replace(doc, []byte(`"op":"normalize"`), []byte(`"op":"missing"`), 1)) == nil {
-		t.Fatal("unknown operation")
+	for _, invalid := range []string{"missing", "download", "sleep", "prepare_download", "multiple", "permission"} {
+		p := input(node("normalize", "void", node("input", "string")))
+		switch invalid {
+		case "multiple":
+			p.Functions = append(p.Functions, ir.Function{Method: api.NormalizeURL, Body: p.Functions[0].Body})
+			p.Manifest.Methods = append(p.Manifest.Methods, api.NormalizeURL)
+		case "prepare_download":
+			p.Functions[0].Method = api.PrepareDownload
+			p.Manifest.Methods[0] = api.PrepareDownload
+		case "permission":
+			p.Manifest.Permissions.Features = []string{"sleep"}
+		default:
+			p.Functions[0].Body[0].Op = invalid
+		}
+		data, err := json.Marshal(p)
+		if err != nil || validate(data) == nil || p.Validate() == nil {
+			t.Fatal("invalid observation accepted", invalid, err)
+		}
 	}
 }

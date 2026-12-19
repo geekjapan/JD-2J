@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from compiler.driver import ROOT, build, generate, invoke
+from compiler.driver import ROOT, build, diagnose, generate, invoke
 from compiler.lower import Rejected, translate
 from tools.m0.run_lab import launch
 from tools.m0.lab.evaluate import ENTRIES
@@ -151,16 +152,30 @@ def convert(job, obs):
     return out
 
 
-def compare(folder, exe):
+def compare(folder, exe, rejected):
     java = json.loads((folder / 'java.json').read_bytes())
+    if not isinstance(java, dict):
+        raise Rejected('invalid_oracle')
     native = {}
     for name, case in replay.CASES.items():
         job = case['job']
-        data = packet(case, (folder / 'converted' / job / 'plugin.yaml').read_bytes())
-        native[name] = convert(job, json.loads(invoke(exe, data)))
+        if job in rejected:
+            native[name] = None
+            continue
+        try:
+            data = packet(case, (folder / 'converted' / job / 'plugin.yaml').read_bytes())
+            native[name] = convert(job, json.loads(invoke(exe, data)))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        except Rejected as error:
+            if error.reason != 'backend_failure':
+                native[name] = None
+        except (KeyError, TypeError, ValueError):
+            native[name] = None
     failures = differential.compare(java, native)
+    (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
     if failures:
-        raise ValueError(failures)
+        return failures, {}
     differential.check_examples(native)
     changed = dict(native)
     changed['redirect'] = dict(native['redirect'], links=[])
@@ -168,31 +183,82 @@ def compare(folder, exe):
     changed.pop('missing')
     negative = differential.compare(java, changed)
     if negative != {'redirect': ['links'], 'metadata': ['unsupported'], 'missing': ['not-run']}:
-        raise ValueError('bad negative control')
-    (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
-    return dict(cases=sorted(native), negative=negative, seed=replay.SEED, epoch=replay.CLOCK)
+        raise Rejected('bad_negative_control')
+    return {}, negative
+
+
+def failure(folder):
+    path = folder / 'translation-error'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024:
+        return {}
+    target, _, message = path.read_bytes().partition(b'\n')
+    for owner, (job, _) in ENTRIES.items():
+        if target == '/'.join(owner.split('.')[-2:]).encode():
+            return {job: str(diagnose(message))}
+    return {}
+
+
+def record(folder, reports, rejected, failures, negative):
+    methods = [m for r in reports for m in r['methods']]
+    counts = dict(equal=0, different=0, unsupported=0, **{'not-run': 0})
+    outcomes = {}
+    for name in replay.CASES:
+        diff = failures.get(name)
+        state = 'different' if diff else 'equal'
+        if diff in (['unsupported'], ['not-run']):
+            state = diff[0]
+        counts[state] += 1
+        outcomes[name] = state
+    summary = dict(
+        targets=dict(classes=len(ENTRIES), methods=sum(len(v[1]) for v in ENTRIES.values()), cases=len(outcomes)),
+        classes=len(reports),
+        methods=len(methods),
+        branches=sum(len(r['branches']) for r in reports),
+        symbols=sum(len(m['dependencies']) for m in methods),
+        folds=sum(len(r['folds']) for r in reports),
+        rejected=rejected,
+        cases=sorted(name for name, state in outcomes.items() if state == 'equal'),
+        outcomes=outcomes,
+        counts=counts,
+        failures=failures,
+        negative=negative,
+        seed=replay.SEED,
+        epoch=replay.CLOCK,
+    )
+    with (folder / 'summary.json').open('x') as file:
+        json.dump(summary, file, sort_keys=True, indent=2)
+        file.write('\n')
+    print(json.dumps(summary, sort_keys=True))
+    if failures or rejected:
+        raise Rejected('incomplete_comparison')
 
 
 def run(cache, ledger, folder):
     os.umask(0o077)
     if cache.is_relative_to(ROOT) or folder.parent != cache or folder.exists() or cache.stat().st_mode & 0o077:
         raise ValueError('private fresh folder required')
-    rows = sources(cache, ledger)
-    launch(cache, 'diff', folder)
-    with TemporaryDirectory() as tmp:
-        compiler, observer = build(Path(tmp))
-        reports = [lower(cache, folder, owner, rights, compiler) for owner, rights in rows.items()]
-        summary = compare(folder, observer)
-    methods = [m for r in reports for m in r['methods']]
-    summary.update(
-        classes=len(reports),
-        methods=len(methods),
-        branches=sum(len(r['branches']) for r in reports),
-        symbols=sum(len(m['dependencies']) for m in methods),
-        folds=sum(len(r['folds']) for r in reports),
-    )
-    (folder / 'summary.json').write_text(json.dumps(summary, sort_keys=True, indent=2) + '\n')
-    print(json.dumps(summary, sort_keys=True))
+    experiment(cache, sources(cache, ledger), folder)
+
+
+def experiment(cache, rows, folder):
+    reports, rejected = [], {}
+    try:
+        launch(cache, 'diff', folder)
+        with TemporaryDirectory() as tmp:
+            compiler, observer = build(Path(tmp))
+            for owner, rights in rows.items():
+                try:
+                    reports.append(lower(cache, folder, owner, rights, compiler))
+                except Rejected as error:
+                    rejected[ENTRIES[owner][0]] = str(error)
+            failures, negative = compare(folder, observer, rejected)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        if not folder.is_dir() or folder.is_symlink():
+            raise Rejected('lab_unavailable') from None
+        rejected.update(failure(folder))
+        failures = {name: ['unsupported' if case['job'] in rejected else 'not-run'] for name, case in replay.CASES.items()}
+        negative = {}
+    record(folder, reports, rejected, failures, negative)
 
 
 if __name__ == '__main__':
@@ -201,4 +267,7 @@ if __name__ == '__main__':
     parser.add_argument('ledger', type=Path)
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
-    run(args.cache.resolve(), args.ledger.absolute(), args.output.resolve())
+    try:
+        run(args.cache.resolve(), args.ledger.absolute(), args.output.resolve())
+    except Rejected as error:
+        sys.exit(str(error))
