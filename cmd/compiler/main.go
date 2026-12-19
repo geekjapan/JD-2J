@@ -9,6 +9,7 @@ import (
 
 	"github.com/geekjapan/JD-2J/compiler"
 	"github.com/geekjapan/JD-2J/compiler/wasm"
+	"github.com/geekjapan/JD-2J/internal/update"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
@@ -18,8 +19,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, api.Limit)
 		os.Exit(1)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "-wasm" {
-		module, err := wasm.Compile(data)
+	if len(os.Args) == 2 && (os.Args[1] == "-wasm" || os.Args[1] == "-package") {
+		emit := wasm.Compile
+		if os.Args[1] == "-package" {
+			emit = update.Prepare
+		}
+		module, err := emit(data)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
