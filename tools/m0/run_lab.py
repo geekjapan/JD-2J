@@ -1,0 +1,129 @@
+"""Launch a bounded, offline experiment on a local Linux Docker engine."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import uuid
+from pathlib import Path
+
+from tools.m0.mirror import files, tree_digest
+
+ROOT = Path(__file__).resolve().parents[2]
+LAB = ROOT / 'tools/m0/lab'
+IMAGE = 'sha256:876a66d9f2faa8a058c2b081140301ae92d609de59faf50ff276df5468d54433'
+
+
+def check_sources(cache):
+    pins = json.loads((ROOT / 'upstream/manifests/snapshots.json').read_text())
+    inputs = cache / 'full'
+    if inputs.is_symlink() or {p.name for p in inputs.iterdir()} != pins.keys():
+        raise ValueError('unexpected input mount')
+    for project, pin in pins.items():
+        source = cache / 'full' / project
+        entries = files(source)
+        fingerprint = tree_digest(entries)
+        if fingerprint != pin['sha256']:
+            raise ValueError(f'{project}: changed build inputs')
+
+
+def launch(cache, job, out, approved_image=IMAGE):
+    if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
+        raise RuntimeError('requires a local Docker context and an unprivileged user')
+    endpoint = subprocess.check_output(
+        ['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True
+    ).strip()
+    if not endpoint.startswith('unix://'):
+        raise RuntimeError('refusing remote Docker daemon')
+    if cache.is_relative_to(ROOT) or out.parent != cache or cache.stat().st_mode & 0o077:
+        raise ValueError('use a private cache outside the checkout')
+    if any(c in str(path) for path in (cache, out, LAB) for c in ',\n\r"'):
+        raise ValueError('ambiguous Docker mount')
+    image = (cache / 'jdk.iid').read_text().strip()
+    if image != approved_image or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+        raise ValueError('local image differs from approved image')
+    check_sources(cache)
+    name = 'jd2j-m0-' + uuid.uuid4().hex
+    command = [
+        'docker',
+        'run',
+        '--rm',
+        '--init',
+        '--name',
+        name,
+        '--pull=never',
+        '--entrypoint=/usr/bin/timeout',
+        '--network=none',
+        '--read-only',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '--user',
+        f'{os.getuid()}:{os.getgid()}',
+        '--pids-limit=512',
+        '--memory=5g',
+        '--memory-swap=5g',
+        '--cpus=4',
+        '--tmpfs',
+        '/tmp:rw,noexec,nosuid,size=256m,mode=1777',
+        '--tmpfs',
+        '/work:rw,nosuid,size=1g,mode=1777',
+        '-e',
+        'HOME=/work',
+        '--mount',
+        f'type=bind,src={LAB},dst=/lab,readonly',
+        '--mount',
+        f'type=bind,src={cache}/full,dst=/inputs,readonly',
+        '--mount',
+        f'type=bind,src={out},dst=/out',
+    ]
+    if job == 'build':
+        if out != cache / 'runtime':
+            raise ValueError('expected runtime directory')
+        expanded = cache / 'checkouts/trunk/src'
+        digest = (ROOT / 'upstream/manifests/trunk-src-expanded.sha256').read_text().strip()
+        if expanded.resolve() != expanded or tree_digest(files(expanded)) != digest:
+            raise ValueError('changed SVN keyword expansion')
+        command.extend(['--mount', f'type=bind,src={expanded},dst=/inputs/trunk/src,readonly'])
+    else:
+        build = cache / 'runtime'
+        if build.is_symlink() or files(build) != json.loads((cache / 'runtime-hashes.json').read_text()):
+            raise ValueError('build changed')
+        command.extend(['--mount', f'type=bind,src={build},dst=/build,readonly'])
+    if job == 'diff':
+        receipt = ROOT / 'docs/verification/data/comparison.json'
+        command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])
+    out.mkdir(mode=0o700)
+    command += [
+        image,
+        '-k',
+        '5',
+        '900',
+        'sh',
+        '-ec',
+        'python3 /lab/guard.py && exec sh /lab/"$1".sh',
+        'lab',
+        job,
+    ]
+    try:
+        subprocess.run(command, check=True, timeout=930)
+        if job == 'build':
+            with (cache / 'runtime-hashes.json').open('x') as f:
+                json.dump(files(out), f, sort_keys=True)
+    finally:
+        active = subprocess.check_output(['docker', 'ps', '-q', '--filter', f'name=^/{name}$'], text=True)
+        if active.strip():
+            subprocess.run(['docker', 'kill', name], check=True)
+            raise RuntimeError('lab did not terminate normally')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('cache', type=Path)
+    parser.add_argument(
+        'job', choices=['build', 'registry', 'analyze', 'baseline', 'bridge', 'translate', 'diff']
+    )
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--image-id', default=IMAGE, help='explicitly reviewed local image ID')
+    args = parser.parse_args()
+    launch(args.cache.resolve(), args.job, args.output.resolve(), args.image_id)

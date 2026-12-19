@@ -1,0 +1,140 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+
+from tools.m0.lab.evaluate import Runtime, validate
+from tools.m0.report import analyze, classify, impact, index, rows
+
+
+class Analysis(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        cls.compiler = ['java', '-cp', tmp.name]
+        subprocess.run(
+            [
+                'javac',
+                '-proc:none',
+                '-Xlint:all',
+                '-Werror',
+                '-d',
+                tmp.name,
+                'tools/m0/lab/Analyze.java',
+                'tools/m0/lab/Translate.java',
+                'tools/dependency-analysis/PluginCandidates.java',
+            ],
+            check=True,
+        )
+
+    def test_candidates_then_syntax_error(self):
+        src = self.root / 'candidates'
+        hosts = src / 'jd/plugins/hoster'
+        hosts.mkdir(parents=True)
+        links = src / 'jd/plugins/decrypter'
+        links.mkdir()
+        sample = hosts / 'Sample.java'
+        sample.write_text("""package jd.plugins.hoster;
+@HostPlugin class Sample { static { System.exit(2); } }
+@HostPlugin abstract class Base {}
+class Helper { String text = "@HostPlugin"; }
+""")
+        (links / 'Links.java').write_text(
+            'package jd.plugins.decrypter; @jd.plugins.DecrypterPlugin class Links {}'
+        )
+        command = [*self.compiler, 'PluginCandidates', src]
+        actual = subprocess.run(command, check=True, capture_output=True, text=True)
+        self.assertEqual(
+            actual.stdout.splitlines(),
+            [
+                'kind\tstatus\tclass\tfile',
+                'DecrypterPlugin\tcandidate\tjd.plugins.decrypter.Links\tjd/plugins/decrypter/Links.java',
+                'HostPlugin\tabstract\tjd.plugins.hoster.Base\tjd/plugins/hoster/Sample.java',
+                'HostPlugin\tcandidate\tjd.plugins.hoster.Sample\tjd/plugins/hoster/Sample.java',
+                'HostPlugin\tunmarked\tjd.plugins.hoster.Helper\tjd/plugins/hoster/Sample.java',
+            ],
+        )
+        sample.write_text(sample.read_text() + 'class Broken {\n')
+        error = subprocess.run(command, capture_output=True)
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn(b'Parse failed', error.stderr)
+        self.assertEqual(error.stdout, b'')
+
+    def test_resolution_overloads_and_comments(self):
+        src = self.root / 'src'
+        hosts = src / 'jd/plugins/hoster'
+        hosts.mkdir(parents=True)
+        (src / 'jd/plugins/decrypter').mkdir()
+        (hosts / 'Demo.java').write_text("""package jd.plugins.hoster;
+class Demo {
+    void visit() {
+        A.run(2);
+        A.run("text");
+        B.run(2);
+        // B.run(3);
+        String s = "A.run(1)";
+    }
+}
+class A { static void run(int i) {} static void run(String s) {} }
+class B { static void run(int i) {} }
+class Lost { void visit() { Absent.invoke(); } }
+""")
+        subprocess.run([*self.compiler, 'Analyze', src, self.root, self.root], check=True)
+        nodes = index(rows(self.root / 'nodes.tsv'))
+        edges = list(rows(self.root / 'edges.tsv'))
+        counts, tags, _, _, metrics = analyze(edges, set(nodes), nodes)
+        self.assertEqual(counts['call'], 3)
+        self.assertIn('unresolved', tags['jd.plugins.hoster.Lost'])
+        self.assertTrue(list(rows(self.root / 'errors.tsv')))
+        for key, line in (('A#run(int)void', 4), ('A#run(java.lang.String)void', 5), ('B#run(int)void', 6)):
+            m = metrics['api:jd.plugins.hoster.' + key]
+            self.assertEqual((m['sites'], m['classes']), (1, 1))
+            self.assertIn(f':{line}:', m['sample'])
+
+    def test_cycles_missing_and_precedence(self):
+        reverse = {'A': {'B'}, 'B': {'A', 'C'}}
+        self.assertEqual(impact(reverse, 'A'), {'B', 'C'})
+        self.assertEqual(impact(reverse, 'missing'), set())
+        signals = [set(), {'account'}, {'crypto'}, {'loading', 'crypto'}, {'unresolved', 'gui'}]
+        self.assertEqual(
+            Counter(classify(True, 4, tags)[0] for tags in signals), Counter(['L1', 'L2', 'L3', 'L4', 'L5'])
+        )
+        self.assertEqual(classify(False, 0, set())[0], 'L5')
+
+    def compile_case(self, body):
+        source = self.root / 'Example.java'
+        source.write_text('package sample;\nclass Example { String map(String input) {\n' + body + '\n}}\n')
+        return subprocess.run(
+            [*self.compiler, 'Translate', source, self.root, 'r1', 'sample.Example', 'map'], capture_output=True
+        )
+
+    def test_translation_roundtrip(self):
+        example = 'return input.replace("in", "out");'
+        first, second = self.compile_case(example), self.compile_case(example)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        version, revision, name, digest, entries = json.loads(first.stdout)
+        self.assertEqual((version, revision, name, len(digest)), ('m0.1', 'r1', 'sample.Example', 64))
+        _, params, body = entries[0]
+        validate(body, scope=set(params))
+        self.assertEqual(Runtime({}, 0).execute((params, body), 'in/in'), 'out/out')
+
+    def test_no_guessing(self):
+        for statement, reason in [
+            ('return input.trim();', 'unsupported API'),
+            ('return input.replace("", ".");', 'semantic mismatch: replace needle'),
+            ('return input.replace(input, ".");', 'semantic mismatch: replace needle'),
+            ('return Missing.map(input);', 'unresolved input'),
+            ('return input.replaceAll("(?=x)", "y");', 'semantic mismatch: regex'),
+            ('return input + 2;', 'semantic mismatch: string concatenation'),
+            ('while(input == null) {} return input;', 'unsupported syntax'),
+        ]:
+            with self.subTest(statement=statement):
+                attempt = self.compile_case(statement)
+                self.assertNotEqual(attempt.returncode, 0)
+                self.assertEqual(attempt.stdout, b'')
+                self.assertRegex(attempt.stderr.decode(), reason + r'.* at 3:\d+')

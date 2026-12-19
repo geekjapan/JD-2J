@@ -1,0 +1,38 @@
+{
+  "equal": [
+    "after-redirect",
+    "existing",
+    "metadata",
+    "missing",
+    "missing-location",
+    "not-found",
+    "rate-limit",
+    "redirect"
+  ],
+  "fixture_epoch": 946684800,
+  "hashes": {
+    "AmazonCloud.json": "0403834a5351dec6cb994b59d4ccc1ba4d26ef50f73c689712bfe21f50911e30",
+    "HightailCom.json": "542eb110b082122a390b276437336564bf508b00f97047067c20ee1388888030",
+    "PinterestComShorturl.json": "0644097aa7d61cee2c8f1aa3bcc858baac1f530ef41c0d1a6d7e87bef2285025",
+    "java.json": "877684f84f86078d3ec2cfd592384470cbc48c9d79681ee6d72dca9973e2304b",
+    "native.json": "877684f84f86078d3ec2cfd592384470cbc48c9d79681ee6d72dca9973e2304b"
+  },
+  "negative_control": {
+    "after-redirect": [
+      "unsupported"
+    ],
+    "metadata": [
+      "plan"
+    ],
+    "missing": [
+      "not-run"
+    ],
+    "rate-limit": [
+      "retry_ms"
+    ],
+    "redirect": [
+      "links"
+    ]
+  },
+  "seed": 54386
+}

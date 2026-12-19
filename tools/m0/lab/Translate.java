@@ -1,0 +1,212 @@
+import com.sun.source.tree.*;
+import com.sun.source.util.*;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.stream.Collectors;
+import javax.lang.model.element.*;
+import javax.lang.model.type.TypeKind;
+import javax.lang.model.util.Types;
+import javax.tools.*;
+
+public final class Translate {
+    private final Trees trees;
+    private final Types types;
+    private final CompilationUnitTree unit;
+
+    private Translate(JavacTask task, CompilationUnitTree unit) {
+        trees = Trees.instance(task);
+        types = task.getTypes();
+        this.unit = unit;
+    }
+
+    private static String json(Object value) {
+        if (value instanceof List<?> list)
+            return list.stream().map(Translate::json).collect(Collectors.joining(",", "[", "]"));
+        if (value == null || value instanceof Number || value instanceof Boolean) return String.valueOf(value);
+        StringBuilder text = new StringBuilder("\"");
+        for (char c : value.toString().toCharArray()) {
+            if (c == '"' || c == '\\' || c < 32 || Character.isSurrogate(c)) text.append(String.format("\\u%04x", (int)c));
+            else text.append(c);
+        }
+        return text.append('"').toString();
+    }
+
+    private String position(Tree tree) {
+        long offset = trees.getSourcePositions().getStartPosition(unit, tree);
+        if (offset < 0) throw new IllegalArgumentException("missing source position");
+        return unit.getLineMap().getLineNumber(offset) + ":" + unit.getLineMap().getColumnNumber(offset);
+    }
+
+    private IllegalArgumentException reject(Tree tree, String reason) {
+        return new IllegalArgumentException(reason + " at " + position(tree));
+    }
+
+    private String operation(TreePath path) {
+        Tree tree = path.getLeaf();
+        if (!(trees.getElement(path) instanceof ExecutableElement e)) throw reject(tree, "unresolved dependency");
+        String signature = e.getEnclosingElement() + "." + e.getSimpleName() + types.erasure(e.asType());
+        return switch (signature) {
+            case "jd.plugins.DownloadLink.getDownloadURL()java.lang.String" -> "url";
+            case "jd.plugins.DownloadLink.setUrlDownload(java.lang.String)void" -> "normalize";
+            case "java.lang.String.replace(java.lang.CharSequence,java.lang.CharSequence)java.lang.String" -> "replace";
+            case "jd.plugins.PluginForHost.setBrowserExclusive()void" -> "exclusive";
+            case "jd.config.Property.getStringProperty(java.lang.String,java.lang.String)java.lang.String" -> "string";
+            case "jd.config.Property.getLongProperty(java.lang.String,long)long" -> "long";
+            case "jd.plugins.DownloadLink.getFinalFileName()java.lang.String" -> "filename";
+            case "jd.plugins.DownloadLink.setFinalFileName(java.lang.String)void" -> "setFilename";
+            case "jd.plugins.DownloadLink.getVerifiedFileSize()long" -> "size";
+            case "jd.plugins.DownloadLink.setVerifiedFileSize(long)void" -> "setSize";
+            case "jd.http.Browser.setFollowRedirects(boolean)void" -> "redirects";
+            case "jd.plugins.PluginForDecrypt.createNewBrowserInstance()jd.http.Browser" -> "browser";
+            case "java.util.ArrayList.<init>()void" -> "list";
+            case "jd.http.Browser.getPage(java.lang.String)java.lang.String" -> "get";
+            case "jd.plugins.CryptedLink.getCryptedUrl()java.lang.String" -> "input";
+            case "jd.http.Browser.getRequest()jd.http.Request" -> "request";
+            case "jd.http.Browser.getHttpConnection()jd.http.URLConnectionAdapter",
+                    "jd.http.Request.getHttpConnection()jd.http.URLConnectionAdapter" -> "connection";
+            case "org.appwork.utils.net.httpconnection.HTTPConnection.getResponseCode()int" -> "code";
+            case "jd.http.Browser.getRedirectLocation()java.lang.String" -> "location";
+            case "java.util.ArrayList.add(java.lang.Object)boolean" -> "add";
+            case "jd.plugins.PluginForDecrypt.createDownloadlink(java.lang.String)jd.plugins.DownloadLink" -> "link";
+            case "jd.plugins.PluginException.<init>(int)void",
+                    "jd.plugins.PluginException.<init>(int,java.lang.String,long)void" -> "exception";
+            default -> {
+                if (signature.matches("java\\.lang\\.String\\.(replaceAll|replaceFirst|matches|split)\\(.*")
+                        || signature.startsWith("java.util.regex."))
+                    throw reject(tree, "semantic mismatch: regex");
+                throw reject(tree, "unsupported API " + signature);
+            }
+        };
+    }
+
+    private Object lower(TreePath parent, Tree tree) {
+        if (tree == null) return null;
+        TreePath path = new TreePath(parent, tree);
+        var mirror = trees.getTypeMirror(path);
+        if (mirror != null && mirror.getKind() == TypeKind.ERROR) throw reject(tree, "unresolved type");
+        List<Object> node = new ArrayList<>(List.of(tree.getKind().name(), position(tree),
+                mirror == null ? "" : mirror.toString()));
+        switch (tree) {
+            case BlockTree block -> block.getStatements().forEach(s -> node.add(lower(path, s)));
+            case VariableTree v -> {
+                if (v.getInitializer() == null) throw reject(tree, "uninitialized local");
+                node.add(v.getName().toString());
+                node.add(lower(path, v.getInitializer()));
+            }
+            case IfTree test -> {
+                node.add(lower(path, test.getCondition()));
+                node.add(lower(path, test.getThenStatement()));
+                node.add(lower(path, test.getElseStatement()));
+            }
+            case ExpressionStatementTree expr -> { return lower(path, expr.getExpression()); }
+            case ParenthesizedTree expr -> { return lower(path, expr.getExpression()); }
+            case ReturnTree r -> node.add(lower(path, r.getExpression()));
+            case ThrowTree t -> node.add(lower(path, t.getExpression()));
+            case AssignmentTree a -> {
+                if (!a.getVariable().toString().equals("dllink")) throw reject(tree, "unsupported assignment");
+                node.add(lower(path, a.getExpression()));
+            }
+            case BinaryTree b -> {
+                var lhs = trees.getTypeMirror(new TreePath(path, b.getLeftOperand()));
+                var rhs = trees.getTypeMirror(new TreePath(path, b.getRightOperand()));
+                boolean nullTest = lhs.getKind() == TypeKind.NULL || rhs.getKind() == TypeKind.NULL;
+                if (tree.getKind() == Tree.Kind.EQUAL_TO && !nullTest
+                        && !(lhs.getKind().isPrimitive() && rhs.getKind().isPrimitive()))
+                    throw reject(tree, "semantic mismatch: reference equality");
+                if (tree.getKind() == Tree.Kind.PLUS && !(lhs.toString().equals("java.lang.String")
+                        && rhs.toString().equals("java.lang.String")))
+                    throw reject(tree, "semantic mismatch: string concatenation");
+                if (tree.getKind() == Tree.Kind.MULTIPLY
+                        && !(Set.of(TypeKind.INT, TypeKind.LONG).contains(lhs.getKind())
+                        && Set.of(TypeKind.INT, TypeKind.LONG).contains(rhs.getKind())))
+                    throw reject(tree, "semantic mismatch: multiplication");
+                if (!Set.of(Tree.Kind.PLUS, Tree.Kind.MULTIPLY, Tree.Kind.CONDITIONAL_OR, Tree.Kind.EQUAL_TO).contains(tree.getKind()))
+                    throw reject(tree, "unsupported operator");
+                node.add(lower(path, b.getLeftOperand()));
+                node.add(lower(path, b.getRightOperand()));
+            }
+            case NewClassTree c -> {
+                if (c.getClassBody() != null || c.getEnclosingExpression() != null)
+                    throw reject(tree, "unsupported class");
+                node.add(operation(path));
+                c.getArguments().forEach(a -> node.add(lower(path, a)));
+            }
+            case MethodInvocationTree call -> {
+                String op = operation(path);
+                if (op.equals("replace") && (!(call.getArguments().getFirst() instanceof LiteralTree literal)
+                        || !(literal.getValue() instanceof String text) || text.isEmpty()))
+                    throw reject(tree, "semantic mismatch: replace needle");
+                node.add(op);
+                if (call.getMethodSelect() instanceof MemberSelectTree sel)
+                    node.add(lower(new TreePath(path, sel), sel.getExpression()));
+                else node.add(null);
+                call.getArguments().forEach(a -> node.add(lower(path, a)));
+            }
+            case IdentifierTree id -> {
+                var symbol = trees.getElement(path);
+                if (!Set.of(ElementKind.PARAMETER, ElementKind.LOCAL_VARIABLE).contains(symbol.getKind())
+                        && !Set.of("this", "super", "br").contains(id.getName().toString()))
+                    throw reject(tree, "unsupported field");
+                node.add(id.getName().toString());
+            }
+            case MemberSelectTree field -> {
+                var e = trees.getElement(path);
+                node.add(switch (e.getEnclosingElement() + "." + e.getSimpleName()) {
+                    case "jd.plugins.LinkStatus.ERROR_TEMPORARILY_UNAVAILABLE" -> "temporary";
+                    case "jd.plugins.LinkStatus.ERROR_FILE_NOT_FOUND" -> "not-found";
+                    case "jd.plugins.DownloadLink.AvailableStatus.TRUE" -> "TRUE";
+                    default -> throw reject(field, "unsupported constant");
+                });
+            }
+            case LiteralTree literal -> {
+                if (!Set.of(Tree.Kind.STRING_LITERAL, Tree.Kind.NULL_LITERAL, Tree.Kind.BOOLEAN_LITERAL,
+                        Tree.Kind.INT_LITERAL, Tree.Kind.LONG_LITERAL).contains(tree.getKind()))
+                    throw reject(tree, "unsupported literal");
+                node.add(literal.getValue());
+            }
+            default -> throw reject(tree, "unsupported syntax " + tree.getKind());
+        }
+        return node;
+    }
+
+    private List<Object> methods(String owner, List<String> names) {
+        var output = new ArrayList<Object>();
+        for (Tree declaration : unit.getTypeDecls()) {
+            if (!(declaration instanceof ClassTree type)
+                    || !(unit.getPackageName() + "." + type.getSimpleName()).equals(owner)) continue;
+            for (String name : names) {
+                var matches = type.getMembers().stream().filter(t -> t instanceof MethodTree m
+                        && m.getName().contentEquals(name)).toList();
+                if (matches.size() != 1) throw reject(type, "missing or ambiguous method " + name);
+                var method = (MethodTree)matches.getFirst();
+                if (method.getBody() == null) throw reject(method, "no method body");
+                var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
+                output.add(List.of(name, params, lower(TreePath.getPath(unit, method), method.getBody())));
+            }
+        }
+        if (output.isEmpty()) throw new IllegalArgumentException("missing owner");
+        return output;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path file = Path.of(args[0]);
+        var compiler = ToolProvider.getSystemJavaCompiler();
+        var diagnostics = new DiagnosticCollector<JavaFileObject>();
+        try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8)) {
+            var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
+                    List.of("-proc:none", "-implicit:none", "-classpath", args[1]), null,
+                    manager.getJavaFileObjectsFromPaths(List.of(file)));
+            var unit = task.parse().iterator().next();
+            task.analyze();
+            for (var d : diagnostics.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR)
+                throw new IOException("unresolved input " + d.getCode() + " at " + d.getLineNumber() + ":" + d.getColumnNumber());
+            var methods = new Translate(task, unit).methods(args[3], Arrays.asList(args).subList(4, args.length));
+            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+            System.out.println(json(List.of("m0.1", args[2], args[3], digest, methods)));
+        }
+    }
+}

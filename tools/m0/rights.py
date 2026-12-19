@@ -4,6 +4,7 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import re
 import zipfile
 from pathlib import Path
@@ -104,12 +105,21 @@ def audit(cache, output):
     return dict(counts=counts, projects=by_project, java_markers=licenses, redistribution='HOLD')
 
 
+def new_ledger(cache, target):
+    if (
+        os.name != 'posix'
+        or cache.is_relative_to(Path(__file__).resolve().parents[2])
+        or target.resolve().parent != cache
+        or cache.stat().st_mode & 0o077
+    ):
+        raise ValueError('ledger must be in the private cache outside this checkout')
+    return open(target, 'x', encoding='utf-8', opener=lambda path, flags: os.open(path, flags, 0o600))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cache', type=Path)
     parser.add_argument('private_ledger', type=Path)
     a = parser.parse_args()
-    if a.private_ledger.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
-        parser.error('write the detailed ledger outside this repository')
-    with a.private_ledger.open('x', encoding='utf-8') as out:
+    with new_ledger(a.cache.resolve(), a.private_ledger) as out:
         print(json.dumps(audit(a.cache.resolve(), out), sort_keys=True, indent=2))
