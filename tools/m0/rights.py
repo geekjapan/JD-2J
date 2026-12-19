@@ -24,6 +24,20 @@ SIGNALS = {
     'MPL': r'Mozilla Public License',
 }
 NATIVE = re.compile(r'\.(?:exe|dll|so(?:\.\d+)*|dylib|jnilib)$|(?:^|/)(?:ffmpeg|ffprobe)$', re.I)
+SAMPLES = {
+    'src/jd/plugins/hoster/HightailCom.java': ['correctDownloadLink', 'requestFileInformation'],
+    'src/jd/plugins/decrypter/PinterestComShorturl.java': ['createNewBrowserInstance', 'decryptIt'],
+    'src/jd/plugins/hoster/AmazonCloud.java': ['getPage'],
+    'src/jd/plugins/hoster/DirectHTTP.java': [],
+}
+SOURCE_REVIEW = {
+    'GPL-3.0-or-later': 'corresponding-source-and-build',
+    'LGPL': 'version-library-source-and-relink',
+    'Artistic-2.0': 'modified-version-options',
+    'LicenseRef-AppWork-Utilities': 'commercial-terms-or-agpl-network-scope',
+    'LicenseRef-MyJDownloaderClient': 'commercial-terms-or-agpl-network-scope',
+    'MPL': 'covered-file-scope',
+}
 
 
 def signals(text):
@@ -38,11 +52,48 @@ def signals(text):
     return markers, copyrights
 
 
+def review(row):
+    path = row['path']
+    markers = row.get('markers', [])
+    rules = markers or ['NOASSERTION']
+    questions = ['distribution-scope-and-compatibility']
+    if not row.get('claims'):
+        questions.append('identify-rightsholder')
+    if not markers:
+        questions.append('find-applicable-grant')
+    elif len(markers) > 1:
+        questions.append('separate-mixed-terms')
+    if any(key.startswith('LicenseRef-') for key in markers):
+        questions.append('determine-commercial-and-service-use')
+    if 'members' in row:
+        questions.append('check-each-archive-member')
+    if NATIVE.search(path):
+        questions.append('identify-native-build-and-sources')
+    if Path(path).suffix.lower() in {'.png', '.jpg', '.jpeg', '.gif', '.ico', '.svg', '.psd', '.icons8'}:
+        questions.append('artwork-and-trademark-permission')
+    if row.get('related'):
+        questions.append('verify-related-notice-scope')
+    sample = row['project'] == 'trunk' and row['revision'] == 54386 and path in SAMPLES
+    if sample and markers != ['GPL-3.0-or-later']:
+        raise ValueError('sample terms changed')
+    return dict(
+        basis='docs/LICENSE_POLICY.md#ledger',
+        rules=rules,
+        notice='verify-attribution-license-and-modifications' if markers else 'unresolved-do-not-omit',
+        source_review=sorted({SOURCE_REVIEW.get(key, 'inspect-exact-grant') for key in rules}),
+        pending=questions,
+        inspection='pinned-local-only',
+        compatibility='isolated-sample' if sample else 'HOLD',
+        translation=SAMPLES[path] if sample and SAMPLES[path] else 'HOLD',
+    )
+
+
 def audit(cache, output):
     pins = json.loads((Path(__file__).resolve().parents[2] / 'upstream/manifests/snapshots.json').read_text())
     counts = collections.Counter()
     by_project = {}
     licenses = collections.Counter()
+    uses = collections.Counter()
     for name, pin in sorted(pins.items()):
         directory = cache / 'full' / name
         hashes = files(directory)
@@ -101,8 +152,15 @@ def audit(cache, output):
                     if p + ext in hashes
                 }
             )
+            row['review'] = review(row)
+            uses['other_files'] += row['review']['compatibility'] == 'HOLD'
+            uses['isolated_samples'] += row['review']['compatibility'] == 'isolated-sample'
+            uses['translation_samples'] += row['review']['translation'] != 'HOLD'
+            uses['pending_review'] += bool(row['review']['pending'])
             output.write(json.dumps(row, sort_keys=True) + '\n')
-    return dict(counts=counts, projects=by_project, java_markers=licenses, redistribution='HOLD')
+    return dict(
+        counts=counts, projects=by_project, java_markers=licenses, local_scope=uses, redistribution='HOLD'
+    )
 
 
 def new_ledger(cache, target):

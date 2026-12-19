@@ -7,6 +7,17 @@
     "reference": 6,
     "type": 247681
   },
+  "graph_kinds": {
+    "ANNOTATION_TYPE": 32,
+    "CLASS": 3230,
+    "ENUM": 1155,
+    "INTERFACE": 365
+  },
+  "graph_roles": {
+    "declaration": 2114,
+    "external": 915,
+    "nested": 1753
+  },
   "impact": {
     "jd.http.Browser": {
       "descendants": 0,
@@ -283,14 +294,15 @@
   "scanned": 1798,
   "sha256": {
     "candidates.tsv": "b3eae3b9e5452d3a52e5bfdf2793dfe1c7f7107335c072329b303014e104d02f",
-    "edges.tsv": "ee983da487e408791f5268817dd49015a8956be3b42eae62b8c50f4921615660",
+    "edges.tsv": "4cfe5d61a8bd3538dcd80b87c479d92ebab42b72d0685730074618ad8ba5a180",
     "errors.tsv": "7e68aeb9341d120ef22d73f52878bbe3e006f397558ed0fd564b789ce1ee2982",
+    "graph-nodes.json": "41de93e0f6fc2a5f7133f7f4565c212ef43222e2844f7cc26e1bb5fc807f841a",
     "inheritance.json": "6cc0024d6a6be0f5d64b6652eb0d4f0beece9e64302ee8f066eea2781a3945cd",
-    "inventory.jsonl": "3b639889b72e54be646953d2f26410cf7e6c3c41c202bcfb0394985b1efdb390",
+    "inventory.jsonl": "f13b933b1001128f712ca5fdcb97080fe5179cfc01433d0881e8f1afa8ffe194",
     "metrics.json": "4fd48761c38855553b0a5b560d5e3dcce7ead731fe41c5bcc96d3c54455bc507",
-    "nodes.tsv": "46649f7d715c012343d07f82f054fd4fb4ea1e3298414cbeee448505c76b6e4b",
+    "nodes.tsv": "94220121f7abcbf1b9a90c17002787f5ff33d824cf1f2ac2d5f7ffdf3c17903e",
     "registry.tsv": "eae24e346e8483a739f05b428d852f972ef226f4d47e8ac5ff9a469c8b9a9d5c",
     "reverse.json": "d85d21dd8ae8b706c6903c8443a1a25b32db58f1cfc54d1e5fc16fe45fe0bad4",
-    "rights.jsonl": "a0a98ba9c00ed381c252bfebd12dab09066a4a1dfea9b823468500baf4cfbcd1"
+    "rights.jsonl": "cfdff5f9db9a84c1bb970b7d34913efed07f2970e6ef137af00953c6281d1388"
   }
 }

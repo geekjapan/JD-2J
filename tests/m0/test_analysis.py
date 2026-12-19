@@ -86,7 +86,16 @@ class Lost { void visit() { Absent.invoke(); } }
         subprocess.run([*self.compiler, 'Analyze', src, self.root, self.root], check=True)
         nodes = index(rows(self.root / 'nodes.tsv'))
         edges = list(rows(self.root / 'edges.tsv'))
-        counts, tags, _, _, metrics = analyze(edges, set(nodes), nodes)
+        counts, tags, _, _, metrics, symbols = analyze(edges, set(nodes), nodes)
+        self.assertEqual(set(symbols), set(nodes) | {edge['target'] for edge in edges})
+        self.assertEqual(symbols['java.lang.String']['role'], 'external')
+        self.assertEqual(symbols['java.lang.String']['kind'], 'CLASS')
+        self.assertEqual(symbols['jd.plugins.hoster.A']['role'], 'declaration')
+        self.assertTrue(all(item['position'] for item in symbols.values()))
+        self.assertTrue(any(item.get('reason') for item in symbols.values()))
+        altered = dict(next(e for e in edges if e['target'] == 'java.lang.String'), target_kind='INTERFACE')
+        with self.assertRaisesRegex(ValueError, 'inconsistent target kind'):
+            analyze([*edges, altered], set(nodes), nodes)
         self.assertEqual(counts['call'], 3)
         self.assertIn('unresolved', tags['jd.plugins.hoster.Lost'])
         self.assertTrue(list(rows(self.root / 'errors.tsv')))
@@ -143,3 +152,21 @@ class Lost { void visit() { Absent.invoke(); } }
                 self.assertNotEqual(attempt.returncode, 0)
                 self.assertEqual(attempt.stdout, b'')
                 self.assertRegex(attempt.stderr.decode(), reason + r'.* at 3:\d+')
+
+    def test_other_property_receiver_is_not_the_link(self):
+        package = self.root / 'jd/config'
+        package.mkdir(parents=True)
+        (package / 'Property.java').write_text(
+            'package jd.config; public class Property { public String getStringProperty(String k,String v){return v;} }'
+        )
+        source = self.root / 'Other.java'
+        source.write_text(
+            'package sample; class Other { String map(String input, jd.config.Property other){\n'
+            'return other.getStringProperty("key",input); }}'
+        )
+        result = subprocess.run(
+            [*self.compiler, 'Translate', source, self.root, 'r1', 'sample.Other', 'map'], capture_output=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+        self.assertIn(b'unsupported property receiver at 2:', result.stderr)

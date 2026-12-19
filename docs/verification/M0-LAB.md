@@ -30,6 +30,11 @@ Docker の context がローカルで、一般ユーザーが実行すること�
 ```sh
 docker build --iidfile "$D/jdk.iid" - < tools/m0/lab/Dockerfile
 python3 -m tools.m0.run_lab "$D" build "$D/runtime" > "$D/build.log" 2>&1
+```
+
+ここで停止し、ビルドの記録を確認する。既定のランタイムと異なる場合、実験の続きをそのまま実行すると拒否される。[独立ビルドの比較](M0-UPSTREAM.md) と同様に、入力とツールの版、出力パス、差分のある全ファイル、JAR 内の順序・各項目の内容とメタデータを調べる。確認できない差分が残れば使用しない。別途承認したツリーの SHA-256 はキャッシュとは独立に保管し、以後の各 `run_lab` 呼び出しの末尾で `--runtime-sha256` に指定する。`build.log` の末尾や `runtime-hashes.json` から自動で値を渡さない。
+
+```sh
 python3 -m tools.m0.run_lab "$D" registry "$D/registry" > "$D/registry.log" 2>&1
 python3 -m tools.m0.run_lab "$D" analyze "$D/analysis" > "$D/analysis.log" 2>&1
 python3 -m tools.m0.report "$D/analysis" "$D/registry/registry.tsv" "$D/rights.jsonl" "$D/candidates.tsv" "$D/report"
@@ -47,10 +52,11 @@ python3 -m tools.m0.measurements "$D/bench/baseline.json" --public > "$D/trials.
 
 | ファイル | 内容 |
 |---|---|
-| `rights.jsonl` | 取得ファイルの権利根拠、最終変更版、ハッシュ、関連表示とメンバー |
+| `rights.jsonl` | 取得ファイルの権利根拠、最終変更版、ハッシュ、関連表示、メンバーと[用途別の判定](../LICENSE_POLICY.md#ledger) |
 | `registry/registry.tsv` | クラス、表示名、対応先、UTF-8 のパターンを Base64 にした値、登録版 |
 | `analysis/{nodes,edges,errors}.tsv` | 型と宣言、呼び出し・参照の位置、コンパイラの診断 |
 | `report/inventory.jsonl` | 除外を含む全クラス、ファイルと版、登録、判定理由と権利状態 |
+| `report/graph-nodes.json` | 全端点の型種別、宣言または参照位置、解析範囲、集計上の所属。未解決なら理由 |
 | `report/{reverse,inheritance,metrics}.json` | 逆向きの依存、継承、型・メソッド・機能単位の件数と標本 |
 | `comparison/` | Java 観測、生成した IR、IR 実行結果、意図的な不一致の検出結果 |
 | `bench/baseline.json` | プロファイル別の JVM 起動、メモリ、転送時間とローカルサーバーのイベント |

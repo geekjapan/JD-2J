@@ -13,6 +13,7 @@ from tools.m0.mirror import files, tree_digest
 ROOT = Path(__file__).resolve().parents[2]
 LAB = ROOT / 'tools/m0/lab'
 IMAGE = 'sha256:876a66d9f2faa8a058c2b081140301ae92d609de59faf50ff276df5468d54433'
+RUNTIME = '423a8cc9442c2537248080f32647ae66f8036910be9cc28d34508790abb12cb9'
 
 
 def check_sources(cache):
@@ -28,7 +29,18 @@ def check_sources(cache):
             raise ValueError(f'{project}: changed build inputs')
 
 
-def launch(cache, job, out, approved_image=IMAGE):
+def check_runtime(cache, approved_digest):
+    build = cache / 'runtime'
+    hashes = files(build)
+    if (
+        hashes != json.loads((cache / 'runtime-hashes.json').read_bytes())
+        or tree_digest(hashes) != approved_digest
+    ):
+        raise ValueError('build differs from approved runtime')
+    return build
+
+
+def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -86,9 +98,7 @@ def launch(cache, job, out, approved_image=IMAGE):
             raise ValueError('changed SVN keyword expansion')
         command.extend(['--mount', f'type=bind,src={expanded},dst=/inputs/trunk/src,readonly'])
     else:
-        build = cache / 'runtime'
-        if build.is_symlink() or files(build) != json.loads((cache / 'runtime-hashes.json').read_text()):
-            raise ValueError('build changed')
+        build = check_runtime(cache, approved_runtime)
         command.extend(['--mount', f'type=bind,src={build},dst=/build,readonly'])
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
@@ -108,8 +118,10 @@ def launch(cache, job, out, approved_image=IMAGE):
     try:
         subprocess.run(command, check=True, timeout=930)
         if job == 'build':
+            hashes = files(out)
             with (cache / 'runtime-hashes.json').open('x') as f:
-                json.dump(files(out), f, sort_keys=True)
+                json.dump(hashes, f, sort_keys=True)
+            print('Runtime tree SHA-256 for separate review:', tree_digest(hashes))
     finally:
         active = subprocess.check_output(['docker', 'ps', '-q', '--filter', f'name=^/{name}$'], text=True)
         if active.strip():
@@ -125,5 +137,6 @@ if __name__ == '__main__':
     )
     parser.add_argument('output', type=Path)
     parser.add_argument('--image-id', default=IMAGE, help='explicitly reviewed local image ID')
+    parser.add_argument('--runtime-sha256', default=RUNTIME, help='separately reviewed full runtime tree hash')
     args = parser.parse_args()
-    launch(args.cache.resolve(), args.job, args.output.resolve(), args.image_id)
+    launch(args.cache.resolve(), args.job, args.output.resolve(), args.image_id, args.runtime_sha256)

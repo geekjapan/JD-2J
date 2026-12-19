@@ -48,10 +48,11 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         return file + ":" + unit.getLineMap().getLineNumber(offset) + ":" + unit.getLineMap().getColumnNumber(offset);
     }
 
-    private void edge(String kind, String target, String method) {
+    private void edge(String kind, String target, String method, TypeElement type) {
         Tree at = getCurrentPath().getLeaf();
         if (owner != null && trees.getSourcePositions().getEndPosition(unit, at) >= 0)
-            row(edges, owner, kind, target, method, position(at));
+            row(edges, owner, kind, target, method, position(at),
+                    type == null ? "UNRESOLVED" : type.getKind().name());
     }
 
     @Override public Void visitClass(ClassTree node, Void unused) {
@@ -61,8 +62,8 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         if (node.getExtendsClause() != null) {
             var parent = trees.getElement(new TreePath(getCurrentPath(), node.getExtendsClause()));
             if (parent instanceof TypeElement t && t.asType().getKind() != TypeKind.ERROR)
-                edge("extends", t.getQualifiedName().toString(), "");
-            else edge("unresolved-parent", node.getExtendsClause().toString(), "");
+                edge("extends", qualified(t), "", t);
+            else edge("unresolved-parent", node.getExtendsClause().toString(), "", null);
         }
         String registration = "none";
         for (var annotation : node.getModifiers().getAnnotations()) {
@@ -77,7 +78,7 @@ public final class Analyze extends TreePathScanner<Void, Void> {
             }
         }
         super.visitClass(node, unused);
-        row(nodes, owner, file, registration, Integer.toString(branches));
+        row(nodes, owner, file, registration, Integer.toString(branches), node.getKind().name(), position(node));
         owner = null;
         return null;
     }
@@ -105,11 +106,11 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         if (!(symbol instanceof ExecutableElement method) || !(method.getEnclosingElement() instanceof TypeElement type)
                 || type.asType().getKind() == TypeKind.ERROR || method.getReturnType().getKind() == TypeKind.ERROR
                 || method.getParameters().stream().anyMatch(p -> p.asType().getKind() == TypeKind.ERROR)) {
-            edge("unresolved-" + kind, "?", "");
+            edge("unresolved-" + kind, "?", "", null);
             return;
         }
         String signature = method.getSimpleName().toString() + types.erasure(method.asType());
-        edge(kind, qualified(type), signature);
+        edge(kind, qualified(type), signature, type);
     }
 
     @Override public Void visitMethodInvocation(MethodInvocationTree node, Void unused) {
@@ -130,9 +131,10 @@ public final class Analyze extends TreePathScanner<Void, Void> {
     private void reference() {
         if (owner == null) return;
         var symbol = trees.getElement(getCurrentPath());
-        if (symbol instanceof TypeElement type && !type.getQualifiedName().isEmpty())
-            edge(type.asType().getKind() == TypeKind.ERROR ? "unresolved-type" : "type",
-                    qualified(type), "");
+        if (symbol instanceof TypeElement type && !type.getQualifiedName().isEmpty()) {
+            boolean failed = type.asType().getKind() == TypeKind.ERROR;
+            edge(failed ? "unresolved-type" : "type", qualified(type), "", failed ? null : type);
+        }
     }
 
     @Override public Void visitIdentifier(IdentifierTree node, Void unused) {
@@ -172,8 +174,8 @@ public final class Analyze extends TreePathScanner<Void, Void> {
             if (units.size() != inputs.size() || diagnostics.getDiagnostics().stream()
                     .anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)) throw new IOException("syntax error");
             task.analyze();
-            row(nodes, "class", "file", "registration", "branches");
-            row(edges, "source", "kind", "target", "method", "position");
+            row(nodes, "class", "file", "registration", "branches", "kind", "position");
+            row(edges, "source", "kind", "target", "method", "position", "target_kind");
             for (var unit : units) new Analyze(task, unit, root, nodes, edges).scan(unit, null);
             row(errors, "file", "line", "code");
             for (var d : diagnostics.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR)

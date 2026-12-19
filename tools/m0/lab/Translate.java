@@ -145,6 +145,16 @@ public final class Translate {
             }
             case MethodInvocationTree call -> {
                 String op = operation(path);
+                if (op.equals("string") || op.equals("long")) {
+                    if (!(call.getMethodSelect() instanceof MemberSelectTree member))
+                        throw reject(tree, "unsupported property receiver");
+                    var receiver = trees.getElement(new TreePath(new TreePath(path, member), member.getExpression()));
+                    if (receiver == null || receiver.getKind() != ElementKind.PARAMETER
+                            || !receiver.asType().toString().equals("jd.plugins.DownloadLink")
+                            || !(receiver.getEnclosingElement() instanceof ExecutableElement method)
+                            || !method.getParameters().getFirst().equals(receiver))
+                        throw reject(tree, "unsupported property receiver");
+                }
                 if (op.equals("replace") && (!(call.getArguments().getFirst() instanceof LiteralTree literal)
                         || !(literal.getValue() instanceof String text) || text.isEmpty()))
                     throw reject(tree, "semantic mismatch: replace needle");

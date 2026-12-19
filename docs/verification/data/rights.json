@@ -21,6 +21,12 @@
     "LicenseRef-MyJDownloaderClient": 130,
     "NOASSERTION": 2750
   },
+  "local_scope": {
+    "isolated_samples": 4,
+    "other_files": 9846,
+    "pending_review": 9850,
+    "translation_samples": 3
+  },
   "projects": {
     "MyJDownloaderClient": 165,
     "browser": 63,

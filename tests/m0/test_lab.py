@@ -12,6 +12,14 @@ import replay
 
 
 class Lab(unittest.TestCase):
+    def test_receiver_is_bound_to_the_current_input(self):
+        case = {'key': 'value'}
+        runtime = evaluate.Runtime(case, 0)
+        self.assertEqual(runtime.invoke('string', case, 'key', None), 'value')
+        for name in ('string', 'size', 'get', 'connection', 'code'):
+            with self.assertRaisesRegex(ValueError, 'receiver'):
+                runtime.invoke(name, dict(case), 'key', None)
+
     def test_guard_denies_host_and_root_user(self):
         with patch.object(guard.sys, 'platform', 'darwin'):
             with self.assertRaisesRegex(RuntimeError, 'non-root Linux lab'):

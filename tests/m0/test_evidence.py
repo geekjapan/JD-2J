@@ -13,12 +13,28 @@ from tools.m0.measurements import checked_trials, summarize
 from tools.m0.mirror import files, tree_digest, versions
 from tools.m0.report import impact, report
 from tools.m0.rights import new_ledger
-from tools.m0.run_lab import check_sources
+from tools.m0.run_lab import check_runtime, check_sources
 
 DATA = Path('docs/verification/data')
 
 
 class Evidence(unittest.TestCase):
+    def test_runtime_rejects_replaced_local_manifest_and_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            build = cache / 'runtime'
+            build.mkdir()
+            entry = build / 'synthetic'
+            entry.write_bytes(b'first')
+            pin = tree_digest(files(build))
+            manifest = cache / 'runtime-hashes.json'
+            manifest.write_text(json.dumps(files(build)))
+            self.assertEqual(check_runtime(cache, pin), build)
+            entry.write_bytes(b'replacement')
+            manifest.write_text(json.dumps(files(build)))
+            with self.assertRaisesRegex(ValueError, 'approved runtime'):
+                check_runtime(cache, pin)
+
     def test_private_ledger_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp).resolve() / 'private'
@@ -134,6 +150,8 @@ class Evidence(unittest.TestCase):
     def test_totals(self):
         plugins = json.loads((DATA / 'plugins.json').read_bytes())
         self.assertEqual(sum(plugins['levels'].values()), plugins['candidates'])
+        self.assertEqual(plugins['graph_roles']['declaration'], plugins['nodes'])
+        self.assertEqual(sum(plugins['graph_roles'].values()), sum(plugins['graph_kinds'].values()))
         registry = plugins['registration']
         self.assertEqual(sum(registry['by_kind'].values()), registry['total'])
         self.assertEqual(registry['classes'] + len(registry['absent']), plugins['candidates'])
@@ -143,6 +161,10 @@ class Evidence(unittest.TestCase):
         rights = json.loads((DATA / 'rights.json').read_bytes())
         self.assertEqual(sum(rights['projects'].values()), rights['counts']['files'])
         self.assertEqual(sum(rights['java_markers'].values()), rights['counts']['java'])
+        scope = rights['local_scope']
+        self.assertEqual(scope['other_files'] + scope['isolated_samples'], rights['counts']['files'])
+        self.assertEqual(scope['pending_review'], rights['counts']['files'])
+        self.assertLessEqual(scope['translation_samples'], scope['isolated_samples'])
         self.assertEqual(rights['redistribution'], 'HOLD')
         self.assertEqual(json.loads(Path('upstream/manifests/redistribution.json').read_bytes()), {})
 

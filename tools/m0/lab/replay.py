@@ -94,6 +94,8 @@ def sidecar(record, port, timeout=30):
                     raise RuntimeError('orphaned child')
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, 'Bridge')
+    if log.stat().st_size > 16 * 1024**2:
+        raise ValueError('oversized bridge log')
     results = [line[10:] for line in log.read_bytes().splitlines() if line.startswith(b'M0_RESULT ')]
     if len(results) != 1 or len(results[0]) > 4096:
         raise ValueError('missing or oversized response')

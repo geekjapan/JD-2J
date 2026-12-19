@@ -132,19 +132,37 @@ def analyze(edges, candidates, nodes):
     locations, parents, dependents = {}, defaultdict(set), defaultdict(set)
     uses, sites = defaultdict(set), Counter()
     totals, tags = Counter(), defaultdict(set)
+    symbols = {
+        key: dict(kind=node['kind'], position=node['position'], role='declaration', owner=key)
+        for key, node in nodes.items()
+    }
     for row in edges:
         src, kind, target, method = (row[k] for k in ('source', 'kind', 'target', 'method'))
         if src not in nodes:
             raise ValueError('edge without source')
+        if not target or not row['target_kind'] or not row['position']:
+            raise ValueError('edge without target evidence')
         totals[kind] += 1
         if kind.startswith('unresolved'):
             tags[src].add('unresolved')
+            symbols.setdefault(
+                target, dict(kind='UNRESOLVED', position=row['position'], role='unresolved', reason=kind)
+            )
             continue
-        resolved = target
-        while resolved not in nodes and '.' in resolved:
-            resolved = resolved.rsplit('.', 1)[0]
-        if resolved not in nodes:
-            resolved = target
+        if target not in symbols:
+            owner = target
+            while owner not in nodes and '.' in owner:
+                owner = owner.rsplit('.', 1)[0]
+            symbols[target] = dict(
+                kind=row['target_kind'],
+                position=row['position'],
+                owner=owner if owner in nodes else target,
+                role='nested' if owner in nodes else 'external',
+                component=component(target),
+            )
+        if symbols[target]['kind'] != row['target_kind'] or row['target_kind'] == 'UNRESOLVED':
+            raise ValueError('inconsistent target kind')
+        resolved = symbols[target]['owner']
         if resolved != src:
             dependents[resolved].add(src)
             if kind == 'extends':
@@ -167,7 +185,7 @@ def analyze(edges, candidates, nodes):
     metrics = {
         key: dict(sites=count, classes=len(uses[key]), sample=locations[key]) for key, count in sites.items()
     }
-    return totals, tags, parents, dependents, metrics
+    return totals, tags, parents, dependents, metrics, symbols
 
 
 def report(analysis, registry, ledger, candidate_file, dest):
@@ -206,7 +224,7 @@ def report(analysis, registry, ledger, candidate_file, dest):
     absent = active - reg.keys()
     if absent != {'jd.plugins.hoster.DailyMotionCom', 'jd.plugins.hoster.UpdateRequiredHostPlugin'}:
         raise ValueError('registry differences need review')
-    totals, tags, parents, reverse, metrics = analyze(rows(analysis / 'edges.tsv'), active, nodes)
+    totals, tags, parents, reverse, metrics, symbols = analyze(rows(analysis / 'edges.tsv'), active, nodes)
     dest.mkdir(mode=0o700)
     levels, registrations = Counter(), Counter()
     with (dest / 'inventory.jsonl').open('x', encoding='utf-8') as out:
@@ -221,6 +239,7 @@ def report(analysis, registry, ledger, candidate_file, dest):
                 revision=right['revision'],
                 last_change=right['last_change'],
                 rights=right['redistribution'],
+                ledger_path=right['path'],
                 registration=node['registration'],
                 entries=reg.get(key, []),
                 branches=int(node['branches']),
@@ -268,12 +287,15 @@ def report(analysis, registry, ledger, candidate_file, dest):
         candidates=len(active),
         scanned=len(candidates),
         nodes=len(nodes),
+        graph_roles=Counter(v['role'] for v in symbols.values()),
+        graph_kinds=Counter(v['kind'] for v in symbols.values()),
         edges=totals,
         levels=levels,
         registration=registration,
         impact=affected,
         metrics={k: metrics.get(k, dict(sites=0, classes=0)) for k in sorted(selected)},
     )
+    (dest / 'graph-nodes.json').write_text(json.dumps(symbols, sort_keys=True) + '\n')
     (dest / 'metrics.json').write_text(json.dumps(metrics, sort_keys=True) + '\n')
     for graph, name in [(reverse, 'reverse'), (parents, 'inheritance')]:
         (dest / f'{name}.json').write_text(

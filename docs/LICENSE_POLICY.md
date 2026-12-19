@@ -12,6 +12,25 @@
 - JAR 94件、ZIP 20件の中身39,320ファイルを展開せずにハッシュ化した。通常のライセンス・NOTICE 名を持つ JAR は14件。ネイティブファイル候補は外側45件、内部99件。画像拡張子のファイル905件、test または tests ディレクトリ内のファイル332件を含む。分類には重なりがある。
 - ヘッダー・ファイル名・コメントの機械検出は候補抽出に使う。未検出、複数条件、独自条件、参照だけの表示、第三者コード、アーカイブの再帰調査、権利者からの個別許諾は手作業で確認する。現在、上流資産の配布承認は **0件**。
 
+<a id="ledger"></a>
+
+### ファイルごとの判定方法
+
+インベントリの `ledger_path` から trunk の同じ取得版の行を引き、SHA-256 を照合する。台帳の `review.basis` はこの節を指す。`rules` は調査の手掛かりであり、表示があっても適用範囲が確定するまで保留する。`notice` で権利者名、原文の表示、変更の記載を確認対象にし、手掛かりがなければ表示義務自体を未解決とする。
+
+| `source_review` | 条件と確認する事項 |
+|---|---|
+| `corresponding-source-and-build` | [GPL-3.0-or-later](https://spdx.org/licenses/GPL-3.0-or-later.html) の対象を実行形式で渡す場合の対応ソース、ビルド手順と提供方法 |
+| `version-library-source-and-relink` | LGPL の版と対象部品。ライブラリの改変、ソース提供、利用者による差し替え・再リンクの条件を [2.1](https://spdx.org/licenses/LGPL-2.1-only.html) と [3.0](https://spdx.org/licenses/LGPL-3.0-only.html) で区別 |
+| `modified-version-options` | Artistic-2.0 における標準版との相違と、改変版の提供方法の選択肢 |
+| `commercial-terms-or-agpl-network-scope` | AppWork Utilities と My JDownloader Client の個別条件。商用該当性、AGPL の適用と改変版へのネットワーク経由のアクセスを確認 |
+| `covered-file-scope` | MPL の版と対象ファイル。該当時のソース提供範囲と入手先の通知を[原文](https://www.mozilla.org/en-US/MPL/2.0/)で確認 |
+| `inspect-exact-grant` | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) の変更・NOTICE、[MIT](https://opensource.org/license/mit)・[BSD](https://opensource.org/license/bsd-3-clause) 系の表示、Beerware の個別文面、`NOASSERTION` の根拠を確認。ソース提供の要否を推定で埋めない |
+
+`pending` は全行で配布範囲と互換性を未確定とし、権利者表示や条件の欠落、条件の混在、独自条件、アーカイブの内容、ネイティブ部品、図版、付随表示の確認事項を追加する。手作業で確認した標本の根拠を次表に示す。
+
+`inspection` は固定入力のローカル調査に限定した。`compatibility` で直接試験の対象にしたのは次表の Hoster 3件と Crawler 1件。`translation` には DirectHTTP を除く3件の5メソッドだけを列挙した。ほかの9,846件には固定版のビルドや登録調査で必要な依存も含まれる。個別の互換実行・変換は保留し、全9,850件の `redistribution` は一律 `HOLD` とした。
+
 ### 主な根拠と判断
 
 パスは [4プロジェクトの取得単位](verification/M0-UPSTREAM.md) からの相対パス。trunk、browser、MyJDownloaderClient は r54386、utils は r4860。以下は M0 のリスク評価で、許諾の確定は配布物を決めた段階で行う。

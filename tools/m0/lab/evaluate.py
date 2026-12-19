@@ -169,6 +169,17 @@ class Runtime:
 
     def invoke(self, name, target, *args):
         result = self.result
+        if (
+            name in ('url', 'normalize', 'string', 'long', 'filename', 'size', 'setFilename', 'setSize', 'input')
+            and target is not self.case
+        ):
+            raise ValueError('unexpected input receiver')
+        if name in ('browser', 'exclusive', 'redirects', 'get', 'request', 'location') and target is not self:
+            raise ValueError('unexpected browser receiver')
+        if name == 'connection' and target is not self and target is not self.response:
+            raise ValueError('unexpected connection receiver')
+        if name == 'code' and target is not self.response:
+            raise ValueError('unexpected response receiver')
         match name:
             case 'url':
                 return result['normalized']
