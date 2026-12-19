@@ -130,9 +130,10 @@ def product(folder, runtime, owner, record):
 
 
 def oracle(folder):
-    if digest(folder / 'java.json') != read(DATA / 'comparison.json')['hashes']['java.json']:
+    pinned = (folder / 'java.json').read_bytes()
+    if sha256(pinned).hexdigest() != read(DATA / 'comparison.json')['hashes']['java.json']:
         raise Rejected('reference_mismatch')
-    expected = read(folder / 'java.json')
+    expected = json.loads(pinned)
     for name, case in lab.replay.CASES.items():
         if case['job'] != 'host':
             continue

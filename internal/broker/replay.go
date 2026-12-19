@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/geekjapan/JD-2J/internal/network"
 	"github.com/geekjapan/JD-2J/internal/observation"
@@ -14,13 +15,14 @@ import (
 
 // Exchange is a synthetic fixture. No request is dispatched to a remote endpoint.
 type Exchange struct {
-	URL       string `json:"url"`
-	Cookie    string `json:"cookie"`
-	SetCookie string `json:"set_cookie"`
-	Code      int    `json:"code"`
-	Location  string `json:"location"`
-	WaitMS    int64  `json:"wait_ms,omitempty"`
-	Failure   string `json:"failure,omitempty"`
+	URL         string `json:"url"`
+	Cookie      string `json:"cookie"`
+	SetCookie   string `json:"set_cookie"`
+	Code        int    `json:"code"`
+	Location    string `json:"location"`
+	HeaderBytes int    `json:"header_bytes,omitempty"`
+	WaitMS      int64  `json:"wait_ms,omitempty"`
+	Failure     string `json:"failure,omitempty"`
 }
 
 type Replay struct {
@@ -42,16 +44,22 @@ func (m Mismatch) Error() string { return "different_" + string(m) }
 type playback struct {
 	mismatch Mismatch
 	*host
-	script Replay
-	events [][3]any
-	waited int64
-	guard  sync.Mutex
+	script   Replay
+	events   [][3]any
+	waited   int64
+	elapsed  int64
+	deadline time.Time
+	guard    sync.Mutex
 }
 
 func (h *playback) NowMS() int64 {
 	h.guard.Lock()
 	defer h.guard.Unlock()
 	return h.script.Clock
+}
+
+func (h *playback) expired() bool {
+	return time.Until(h.deadline) <= time.Duration(h.elapsed)*time.Millisecond
 }
 
 func (h *playback) Sleep(ctx context.Context, ms int64) error {
@@ -68,14 +76,23 @@ func (h *playback) Sleep(ctx context.Context, ms int64) error {
 		h.mismatch = "requests"
 		return api.Denied
 	}
+	h.elapsed += ms
+	if h.expired() {
+		return api.Limit
+	}
 	h.waited += ms
 	h.script.Clock += ms
 	return nil
 }
 
 func (h *playback) Fetch(ctx context.Context, f api.Fetch) (api.Response, error) {
-	h.guard.Lock()
+	if !h.guard.TryLock() {
+		return api.Response{}, api.Unavailable
+	}
 	defer h.guard.Unlock()
+	if h.expired() {
+		return api.Response{}, api.Limit
+	}
 	return h.host.Fetch(ctx, f)
 }
 
@@ -102,12 +119,10 @@ func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
 	if step.Failure == "connection" {
 		return nil, network.ErrUnavailable
 	}
-	header := make(http.Header)
-	if step.SetCookie != "" {
-		header.Set("Set-Cookie", step.SetCookie)
-	}
-	if step.Location != "" {
-		header.Set("Location", step.Location)
+	header := step.header()
+	// The live broker charges the remaining header bytes and rejects an exhausted budget.
+	if extra := step.HeaderBytes - headerBytes(header); extra > 0 {
+		h.memory.Charge(extra)
 	}
 	return &http.Response{StatusCode: step.Code, Header: header, Body: io.NopCloser(strings.NewReader(""))}, nil
 }
@@ -125,10 +140,20 @@ func Inspect(ctx context.Context, p api.Plugin, r api.Request, in observation.In
 	base, c := newHost(m, current)
 	defer c.CloseIdleConnections()
 	h := &playback{host: base, script: script, events: make([][3]any, 0, len(script.Steps))}
+	h.deadline = time.Now().Add(time.Duration(m.Limits.Millis) * time.Millisecond)
+	if d, ok := ctx.Deadline(); ok && d.Before(h.deadline) {
+		h.deadline = d
+	}
 	h.transport = h
 	report, err := observation.Run(h.memory.Bind(ctx), p, r, h, current, in)
 	h.guard.Lock()
 	defer h.guard.Unlock()
+	if ctx.Err() != nil {
+		return empty, api.Public(ctx.Err())
+	}
+	if h.elapsed != 0 && h.expired() {
+		return empty, api.Limit
+	}
 	if h.mismatch != "" {
 		return empty, h.mismatch
 	}

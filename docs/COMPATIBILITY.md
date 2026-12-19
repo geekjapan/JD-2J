@@ -8,7 +8,7 @@
 
 - 対象は本文のない GET と本文のない応答。許可したヘッダー以外、認証ヘッダー、他オリジンへの移動、複数の Cookie、期限やドメインの指定を拒否する。実サイトの応答や個人データを CI に使わない。
 - 元のオリジン、パス、クエリ、遷移先は登場順に `https://recording.invalid/item/1` などに置換する。セッションはルートパスで有効な1種類だけを許可し、名前も値も置換する。元の文字列と置換表はシリアライズしない。本文、認証情報、個人情報を含む入力を丸ごと保存する機能はない。
-- 429 の `Retry-After` は0〜60秒の整数指定だけを検査する。次の要求までの記録済み待機が指定より短い場合は拒否する。再生ではヘッダーの文字列を捨て、実際の待機指示 `WaitMS` と応答コードを使う。通信のタイムアウトと接続障害は記録上で区別する。呼出し元の期限が残っている場合、どちらも通常の Broker と同じ `unavailable` を返す。要求間の待機は合計60秒、1記録64要求まで。0秒待機と分割待機を許す。
+- 429 の `Retry-After` は0〜60秒の整数指定だけを検査する。次の要求までの記録済み待機が指定より短い場合は拒否する。再生ではヘッダーの文字列を捨て、実際の待機指示 `WaitMS` と応答コードを使う。通信のタイムアウトと接続障害は記録上で区別する。呼出し元の期限が残っている場合、どちらも通常の Broker と同じ `unavailable` を返す。要求間の待機は合計60秒、1記録64要求まで。0秒待機と分割待機を許す。全待機時間を呼出し期限に算入する。ヘッダーは置換前の合計バイト数だけを残し、再生時に同じメモリ予算を消費する。置換後のほうが大きくなる記録は拒否する。ヘッダー長の合計と待機時間も共有前に点検する。
 - [OpenRecording](../internal/broker/record.go) は正規形と置換語彙を再検査する。再生は [Inspect](../internal/broker/replay.go) の通信先をメモリ上の応答列に固定し、2000年1月1日 UTC からの仮想時計を使う。待機、送信順、URL、Cookie が合わなければ比較に失敗する。テスト用の Java 観測には [既存の入力定義](../tools/m0/lab/replay.py) の固定時刻と固定乱数シードを使う。置換済みの記録は乱数を使わず、出現順で再現する。
 
 ## 固定版を一括で検査する
@@ -46,6 +46,6 @@ GOPROXY=off python3 -m compiler.batch "$D" "$LEDGER" "$INVENTORY" "$D/batch-01"
 python3 -m compiler.repair "$D/batch-01/index.json" "$CLASS" dsl --approved-head "$REVIEWED_COMMIT"
 ```
 
-Draft の公開権限がある場合だけ `--submit-authorized` を追加する。GitHub CLI が固定リポジトリの `repair/` に続く先頭12桁のブランチを検査し、完全なコミット ID が合えば作成する。作成後にもコミットと Draft 状態を照合する。API エラーやブランチ変更があれば、自動で再送せず GitHub 上の Draft とその履歴を確認する。
+Draft の公開権限がある場合だけ `--submit-authorized` を追加する。GitHub CLI が固定リポジトリの `repair/` に続く先頭12桁のブランチを検査する。GitHub の [適用中のルール](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) と [更新・削除の制限](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets) を照合する。リポジトリで更新と削除を両方とも禁止し、例外のない単一の有効なルールセットを確認できない場合、送信前に停止する。管理者は作成からレビューの終了まで保護を維持する。コマンド自体には保護の変更機能はない。完全なコミット ID が合えば作成する。作成後にもコミットと Draft 状態を照合する。API エラーやブランチ変更があれば、自動で再送せず GitHub 上の Draft とその履歴を確認する。
 
 通常の CI では PR 作成先をメモリ上の受信関数に置換し、自作の Java・DSL・WASM と合成した承認例で検査する。外部サイト、第三者のコード、実リリースを使わない。

@@ -31,12 +31,33 @@ type recording struct {
 	Replay Replay `json:"replay"`
 }
 
+func headerBytes(header http.Header) int {
+	n := 0
+	for key, values := range header {
+		for _, value := range values {
+			n += len(key) + len(value) + 4
+		}
+	}
+	return n
+}
+
+func (s Exchange) header() http.Header {
+	h := make(http.Header)
+	if s.SetCookie != "" {
+		h.Set("Set-Cookie", s.SetCookie)
+	}
+	if s.Location != "" {
+		h.Set("Location", s.Location)
+	}
+	return h
+}
+
 func (r Replay) valid() bool {
 	if r.Clock <= 0 || r.Clock > 1<<62 || len(r.Steps) > 64 {
 		return false
 	}
 	for _, s := range r.Steps {
-		if s.WaitMS < 0 || s.WaitMS > 60000 {
+		if s.WaitMS < 0 || s.WaitMS > 60000 || s.HeaderBytes < 0 || s.HeaderBytes > 5*(8192+20) {
 			return false
 		}
 		switch s.Failure {
@@ -45,7 +66,7 @@ func (r Replay) valid() bool {
 				return false
 			}
 		case "timeout", "connection":
-			if s.Code != 0 || s.Location != "" || s.SetCookie != "" {
+			if s.Code != 0 || s.HeaderBytes != 0 || s.Location != "" || s.SetCookie != "" {
 				return false
 			}
 		default:
@@ -131,6 +152,7 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 				return nil, api.Denied
 			}
 			step.Code = res.StatusCode
+			step.HeaderBytes = headerBytes(res.Header)
 			if raw := res.Header.Get("Retry-After"); raw != "" {
 				secs, err := strconv.Atoi(raw)
 				if err != nil || secs < 0 || secs > 60 || strconv.Itoa(secs) != raw || step.Code != 429 || i+1 == len(samples) || samples[i+1].WaitMS < int64(secs)*1000 {
@@ -159,6 +181,9 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 				step.SetCookie = replace(cookies, session, "sid=c") + "; Path=/"
 			}
 		}
+		if step.HeaderBytes < headerBytes(step.header()) {
+			return nil, api.Unsupported
+		}
 		script.Steps = append(script.Steps, step)
 	}
 	if !script.valid() {
@@ -176,7 +201,8 @@ func OpenRecording(data []byte) (Replay, error) {
 	paths, cookies := map[string]string{}, map[string]string{}
 	var session string
 	for _, step := range doc.Replay.Steps {
-		if step.URL != replace(paths, step.URL, fixtureOrigin+"/item/") ||
+		if step.HeaderBytes < headerBytes(step.header()) ||
+			step.URL != replace(paths, step.URL, fixtureOrigin+"/item/") ||
 			step.Location != "" && step.Location != replace(paths, step.Location, fixtureOrigin+"/item/") ||
 			step.Cookie != "" && step.Cookie != session {
 			return Replay{}, api.Denied

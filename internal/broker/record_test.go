@@ -14,6 +14,7 @@ import (
 
 	"github.com/geekjapan/JD-2J/internal/network"
 	"github.com/geekjapan/JD-2J/internal/observation"
+	"github.com/geekjapan/JD-2J/internal/quota"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"github.com/geekjapan/JD-2J/plugins/examples"
 )
@@ -168,6 +169,35 @@ func TestRefuseUnsafeCapture(t *testing.T) {
 	}
 }
 
+type shortSequence struct{ sequence }
+
+func (shortSequence) Manifest() api.Manifest {
+	m := sequence{}.Manifest()
+	m.Limits.Millis = 2500
+	return m
+}
+
+func TestReplayBudget(t *testing.T) {
+	data, err := Record(sampleOrigin, captures(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := OpenRecording(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := api.Request{API: api.Version, Method: api.CrawlLinks, URL: script.Steps[0].URL}
+	if _, err := Inspect(t.Context(), shortSequence{}, r, observation.Input{}, script); err != api.Limit {
+		t.Fatal("split virtual delay exceeded budget", err)
+	}
+	p := &playback{deadline: time.Now().Add(time.Second)}
+	p.guard.Lock()
+	defer p.guard.Unlock()
+	if _, err := p.Fetch(t.Context(), api.Fetch{}); err != api.Unavailable {
+		t.Fatal("concurrent request accepted")
+	}
+}
+
 func TestTransportTimeout(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
@@ -231,6 +261,25 @@ func TestCaptureHTTP(t *testing.T) {
 	record, err := OpenRecording(data)
 	if err != nil || record.Steps[0].Code != 302 || record.Steps[0].SetCookie == "" || record.Steps[0].Location != fixtureOrigin+"/item/2" {
 		t.Fatal("capture shape", err)
+	}
+	n := headerBytes(res.Header)
+	if n <= headerBytes(record.Steps[0].header()) || record.Steps[0].HeaderBytes != n {
+		t.Fatal("expected sanitized headers to be shorter")
+	}
+	for _, budget := range []int{n - 1, n} {
+		h, c := newHost(sequence{}.Manifest(), func() api.Grant { return api.Grant{} })
+		defer c.CloseIdleConnections()
+		h.memory = quota.New(budget)
+		h.transport = client.Transport
+		_, liveErr := h.get(t.Context(), req.URL, false)
+		left := h.memory.Left()
+		h.memory = quota.New(budget)
+		h.transport = &playback{host: h, script: record}
+		u, _ := network.Parse(record.Steps[0].URL)
+		_, replayErr := h.get(t.Context(), u, false)
+		if liveErr != replayErr || (budget < n) != (replayErr == api.Limit) || left != h.memory.Left() {
+			t.Fatal("header accounting mismatch", budget, liveErr, replayErr)
+		}
 	}
 }
 

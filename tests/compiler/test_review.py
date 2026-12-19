@@ -89,7 +89,10 @@ class Review(unittest.TestCase):
         data = dict(schema='1.0', records={'private-owner': dict(variants=dict(wasm=failed))})
         commit = dict(object=dict(type='commit', sha=HEAD))
         pr = dict(
-            number=2, draft=True, head=dict(repo=dict(full_name=repair.REPO), sha=HEAD), base=dict(ref='main')
+            number=2,
+            draft=True,
+            head=dict(repo=dict(full_name=repair.REPO), sha=HEAD, ref=branch),
+            base=dict(ref='main'),
         )
         with TemporaryDirectory() as tmp, patch.object(repair, 'github') as send:
             index = Path(tmp) / 'index.json'
@@ -99,17 +102,35 @@ class Review(unittest.TestCase):
             self.assertIs(request['draft'], True)
             self.assertNotIn('private', str(request))
             send.assert_not_called()
-            send.return_value = dict(object=dict(type='commit', sha='b' * 40))
+            rules = [
+                dict(type=kind, ruleset_source_type='Repository', ruleset_source=repair.REPO, ruleset_id=42)
+                for kind in ('update', 'deletion')
+            ]
+            guard = dict(id=42, rules=rules, target='branch', enforcement='active', bypass_actors=[])
+            for invalid in (
+                [rules[:1]],
+                [rules[1:]],
+                [rules, dict(guard, bypass_actors=[{}])],
+                [rules, dict(guard, enforcement='disabled')],
+                [rules, dict(guard, bypass_actors=None)],
+            ):
+                send.side_effect = invalid
+                with self.assertRaisesRegex(Rejected, 'mutable_branch'):
+                    repair.draft(*args, submit=True)
+                self.assertTrue(all(len(call.args) == 1 for call in send.call_args_list))
+                send.reset_mock()
+            send.side_effect = [rules, guard, dict(object=dict(type='commit', sha='b' * 40))]
             with self.assertRaisesRegex(Rejected, 'unapproved_branch'):
                 repair.draft(*args, submit=True)
-            send.assert_called_once_with('git/ref/heads/' + branch)
+            send.assert_called_with('git/ref/heads/' + branch)
             send.reset_mock()
-            send.side_effect = [commit, pr]
+            send.side_effect = [rules, guard, commit, pr]
             self.assertEqual(repair.draft(*args, submit=True), dict(number=2, draft=True))
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_count, 4)
+            self.assertEqual(send.call_args_list[0].args[0], 'rules/branches/repair%2F' + HEAD[:12])
             send.assert_called_with('pulls', request)
             self.assertNotIn('private', str(send.call_args_list))
-            send.side_effect = [commit, dict(pr, draft=False)]
+            send.side_effect = [rules, guard, commit, dict(pr, draft=False)]
             with self.assertRaisesRegex(Rejected, 'inspect_draft'):
                 repair.draft(*args, submit=True)
 

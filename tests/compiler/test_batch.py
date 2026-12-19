@@ -139,8 +139,8 @@ class Batch(unittest.TestCase):
                     dict(name='item', size=1) if name != 'missing' else dict(name=None, size=None)
                 )
             (folder / 'java.json').write_text(json.dumps(pinned))
-            expected = batch.read(batch.DATA / 'comparison.json')['hashes']['java.json']
-            with patch.object(batch, 'digest', return_value=expected):
+            expected = batch.digest(folder / 'java.json')
+            with patch.object(batch, 'read', return_value={'hashes': {'java.json': expected}}):
 
                 def save(value):
                     (folder / 'java-observed.json').write_bytes(

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 from compiler.lower import Rejected
 from compiler.review import propose
@@ -23,6 +24,31 @@ def github(path, body=None):
     return json.loads(result.stdout)
 
 
+def require_frozen(branch):
+    # GitHub accepts a branch, not an expected SHA, when opening a PR.
+    rules = github('rules/branches/' + quote(branch, safe=''))
+    required = {'update', 'deletion'}
+    guards = {}
+    for rule in rules:
+        if rule.get('ruleset_source_type') != 'Repository' or rule.get('ruleset_source') != REPO:
+            continue
+        key = rule.get('ruleset_id')
+        if type(key) is int and key > 0:
+            guards.setdefault(key, set()).add(rule['type'])
+    for key, kinds in guards.items():
+        if required <= kinds:
+            detail = github('rulesets/' + str(key))
+            if (
+                detail.get('id') == key
+                and detail.get('enforcement') == 'active'
+                and detail.get('target') == 'branch'
+                and detail.get('bypass_actors') == []
+                and required <= {r['type'] for r in detail['rules']}
+            ):
+                return
+    raise Rejected('mutable_branch')
+
+
 def draft(index, owner, runtime, approved_head, *, submit=False):
     if not re.fullmatch('[a-f0-9]{40}', approved_head) or runtime not in ('dsl', 'wasm'):
         raise Rejected('invalid_repair')
@@ -37,12 +63,14 @@ def draft(index, owner, runtime, approved_head, *, submit=False):
             raise Rejected('invalid_repair')
         if not submit:
             return request
+        require_frozen(branch)
         ref = github('git/ref/heads/' + branch)
         if ref['object']['type'] != 'commit' or ref['object']['sha'] != approved_head:
             raise Rejected('unapproved_branch')
         pr = github('pulls', request)
         if (
             pr['draft'] is not True
+            or pr['head']['ref'] != branch
             or pr['head']['sha'] != approved_head
             or pr['head']['repo']['full_name'] != REPO
             or pr['base']['ref'] != 'main'
