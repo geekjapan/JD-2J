@@ -153,7 +153,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return batches(ctx, db, os.Stdin, w, ready)
 	}
 	if watch {
-		err = db.Watch(ctx, ready)
+		err = db.Watch(ctx, ready, nil)
 		if errors.Is(err, context.Canceled) {
 			return nil
 		}

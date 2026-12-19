@@ -7,18 +7,25 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/geekjapan/JD-2J/frontend/web"
+	"github.com/geekjapan/JD-2J/internal/download"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 func TestListenerPolicy(t *testing.T) {
@@ -26,6 +33,113 @@ func TestListenerPolicy(t *testing.T) {
 		if err := Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, ""); err != errConfig {
 			t.Fatal("unexpected listener policy", err)
 		}
+	}
+}
+
+func TestDaemonHandover(t *testing.T) {
+	dir := privateDir(t)
+	var sent atomic.Int32
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sent.Add(1) }))
+	defer fixture.Close()
+	var owner *Server
+	db, err := download.Open(dir, download.Options{
+		FixtureOrigin: fixture.URL, Authority: func(principal, id string) (api.Grant, bool) { return owner.grant(principal, id) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	owner, err = New(db, local, fixture.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := pair(t, owner, "admin")
+	call(t, owner, admin.Token, "plugins", `{"id":"example-hoster","enabled":true,"origin":"`+fixture.URL+`"}`, 200)
+	var job download.Job
+	if json.Unmarshal(call(t, owner, admin.Token, "jobs", `{"url":"`+fixture.URL+`/item/demo","name":"test","plugin":"example-hoster"}`, 201), &job) != nil {
+		t.Fatal("missing accepted plan")
+	}
+	if _, err = db.Control(job.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	entered, draining, hold := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	assets := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		close(draining)
+		<-hold
+	})
+	args := []string{"-dir", dir}
+	output, console := io.Pipe()
+	defer output.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(first, args, strings.NewReader(""), console, assets, fixture.URL)
+		console.Close()
+	}()
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSpace(line)+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("request did not start")
+	}
+	stop()
+	select {
+	case <-draining:
+	case <-ctx.Done():
+		t.Fatal("request did not enter shutdown")
+	}
+
+	// An incomplete setting must not even be read by the contender while an old handler is live.
+	if err := db.SaveConsoleSettings([]byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, args, strings.NewReader("stop\n"), io.Discard, nil, fixture.URL); !errors.Is(err, download.ErrBusy) {
+		t.Fatal("competing daemon entered before shutdown", err)
+	}
+	call(t, owner, admin.Token, "plugins", `{"id":"example-hoster","enabled":false}`, 200)
+	release()
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Control(job.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	next, halt := context.WithCancel(ctx)
+	defer halt()
+	go func() { done <- Run(next, args, strings.NewReader(""), io.Discard, nil, fixture.URL) }()
+	for {
+		current, err := db.Get(job.ID)
+		if err != nil || ctx.Err() != nil || sent.Load() != 0 {
+			t.Fatal("handover allowed revoked transfer or stalled", err)
+		}
+		if current.State == "failed" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	halt()
+	if err = <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

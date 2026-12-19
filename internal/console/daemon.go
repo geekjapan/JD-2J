@@ -66,66 +66,61 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		return errors.New("cannot open private queue")
 	}
 	defer db.Close()
-	handler, err = New(db, origin, fixture, assets)
-	if err != nil {
-		return err
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	worker := make(chan error, 1)
-	ready := make(chan struct{})
-	go func() { worker <- db.Watch(ctx, func() error { close(ready); return nil }) }()
-	select {
-	case <-worker:
-		return errors.New("worker unavailable")
-	case <-ready:
-	}
 	server := &http.Server{
-		Handler: handler, BaseContext: func(net.Listener) context.Context { return ctx },
+		BaseContext:    func(net.Listener) context.Context { return ctx },
 		MaxHeaderBytes: 16384, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0),
 	}
 	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	if _, err := fmt.Fprintln(out, origin); err != nil {
+	start := func() error {
+		var err error
+		handler, err = New(db, origin, fixture, assets)
+		if err != nil {
+			return err
+		}
+		server.Handler = handler
+		if _, err := fmt.Fprintln(out, origin); err != nil {
+			return errors.New("cannot announce listener")
+		}
+		go func() {
+			served <- server.Serve(listener)
+			cancel()
+		}()
+		go func() {
+			scanner := bufio.NewScanner(input)
+			for scanner.Scan() && ctx.Err() == nil {
+				if scanner.Text() == "stop" {
+					cancel()
+					return
+				}
+				if handler.Command(scanner.Text()) {
+					fmt.Fprintln(out, "ok")
+				} else {
+					fmt.Fprintln(out, "refused")
+				}
+			}
+		}()
+		return nil
+	}
+	var shutdownErr error
+	stop := func() {
 		cancel()
-	}
-	go func() {
-		scanner := bufio.NewScanner(input)
-		for scanner.Scan() && ctx.Err() == nil {
-			if scanner.Text() == "stop" {
-				cancel()
-				return
-			}
-			if handler.Command(scanner.Text()) {
-				fmt.Fprintln(out, "ok")
-			} else {
-				fmt.Fprintln(out, "refused")
-			}
+		// Active handlers retain their I/O deadlines. Wait for their DB writes before unlocking.
+		if err := server.Shutdown(context.Background()); err != nil {
+			shutdownErr = errors.New("listener shutdown failed")
 		}
-	}()
-	var exit error
-	select {
-	case <-ctx.Done():
-	case <-served:
-		exit = errors.New("listener stopped")
-	case err := <-worker:
-		if !errors.Is(err, context.Canceled) {
-			exit = errors.New("worker stopped")
-		}
-		worker = nil
-	}
-	cancel()
-	timeout, done := context.WithTimeout(context.Background(), 5*time.Second)
-	defer done()
-	if err := server.Shutdown(timeout); err != nil {
-		server.Close()
-		exit = errors.New("shutdown timed out")
-	}
-	if worker != nil {
-		if err := <-worker; err != nil && !errors.Is(err, context.Canceled) {
-			exit = errors.New("queue shutdown failed")
+		if !errors.Is(<-served, http.ErrServerClosed) {
+			shutdownErr = errors.New("listener stopped")
 		}
 	}
-	return exit
+	err = db.Watch(ctx, start, stop)
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }

@@ -467,8 +467,8 @@ func (e *Engine) Run(ctx context.Context, id string) error {
 	return e.drain(ctx, id)
 }
 
-// Watch accepts new queue entries between snapshots and holds the sole writer lock.
-func (e *Engine) Watch(ctx context.Context, ready func() error) error {
+// Watch holds the worker lock from recovery through the last write by the owner's handlers.
+func (e *Engine) Watch(ctx context.Context, ready func() error, shutdown func()) error {
 	lock, err := e.lock("worker.lock")
 	if err != nil {
 		return err
@@ -479,6 +479,9 @@ func (e *Engine) Watch(ctx context.Context, ready func() error) error {
 	}
 	if err = ready(); err != nil {
 		return err
+	}
+	if shutdown != nil {
+		defer shutdown()
 	}
 	for {
 		if err = e.drain(ctx, ""); err != nil {

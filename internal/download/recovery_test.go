@@ -289,7 +289,7 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- e.Watch(ctx, func() error { return nil }) }()
+	go func() { done <- e.Watch(ctx, func() error { return nil }, nil) }()
 	for calls.Load() < 5 && ctx.Err() == nil {
 		time.Sleep(10 * time.Millisecond)
 	}
