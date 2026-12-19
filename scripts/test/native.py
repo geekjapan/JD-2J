@@ -52,6 +52,9 @@ class Origin(http.server.BaseHTTPRequestHandler):
             srv.blocked.set()
             if not srv.release.wait(20):
                 return
+        if self.path == '/busy' and start >= 10 * MIB:
+            if not srv.cancelled.wait(30):
+                return
         self.send_response(206)
         self.send_header('Content-Length', str(last - start + 1))
         self.send_header('Content-Range', f'bytes {start}-{last}/{TOTAL}')
@@ -63,7 +66,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.002)
                 self.wfile.write(BLOCK)
         except (ConnectionError, OSError):
-            if self.path != '/pause':
+            if self.path not in ('/pause', '/busy'):
                 raise
 
 
@@ -158,6 +161,34 @@ class Runner:
         require(sum(start == 0 for _, start, _, _ in requests) == 1, 'restart downloaded prefix twice')
         require(any(start == paused['received'] for _, start, _, _ in requests), 'no resumed range')
         print('native-e2e: add pause restart resume verify duplicate-completion PASS', flush=True)
+
+    def cancel(self, folder):
+        job = self.add(folder, 'busy')
+        proc = self.spawn(folder, job['id'])
+        try:
+            deadline = time.monotonic() + 30
+            observed = []
+            while time.monotonic() < deadline:
+                row = self.call(folder, 'status', job['id'])
+                require(row['state'] in ('queued', 'running'), 'unexpected state')
+                observed.append(row['received'])
+                if row['received'] >= 5 * MIB:
+                    break
+                time.sleep(0.005)
+            require(max(observed) >= 5 * MIB, 'no concurrent progress')
+            self.call(folder, 'cancel', job['id'])
+            out, _ = proc.communicate(timeout=20)
+            require(proc.returncode == 0 and json.loads(out)['state'] == 'cancelled', 'cancel not durable')
+            require(
+                not (folder / 'busy').exists() and not list((folder / '.jd2j').glob('*.part*')),
+                'stale cancel output',
+            )
+        finally:
+            self.server.cancelled.set()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        print('native-e2e: concurrent status and cancel PASS', flush=True)
 
     @contextmanager
     def worker(self, folder):
@@ -277,6 +308,7 @@ def main():
         server.events = []
         server.release = threading.Event()
         server.blocked = threading.Event()
+        server.cancelled = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -284,6 +316,7 @@ def main():
             pause = root / 'control'
             pause.mkdir(mode=0o700)
             driver.pause(pause)
+            driver.cancel(pause)
             if args.bench:
                 driver.bench(root)
         finally:

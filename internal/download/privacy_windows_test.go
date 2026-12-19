@@ -10,6 +10,27 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestTrustedOwnerRights(t *testing.T) {
+	path := filepath.Join(private(t), "owned")
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	if err = windows.CreateDirectory(p, &sa); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+}
+
 func TestPrivateAccessList(t *testing.T) {
 	dir := private(t)
 	path := filepath.Join(dir, privateDir)

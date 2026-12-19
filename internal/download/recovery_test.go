@@ -303,3 +303,85 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	state(t, e, low.ID, "complete")
 	assertFile(t, dir, high.Name, []byte("older"))
 }
+
+func TestJournalAndPinCleanup(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "later"})
+	f, err := e.openStage(j.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := e.root.Link(stageName(j.ID), stageName(j.ID)+".verified"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Control(j.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	absent(t, filepath.Join(dir, stageName(j.ID)))
+	absent(t, filepath.Join(dir, stageName(j.ID)+".verified"))
+	if err := os.WriteFile(filepath.Join(dir, "other"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"queue.db-journal", "queue.db-wal", "queue.db-shm"} {
+		if err := e.checkPrivate(file); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(privateDir, file)
+		if err := e.root.Link("other", path); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.checkPrivate(file); !errors.Is(err, ErrName) {
+			t.Fatalf("linked journal allowed %v", err)
+		}
+		if err := e.root.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestConcurrentOpenAndControl(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, payload, `"x"`) }))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "concurrent"})
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := e.change("UPDATE jobs SET priority=1-priority WHERE id=?", j.ID); err != nil {
+				done <- err
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	defer func() {
+		close(stop)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := range 36 {
+		other, err := Open(dir, Options{})
+		if err != nil {
+			t.Fatalf("concurrent open %d: %v", i, err)
+		}
+		_, err = other.Control(j.ID, []string{"pause", "resume"}[i%2])
+		closeErr := other.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("control %d: %v, %v", i, err, closeErr)
+		}
+	}
+	state(t, e, j.ID, "queued")
+}

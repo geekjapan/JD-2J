@@ -32,6 +32,9 @@ func syncDestination(root *os.Root) error {
 	return nil
 }
 
+// Closing a separate descriptor for a live SQLite DB can release process-wide POSIX locks.
+func privateLink(_ *os.Root, _ string, info os.FileInfo) bool { return singleLink(nil, info) }
+
 func singleLink(_ *os.File, info os.FileInfo) bool {
 	s, ok := info.Sys().(*syscall.Stat_t)
 	return ok && s.Nlink == 1

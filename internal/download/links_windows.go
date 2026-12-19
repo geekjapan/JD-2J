@@ -63,7 +63,8 @@ func trustedPath(path string, info os.FileInfo, private bool) bool {
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 			return false
 		}
-		if (private || ace.Mask&writes != 0) && !trusted((*windows.SID)(unsafe.Pointer(&ace.SidStart))) {
+		who := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if (private || ace.Mask&writes != 0) && !trusted(who) && !who.IsWellKnown(windows.WinCreatorOwnerRightsSid) {
 			return false
 		}
 	}
@@ -72,6 +73,16 @@ func trustedPath(path string, info os.FileInfo, private bool) bool {
 
 // Windows does not expose directory fsync. Reconcile process interruption by file identity.
 func syncDestination(*os.Root) error { return nil }
+
+func privateLink(root *os.Root, name string, info os.FileInfo) bool {
+	f, err := root.Open(name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	return err == nil && os.SameFile(info, current) && singleLink(f, current)
+}
 
 func singleLink(f *os.File, _ os.FileInfo) bool {
 	var info windows.ByHandleFileInformation

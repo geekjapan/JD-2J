@@ -66,23 +66,30 @@ PRAGMA user_version=1;`
 
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
-	info, err := s.root.Lstat(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+	for range 4 {
+		info, err := s.root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) && file != "queue.db" {
+			return nil
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return ErrName
+		}
+		if trustedPath(filepath.Join(s.dir, name), info, true) && privateLink(s.root, name, info) {
+			return nil
+		}
+		// SQLite can remove and recreate the journal between metadata calls.
+		if !strings.HasPrefix(file, "queue.db-") {
+			return ErrName
+		}
+		now, err := s.root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil || os.SameFile(now, info) {
+			return ErrName
+		}
 	}
-	if err != nil || !info.Mode().IsRegular() || !trustedPath(filepath.Join(s.dir, name), info, true) {
-		return ErrName
-	}
-	f, err := s.root.Open(name)
-	if err != nil {
-		return ErrDisk
-	}
-	defer f.Close()
-	actual, e := f.Stat()
-	if e != nil || !os.SameFile(info, actual) || !singleLink(f, actual) {
-		return ErrName
-	}
-	return nil
+	return ErrDisk
 }
 
 func Open(dir string, opt Options) (*Engine, error) {
@@ -504,8 +511,10 @@ func (e *Engine) discard(id string) error {
 	if !validName(id) {
 		return ErrName
 	}
-	if err := e.root.Remove(stageName(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return ErrDisk
+	for _, path := range []string{stageName(id) + ".verified", stageName(id)} {
+		if err := e.root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return ErrDisk
+		}
 	}
 	return nil
 }
