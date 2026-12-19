@@ -1,0 +1,315 @@
+{
+  "candidates": 1782,
+  "edges": {
+    "call": 204539,
+    "extends": 2039,
+    "implements": 75,
+    "new": 27926,
+    "reference": 6,
+    "type": 247681
+  },
+  "graph_kinds": {
+    "ANNOTATION_TYPE": 32,
+    "CLASS": 3230,
+    "ENUM": 1155,
+    "INTERFACE": 365
+  },
+  "graph_roles": {
+    "declaration": 2114,
+    "external": 915,
+    "nested": 1753
+  },
+  "impact": {
+    "jd.http.Browser": {
+      "descendants": 0,
+      "direct": 1540,
+      "subclasses": 0,
+      "total": 1772
+    },
+    "jd.plugins.DownloadConnectionVerifier": {
+      "descendants": 204,
+      "direct": 1,
+      "subclasses": 1,
+      "total": 392
+    },
+    "jd.plugins.PluginForDecrypt": {
+      "descendants": 658,
+      "direct": 652,
+      "subclasses": 609,
+      "total": 785
+    },
+    "jd.plugins.PluginForHost": {
+      "descendants": 1124,
+      "direct": 1148,
+      "subclasses": 706,
+      "total": 1512
+    },
+    "org.jdownloader.plugins.components.XFileSharingProBasic": {
+      "descendants": 203,
+      "direct": 206,
+      "subclasses": 202,
+      "total": 216
+    }
+  },
+  "levels": {
+    "L1": 104,
+    "L2": 930,
+    "L3": 62,
+    "L4": 684,
+    "L5": 2
+  },
+  "metrics": {
+    "api:jd.http.Browser#containsHTML(java.lang.String)boolean": {
+      "classes": 764,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:119:24",
+      "sites": 2043
+    },
+    "api:jd.http.Browser#getHttpConnection()jd.http.URLConnectionAdapter": {
+      "classes": 1086,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:183:41",
+      "sites": 1855
+    },
+    "api:jd.http.Browser#getPage(java.lang.String)java.lang.String": {
+      "classes": 1244,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:181:13",
+      "sites": 3180
+    },
+    "api:jd.http.Browser#getRegex(java.lang.String)jd.parser.Regex": {
+      "classes": 1137,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:122:47",
+      "sites": 5175
+    },
+    "api:jd.http.Browser#setFollowRedirects(boolean)void": {
+      "classes": 1207,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:178:9",
+      "sites": 1723
+    },
+    "api:jd.nutils.encoding.Encoding#htmlDecode(java.lang.String)java.lang.String": {
+      "classes": 787,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:139:66",
+      "sites": 1272
+    },
+    "api:jd.plugins.DownloadLink#setFinalFileName(java.lang.String)void": {
+      "classes": 726,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:173:13",
+      "sites": 1112
+    },
+    "api:jd.plugins.Plugin#buildAnnotationNames(java.util.List)java.lang.String[]": {
+      "classes": 1091,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:79:16",
+      "sites": 1091
+    },
+    "api:jd.plugins.Plugin#buildHostsPatternPart(java.lang.String[])java.lang.String": {
+      "classes": 755,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:90:46",
+      "sites": 792
+    },
+    "api:jd.plugins.Plugin#buildSupportedNames(java.util.List)java.lang.String[]": {
+      "classes": 1091,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:84:16",
+      "sites": 1091
+    },
+    "api:jd.plugins.PluginException#<init>(int)void": {
+      "classes": 1296,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:176:19",
+      "sites": 6076
+    },
+    "api:jd.plugins.PluginForHost#getHost()java.lang.String": {
+      "classes": 715,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:88:13",
+      "sites": 2524
+    },
+    "dependency:AppWork": {
+      "classes": 1541,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:123:36",
+      "sites": 40144
+    },
+    "dependency:JDBrowser": {
+      "classes": 1567,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:123:36",
+      "sites": 51169
+    },
+    "dependency:JDK": {
+      "classes": 1781,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:76:13",
+      "sites": 168960
+    },
+    "dependency:JDownloader": {
+      "classes": 1782,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:75:35",
+      "sites": 163830
+    },
+    "dependency:other": {
+      "classes": 15,
+      "sample": "jd/plugins/hoster/ArchiveOrg.java:558:37",
+      "sites": 191
+    },
+    "feature:account": {
+      "classes": 1045,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:611:12",
+      "sites": 17842
+    },
+    "feature:captcha": {
+      "classes": 250,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:238:52",
+      "sites": 2431
+    },
+    "feature:crypto": {
+      "classes": 29,
+      "sample": "jd/plugins/hoster/ArchiveOrg.java:550:19",
+      "sites": 538
+    },
+    "feature:gui": {
+      "classes": 113,
+      "sample": "jd/plugins/hoster/AllDebridCom.java:770:42",
+      "sites": 1382
+    },
+    "feature:html": {
+      "classes": 894,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:119:24",
+      "sites": 4674
+    },
+    "feature:http": {
+      "classes": 1302,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:181:13",
+      "sites": 4252
+    },
+    "feature:javascript": {
+      "classes": 281,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:653:38",
+      "sites": 2066
+    },
+    "feature:loading": {
+      "classes": 4,
+      "sample": "jd/plugins/hoster/DirectHTTP.java:787:71",
+      "sites": 9
+    },
+    "feature:plugin-lookup": {
+      "classes": 224,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:160:91",
+      "sites": 263
+    },
+    "feature:reflection": {
+      "classes": 5,
+      "sample": "jd/plugins/hoster/DropboxCom.java:1005:53",
+      "sites": 13
+    },
+    "feature:regex": {
+      "classes": 1431,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:123:36",
+      "sites": 16985
+    },
+    "feature:session": {
+      "classes": 412,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:612:15",
+      "sites": 3509
+    },
+    "owner:jd.controlling.ProgressController": {
+      "classes": 2,
+      "sample": "jd/plugins/decrypter/MikSeriNet.java:88:13",
+      "sites": 4
+    },
+    "owner:jd.http.Browser": {
+      "classes": 1520,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:178:9",
+      "sites": 26106
+    },
+    "owner:jd.plugins.Account": {
+      "classes": 602,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:612:37",
+      "sites": 4436
+    },
+    "owner:jd.plugins.AccountInfo": {
+      "classes": 307,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:685:32",
+      "sites": 1446
+    },
+    "owner:jd.plugins.BrowserAdapter": {
+      "classes": 654,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:326:18",
+      "sites": 1035
+    },
+    "owner:jd.plugins.CryptedLink": {
+      "classes": 661,
+      "sample": "jd/plugins/hoster/AbbyWintersCom.java:161:87",
+      "sites": 1542
+    },
+    "owner:jd.plugins.DownloadLink": {
+      "classes": 1211,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:108:16",
+      "sites": 9292
+    },
+    "owner:jd.plugins.FilePackage": {
+      "classes": 457,
+      "sample": "jd/plugins/hoster/ImageFap.java:389:17",
+      "sites": 2008
+    },
+    "owner:jd.plugins.Plugin": {
+      "classes": 1591,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:264:13",
+      "sites": 7328
+    },
+    "owner:jd.plugins.PluginException": {
+      "classes": 1341,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:176:19",
+      "sites": 9155
+    },
+    "owner:jd.plugins.PluginForDecrypt": {
+      "classes": 646,
+      "sample": "jd/plugins/hoster/AppFrameIo.java:63:49",
+      "sites": 4533
+    },
+    "owner:jd.plugins.PluginForHost": {
+      "classes": 1079,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:87:9",
+      "sites": 6912
+    },
+    "owner:jd.plugins.download.DownloadInterface": {
+      "classes": 697,
+      "sample": "jd/plugins/hoster/ARDMediathek.java:312:13",
+      "sites": 2573
+    },
+    "owner:org.jdownloader.plugins.controller.PluginClassLoader": {
+      "classes": 3,
+      "sample": "jd/plugins/hoster/DirectHTTP.java:787:71",
+      "sites": 7
+    }
+  },
+  "nodes": 2114,
+  "registration": {
+    "absent": [
+      "jd.plugins.hoster.DailyMotionCom",
+      "jd.plugins.hoster.UpdateRequiredHostPlugin"
+    ],
+    "by_kind": {
+      "DecrypterPlugin": 1061,
+      "HostPlugin": 3544
+    },
+    "classes": 1780,
+    "declaration": {
+      "dynamic": 1102,
+      "literal": 680
+    },
+    "domains": 8405,
+    "empty_patterns": 162,
+    "labels": 8447,
+    "names": 4058,
+    "total": 4605,
+    "unique_class_name": 4600,
+    "unique_entries": 4602
+  },
+  "scanned": 1798,
+  "sha256": {
+    "candidates.tsv": "b3eae3b9e5452d3a52e5bfdf2793dfe1c7f7107335c072329b303014e104d02f",
+    "edges.tsv": "52d1c7e8e8dd6f1b79d924e48344e66e317910f96cfd616d6eaa62e94f6ef6fa",
+    "errors.tsv": "7e68aeb9341d120ef22d73f52878bbe3e006f397558ed0fd564b789ce1ee2982",
+    "graph-nodes.json": "dc3b7c571274e8d78b7f0d7c4ed924990453a00f5a4f5412056e5748a120dc3d",
+    "inheritance.json": "972bfa13120cdda156df0f0576f9330deb151203185b595ce95fc2ec0bc86140",
+    "inventory.jsonl": "f13b933b1001128f712ca5fdcb97080fe5179cfc01433d0881e8f1afa8ffe194",
+    "metrics.json": "94e80b6f58c1da14fdd948a31f67fd7c2f94f19d6bee1bda3265542a717ee7ac",
+    "nodes.tsv": "94220121f7abcbf1b9a90c17002787f5ff33d824cf1f2ac2d5f7ffdf3c17903e",
+    "registry.tsv": "eae24e346e8483a739f05b428d852f972ef226f4d47e8ac5ff9a469c8b9a9d5c",
+    "reverse.json": "d85d21dd8ae8b706c6903c8443a1a25b32db58f1cfc54d1e5fc16fe45fe0bad4",
+    "rights.jsonl": "cfdff5f9db9a84c1bb970b7d34913efed07f2970e6ef137af00953c6281d1388"
+  }
+}

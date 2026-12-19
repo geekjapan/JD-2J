@@ -1,0 +1,2 @@
+* text=auto eol=lf
+docs/PROJECT_PLAN.md -text whitespace=-blank-at-eol
