@@ -165,14 +165,18 @@ func (c Check) program(input *url.URL) (ir.Program, string, error) {
 }
 
 func load(program ir.Program, runtime string) (api.Plugin, error) {
-	raw, err := program.Canonical()
-	if err != nil {
-		return nil, err
-	}
 	switch runtime {
 	case "dsl":
-		return dsl.LoadInspection(raw)
+		text, err := dsl.Encode(program)
+		if err != nil {
+			return nil, err
+		}
+		return dsl.LoadInspection(text)
 	case "wasm":
+		raw, err := program.Canonical()
+		if err != nil {
+			return nil, err
+		}
 		code, err := backend.Compile(raw)
 		if err != nil {
 			return nil, err

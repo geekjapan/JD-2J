@@ -70,6 +70,11 @@ func TestInspectionBoundaries(t *testing.T) {
 			deny(c, "", api.Invalid)
 		}
 		c.File.Object = "id"
+		c.File.Name = "a\ufffe\uffff.bin"
+		r, err = Run(t.Context(), c, runtime, "")
+		if err != nil || r.Result.Metadata == nil || r.Result.Metadata.Name != c.File.Name {
+			t.Fatalf("%s changed filename: %v %v", runtime, r.Result.Metadata, err)
+		}
 		c.File.Name = "aux.bin"
 		deny(c, "", api.Invalid)
 		c.File.Name = "file.bin"

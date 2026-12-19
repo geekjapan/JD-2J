@@ -60,16 +60,24 @@ def execute(binary, runtime, request):
         return dict(fault='not-started')
     except subprocess.TimeoutExpired as error:
         output, fault = error.stdout, 'runtime_timeout'
-    try:
-        result = lab.read_observation(output or b'', packaged=True)
-        if fault or not isinstance(result, dict):
-            return dict(fault=fault or 'runtime_invalid_output')
-        del result['transfer_allowed'], result['replay']
-        return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
-    except Rejected as error:
-        return dict(fault=error.reason)
-    except (KeyError, TypeError, ValueError, RecursionError):
+    if not output:
         return dict(fault=fault or 'runtime_invalid_output')
+    try:
+        result = lab.read_observation(output, packaged=True)
+    except (ValueError, RecursionError):
+        return dict(fault='runtime_unsafe_result')
+    if (
+        not isinstance(result, dict)
+        or result.pop('transfer_allowed', None) is not False
+        or result.pop('replay', None) is not True
+    ):
+        return dict(fault='runtime_unsafe_result')
+    if fault:
+        return dict(fault=fault)
+    try:
+        return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return dict(fault='runtime_invalid_output')
 
 
 def compare(inspector, base, oracles):

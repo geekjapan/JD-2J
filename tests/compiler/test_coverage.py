@@ -127,6 +127,13 @@ class Coverage(unittest.TestCase):
             proc([], 0, b'{"result":{"api":1,"api":2},"replay":false}'),
             proc([], 0, b'{"transfer_allowed":true,"transfer_allowed":false,"replay":true}'),
             subprocess.TimeoutExpired('sentinel', 15, output=b'{"replay":false}'),
+            subprocess.TimeoutExpired('sentinel', 15, output=b'{"transfer_allowed":true,'),
+            proc([], 1, b'{"replay":false,', b'sentinel'),
+            proc([], 0, b'{"result":{"plan":'),
+            proc([], 0, b'{"transfer_allowed":false,"replay":true}{"replay":false}'),
+            proc([], 0, b'{"transfer_allowed":false}'),
+            proc([], 0, b'null'),
+            proc([], 0, b'not JSON'),
         ):
             with (
                 self.subTest(unsafe=unsafe),
@@ -212,8 +219,8 @@ class Coverage(unittest.TestCase):
             proc([], 2, b'', b'sentinel'),
             proc([], 1, b'', b'different_requests\n'),
             proc([], 1, b'', b'different_cookie\n'),
-            proc([], 0, b'not JSON'),
-            proc([], 0, b'null'),
+            proc([], 0, b''),
+            proc([], 0, b'{"transfer_allowed":false,"replay":true,"result":null}'),
             proc([], 0, json.dumps(ok).encode()),
             proc([], 0, json.dumps(dict(ok, transfer_allowed=True)).encode()),
         ]
