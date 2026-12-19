@@ -80,6 +80,9 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	if err := current().Request(m, r); err != nil {
 		return empty, err
 	}
+	if r.Method == api.Authenticate || r.Method == api.RefreshSession {
+		return empty, api.Unsupported
+	}
 	if err := ctx.Err(); err != nil {
 		return empty, api.Public(err)
 	}

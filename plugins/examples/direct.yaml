@@ -1,0 +1,40 @@
+schema: "1.0"
+manifest:
+  schema: "1.0"
+  api: "1.0"
+  id: direct-example
+  version: "1.0.0"
+  kind: hoster
+  runtime: dsl
+  pattern: 'https://files\.example/item/[a-z0-9]+'
+  methods: [prepare_download]
+  permissions:
+    origins: ["https://files.example"]
+    features: [download]
+  limits:
+    millis: 1000
+    memory_bytes: 8388608
+    steps: 32
+    requests: 0
+    response_bytes: 0
+  source:
+    repository: local
+    revision: "1"
+    file: plugins/examples/recipe.md
+    sha256: c21c3b3f9200908babb086fb1abb46003097f43b92da94d40478a5ee5063d531
+    license: LicenseRef-Project
+    copyright: JD-2J contributors
+functions:
+  - method: prepare_download
+    body:
+      - at: {line: 3, column: 1}
+        op: download
+        type: void
+        args:
+          - at: {line: 3, column: 12}
+            op: input
+            type: string
+          - at: {line: 3, column: 64}
+            op: text
+            type: string
+            text: sample.bin

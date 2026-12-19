@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jd-2j.invalid/schemas/permissions/1.0.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "origins",
+    "features"
+  ],
+  "properties": {
+    "origins": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 320,
+        "pattern": "^https?://[^/?#*@\\s]+$"
+      },
+      "minItems": 0,
+      "maxItems": 32,
+      "uniqueItems": true
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "http",
+          "session",
+          "download",
+          "metadata",
+          "links",
+          "sleep",
+          "authenticate",
+          "charge",
+          "write",
+          "secret",
+          "log",
+          "temporary",
+          "random"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 16,
+      "uniqueItems": true
+    }
+  }
+}

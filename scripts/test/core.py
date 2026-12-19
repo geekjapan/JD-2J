@@ -17,7 +17,7 @@ def main():
     os.chdir(ROOT)
     os.environ.update(CGO_ENABLED='0', GOWORK='off', PYTHONUTF8='1')
     subprocess.run(['go', 'version'], check=True)
-    if subprocess.check_output(['gofmt', '-l', 'cmd', 'internal']):
+    if subprocess.check_output(['gofmt', '-l', '.']):
         raise ValueError('run gofmt on the native source')
     for cmd in [
         ['go', 'mod', 'download'],

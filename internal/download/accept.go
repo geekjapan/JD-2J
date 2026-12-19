@@ -41,6 +41,7 @@ type Receipt struct {
 }
 
 var ticketFormat = regexp.MustCompile(`^[a-f0-9]{32}$`)
+var reference = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,96}$`)
 var currency = regexp.MustCompile(`^[A-Z]{3}$`)
 
 // A missing grant on restart must never turn a plugin plan into a direct transfer.
@@ -74,7 +75,7 @@ func (e *Engine) check(principal string, x Intent) error {
 		return err
 	}
 	f := x.Effect
-	if !api.Identifier(f.Job) || !api.Identifier(f.Account) || strings.ContainsAny(f.Target, "?#") || !x.Manifest.Permissions.Allows(f.Target, f.Kind) {
+	if !reference.MatchString(f.Job) || !reference.MatchString(f.Account) || strings.ContainsAny(f.Target, "?#") || !x.Manifest.Permissions.Allows(f.Target, f.Kind) {
 		return api.Denied
 	}
 	if now.UnixMilli() >= f.ExpiresMS {

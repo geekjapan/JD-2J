@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jd-2j.invalid/schemas/plugin-manifest/1.0.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "api",
+    "id",
+    "version",
+    "kind",
+    "runtime",
+    "pattern",
+    "methods",
+    "permissions",
+    "limits",
+    "source"
+  ],
+  "properties": {
+    "schema": {
+      "const": "1.0"
+    },
+    "api": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+    },
+    "kind": {
+      "enum": [
+        "hoster",
+        "crawler",
+        "authentication",
+        "resolver",
+        "media",
+        "extractor",
+        "integration"
+      ]
+    },
+    "runtime": {
+      "enum": [
+        "dsl",
+        "wasm",
+        "legacy",
+        "sdk"
+      ]
+    },
+    "pattern": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "methods": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "match_url",
+          "normalize_url",
+          "resolve_link",
+          "crawl_links",
+          "fetch_metadata",
+          "authenticate",
+          "refresh_session",
+          "check_availability",
+          "prepare_download",
+          "handle_download_error",
+          "get_plugin_capabilities",
+          "get_rate_limit",
+          "get_account_status"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 13,
+      "uniqueItems": true
+    },
+    "permissions": {
+      "$ref": "https://jd-2j.invalid/schemas/permissions/1.0.json"
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "millis",
+        "memory_bytes",
+        "steps",
+        "requests",
+        "response_bytes"
+      ],
+      "properties": {
+        "millis": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "response_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777216
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "revision",
+        "file",
+        "sha256",
+        "license",
+        "copyright"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "copyright": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$"
+      },
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true
+    }
+  }
+}
