@@ -1,0 +1,38 @@
+{
+    "MyJDownloaderClient": {
+        "files": 165,
+        "git": "12ef3b4b628ce30d2660705254c18d46c818a491",
+        "ref": "refs/svn/ebf7c1c2-ba36-0410-9fe8-c592906822b4/f70f33f6eeccab30/54386",
+        "revision": 54386,
+        "sha256": "d86a6650f2e8923c239b5658a4e9bd52f663927a91df8aa050a9ef9c30e818f2",
+        "url": "svn://svn.jdownloader.org/jdownloader/MyJDownloaderClient",
+        "uuid": "ebf7c1c2-ba36-0410-9fe8-c592906822b4"
+    },
+    "browser": {
+        "files": 63,
+        "git": "aba05810743170b3ed5b3cf9933697b76cb64344",
+        "ref": "refs/svn/ebf7c1c2-ba36-0410-9fe8-c592906822b4/b8d4474a9dec3d48/54386",
+        "revision": 54386,
+        "sha256": "b470878b35e407b08781fba0b056638a430df899b29da06a4890ffb0767bff76",
+        "url": "svn://svn.jdownloader.org/jdownloader/browser",
+        "uuid": "ebf7c1c2-ba36-0410-9fe8-c592906822b4"
+    },
+    "trunk": {
+        "files": 7632,
+        "git": "5ce8d47ec4116de7936a80b8fb68f875864ccf0d",
+        "ref": "refs/svn/ebf7c1c2-ba36-0410-9fe8-c592906822b4/53489c453a9e14f8/54386",
+        "revision": 54386,
+        "sha256": "4b8476cee328bdfd682340c8148b769a4530337479f0c00dd5f0a737f151a066",
+        "url": "svn://svn.jdownloader.org/jdownloader/trunk",
+        "uuid": "ebf7c1c2-ba36-0410-9fe8-c592906822b4"
+    },
+    "utils": {
+        "files": 1990,
+        "git": "04ed7e5babfab883f94aeb17c2251014b75471bf",
+        "ref": "refs/svn/21714237-3853-44ef-a1f0-ef8f03a7d1fe/91a4f0a697a35486/4860",
+        "revision": 4860,
+        "sha256": "ece096ceb486027fd9d32af61f8af9e78f4cbb929a0bbdd876a2c68f0b37f8a1",
+        "url": "svn://svn.appwork.org/utils",
+        "uuid": "21714237-3853-44ef-a1f0-ef8f03a7d1fe"
+    }
+}
