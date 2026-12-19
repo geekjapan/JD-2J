@@ -202,7 +202,7 @@ func (t *transfer) reset(rep representation) error {
 	if t.size != nil && rep.Total >= 0 && *t.size != rep.Total {
 		return ErrIntegrity
 	}
-	tx, err := t.db.Begin()
+	tx, err := t.beginWrite()
 	if err != nil {
 		return ErrDisk
 	}

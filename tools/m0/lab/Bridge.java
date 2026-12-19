@@ -24,7 +24,7 @@ public final class Bridge {
     private static final String HOST = "jd.plugins.hoster.HightailCom";
     private static final String CRAWLER = "jd.plugins.decrypter.PinterestComShorturl";
 
-    private static Map<String, Object> run(String[] input, int port) throws Exception {
+    static Map<String, Object> run(String[] input, int port) throws Exception {
         var result = new HashMap<String, Object>();
         var loader = PluginClassLoader.getInstance().getChild();
         loader.setCreateDummyLibs(false);

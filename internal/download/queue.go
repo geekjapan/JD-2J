@@ -17,7 +17,8 @@ import (
 
 	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type Options struct {
@@ -131,7 +132,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 		path = "/" + path
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	db, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
+	db, err := sql.Open("sqlite", u.String()+"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, ErrDisk
 	}
@@ -254,6 +255,22 @@ func (e *Engine) change(query string, args ...any) error {
 	return nil
 }
 
+// Retry only acquiring the writer lock. Never replay a statement or a commit.
+func (e *Engine) beginWrite() (*sql.Tx, error) {
+	end := time.Now().Add(6 * time.Second)
+	for delay := 8 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
+		tx, err := e.db.Begin()
+		if err == nil {
+			return tx, nil
+		}
+		var cause *sqlite.Error
+		if !errors.As(err, &cause) || cause.Code()&255 != sqlite3.SQLITE_BUSY || time.Now().After(end) {
+			return nil, ErrDisk
+		}
+		time.Sleep(delay)
+	}
+}
+
 func (e *Engine) Control(id, action string) (Job, error) {
 	var expr string
 	switch action {
@@ -266,11 +283,26 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	default:
 		return Job{}, ErrState
 	}
-	if err := e.change("UPDATE jobs "+expr, id); err != nil {
+	tx, err := e.beginWrite()
+	if err != nil {
 		return Job{}, err
 	}
-	j, err := e.Get(id)
-	if err == nil && j.State == "cancelled" {
+	defer tx.Rollback()
+	r, err := tx.Exec("UPDATE jobs "+expr, id)
+	if err != nil {
+		return Job{}, ErrDisk
+	}
+	if n, err := r.RowsAffected(); err != nil || n != 1 {
+		return Job{}, ErrState
+	}
+	j, err := scan(tx.QueryRow(jobColumns+"WHERE id=?", id))
+	if err != nil {
+		return Job{}, err
+	}
+	if tx.Commit() != nil {
+		return Job{}, ErrDisk
+	}
+	if j.State == "cancelled" {
 		err = e.discard(id)
 	}
 	return j, err

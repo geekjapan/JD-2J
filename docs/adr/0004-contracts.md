@@ -14,3 +14,5 @@
 Core は資格情報を要さず再試行できる GET 計画だけを転送する。移行前の DB と実行ファイルを使うときの手順は [API の受付規則](../PLUGIN_API.md) に従う。容量上限やフィールドの追加は 0003 の変更手順で判断する。
 
 [固定版](../../go.mod) と [検査値](../../go.sum) を追跡する。YAML は [go-yaml v3](https://pkg.go.dev/go.yaml.in/yaml/v3@v3.0.6) の MIT および Apache-2.0 の表示、Protobuf は [Go 実装](https://pkg.go.dev/google.golang.org/protobuf@v1.36.12) の BSD-3-Clause を確認した。スキーマ検証器と protocompile は Apache-2.0 の試験用依存。追加の x/sync と x/text は BSD-3-Clause。ソースやバイナリを同梱する際は配布単位ごとに実際の依存と必要な表示を照合する。上流プラグインの配布判断は別途 [0001](0001-provenance.md) に従う。
+
+Legacy の実験条件、IPC、外部作用の送信権は [ADR 0005](0005-legacy.md) を参照。
