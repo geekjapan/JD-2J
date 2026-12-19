@@ -336,11 +336,22 @@ def experiment(cache, rows, folder, runtime='dsl'):
                 try:
                     reports.append(lower(cache, folder, owner, rights, compiler, runtime))
                 except Rejected as error:
+                    if error.reason in {
+                        'tree_mismatch',
+                        'source_mismatch',
+                        'manifest_mismatch',
+                        'invalid_tree',
+                        'nondeterministic',
+                    }:
+                        raise
                     if error.reason == 'backend_failure':
                         continue
                     rejected[ENTRIES[owner][0]] = str(error)
             failures, negative = compare(folder, observer, rejected, runtime)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except ValueError:
+        # A failed input, image or oracle pin is not a translation result.
+        raise Rejected('experiment_integrity') from None
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         if not folder.exists():
             folder.mkdir(mode=0o700)
         if not folder.is_dir() or folder.is_symlink():

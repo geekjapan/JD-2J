@@ -171,9 +171,13 @@ def evaluate(runtime, folder, records):
         attempts = read(folder / 'attempts.json')
         if not isinstance(attempts, dict) or attempts.keys() - cases.keys():
             raise Rejected('unexpected_attempt')
-    elif any(
-        errors.get(name) != ['unsupported' if case['job'] in rejected else 'not-run']
-        for name, case in cases.items()
+    elif (
+        not rejected
+        or rejected != lab.failure(folder)
+        or any(
+            errors.get(name) != ['unsupported' if case['job'] in rejected else 'not-run']
+            for name, case in cases.items()
+        )
     ):
         raise Rejected('missing_observations')
     for owner, (job, _) in lab.ENTRIES.items():

@@ -73,6 +73,36 @@ class Batch(unittest.TestCase):
             with self.assertRaises(Rejected):
                 batch.inventory(items, ledger, pin, total)
 
+    def test_untrusted_experiment_aborts(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for message in ('changed build inputs', 'changed runtime', 'changed image'):
+                with (
+                    patch.object(lab, 'launch', side_effect=ValueError(message)),
+                    self.assertRaisesRegex(Rejected, '^experiment_integrity$'),
+                ):
+                    lab.experiment(root, {}, root / 'out')
+                self.assertFalse((root / 'out').exists())
+
+            for reason in ('tree_mismatch', 'source_mismatch', 'manifest_mismatch', 'nondeterministic'):
+                with (
+                    patch.object(lab, 'launch'),
+                    patch.object(lab, 'build', return_value=(None, None)),
+                    patch.object(lab, 'lower', side_effect=Rejected(reason)),
+                    self.assertRaisesRegex(Rejected, '^experiment_integrity$'),
+                ):
+                    lab.experiment(root, {next(iter(lab.ENTRIES)): {}}, root / 'out')
+                self.assertFalse((root / 'out').exists())
+
+            with (
+                redirect_stdout(StringIO()),
+                patch.object(lab, 'launch', side_effect=FileNotFoundError()),
+                self.assertRaisesRegex(Rejected, 'incomplete_comparison'),
+            ):
+                lab.experiment(root, {}, root / 'out')
+            with self.assertRaisesRegex(Rejected, 'missing_observations'):
+                batch.evaluate('dsl', root / 'out', batch.inventory(*inventory()))
+
     def test_failed_comparison_registry(self):
         rows = batch.inventory(*inventory())
         with TemporaryDirectory() as temp:

@@ -49,6 +49,7 @@ type playback struct {
 	waited   int64
 	elapsed  int64
 	deadline time.Time
+	callers  map[time.Time]int64
 	guard    sync.Mutex
 }
 
@@ -62,17 +63,41 @@ func (h *playback) expired() bool {
 	return time.Until(h.deadline) <= time.Duration(h.elapsed)*time.Millisecond
 }
 
+// A shorter absolute deadline starts its virtual budget on first use, even across split waits.
+func (h *playback) callerExpired(ctx context.Context, ms int64) bool {
+	limit, ok := ctx.Deadline()
+	if !ok || !limit.Before(h.deadline) {
+		return false
+	}
+	if h.callers == nil {
+		h.callers = make(map[time.Time]int64)
+	}
+	start, seen := h.callers[limit]
+	if !seen {
+		if len(h.callers) >= 64 {
+			return true
+		}
+		start = h.elapsed
+		h.callers[limit] = start
+	}
+	if start < 0 || time.Until(limit) <= time.Duration(h.elapsed-start+ms)*time.Millisecond {
+		h.callers[limit] = -1
+		return true
+	}
+	return false
+}
+
 func (h *playback) Sleep(ctx context.Context, ms int64) error {
 	h.guard.Lock()
 	defer h.guard.Unlock()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if h.expired() || h.callerExpired(ctx, ms) {
+		return api.Limit
+	}
 	if ms == 0 {
 		return nil
-	}
-	if limit, ok := ctx.Deadline(); ok && limit.Before(h.deadline) && time.Until(limit) <= time.Duration(ms)*time.Millisecond {
-		return api.Limit
 	}
 	i := len(h.events)
 	if i >= len(h.script.Steps) || ms < 0 || ms > h.script.Steps[i].WaitMS-h.waited {
@@ -93,7 +118,7 @@ func (h *playback) Fetch(ctx context.Context, f api.Fetch) (api.Response, error)
 		return api.Response{}, api.Unavailable
 	}
 	defer h.guard.Unlock()
-	if h.expired() {
+	if h.expired() || h.callerExpired(ctx, 0) {
 		return api.Response{}, api.Limit
 	}
 	return h.host.Fetch(ctx, f)

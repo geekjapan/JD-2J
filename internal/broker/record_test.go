@@ -198,23 +198,53 @@ func TestReplayBudget(t *testing.T) {
 	}
 }
 
-type childDeadline struct{ sequence }
+type childDeadline struct {
+	sequence
+	delays []int64
+}
 
-func (childDeadline) Invoke(ctx context.Context, _ api.Request, h api.Host) (api.Result, error) {
-	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+func (p childDeadline) Invoke(ctx context.Context, _ api.Request, h api.Host) (api.Result, error) {
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	return api.Result{}, h.Sleep(short, 3000)
+	for _, ms := range p.delays {
+		if err := h.Sleep(short, ms); err != nil {
+			return api.Result{}, err
+		}
+	}
+	return api.Result{}, api.Invalid
 }
 
 func TestCallerBudget(t *testing.T) {
-	p := childDeadline{}
 	r := api.Request{API: api.Version, Method: api.CrawlLinks, URL: fixtureOrigin + "/item/1"}
 	script := Replay{Clock: fixtureEpoch, Steps: []Exchange{{URL: r.URL, WaitMS: 3000, Code: 200}}}
-	if _, err := Execute(t.Context(), p, r, grant(p.Manifest())); err != api.Limit {
-		t.Fatal("live sleep outlived its caller", err)
+	for _, delays := range [][]int64{{3000}, {70, 70}} {
+		p := childDeadline{delays: delays}
+		if _, err := Execute(t.Context(), p, r, grant(p.Manifest())); err != api.Limit {
+			t.Fatal("live sleep outlived its caller", err)
+		}
+		if _, err := Inspect(t.Context(), p, r, observation.Input{}, script); err != api.Limit {
+			t.Fatal("virtual sleep outlived its caller", err)
+		}
 	}
-	if _, err := Inspect(t.Context(), p, r, observation.Input{}, script); err != api.Limit {
-		t.Fatal("virtual sleep outlived its caller", err)
+	h := &playback{deadline: time.Now().Add(time.Minute), script: script}
+	first, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := h.Sleep(first, 700); err != nil {
+		t.Fatal(err)
+	}
+	second, stop := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer stop()
+	if err := h.Sleep(second, 950); err != nil {
+		t.Fatal("new caller was debited prior delay", err)
+	}
+	if _, err := h.Fetch(first, api.Fetch{}); err != api.Limit {
+		t.Fatal("intervening wait ignored", err)
+	}
+	if err := h.Sleep(second, 800); err != api.Limit || h.NowMS() != fixtureEpoch+1650 {
+		t.Fatal("split deadline or clock", err)
+	}
+	if err := h.Sleep(second, 0); err != api.Limit {
+		t.Fatal("expired caller accepted", err)
 	}
 }
 
