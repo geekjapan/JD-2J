@@ -104,6 +104,53 @@ func TestReadFailureKeepsCheckpoint(t *testing.T) {
 	assertFile(t, dir, j.Name, payload)
 }
 
+func TestMissingStageRecovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{Jobs: 1})
+	j := add(t, e, Spec{URL: srv.URL, Name: "lost"})
+	e.fault = func(phase string) error {
+		if phase == "before-link" {
+			return ErrDisk
+		}
+		return nil
+	}
+	if !errors.Is(e.Run(t.Context(), j.ID), ErrDisk) {
+		t.Fatal("missing storage error")
+	}
+	state(t, e, j.ID, "publishing")
+	if err := e.root.Remove(stageName(j.ID)); err != nil {
+		t.Fatal(err)
+	}
+	e.fault = nil
+	other := add(t, e, Spec{URL: srv.URL, Name: "next"})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func(context.Context) error { return nil }, nil) }()
+	for {
+		select {
+		case err := <-done:
+			t.Fatal("a missing stage blocked unrelated work", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		job, err := e.Get(other.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.State == "complete" {
+			break
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	state(t, e, j.ID, "failed")
+	assertFile(t, dir, other.Name, []byte("ok"))
+}
+
 func TestLateStorageFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")

@@ -62,6 +62,7 @@ func safe(job download.Job) download.Job {
 
 func (s *Server) jobs() ([]download.Job, error) {
 	jobs, err := s.db.List()
+	s.reportStorage(err)
 	for i, j := range jobs {
 		jobs[i] = safe(j)
 	}
@@ -149,6 +150,7 @@ func (s *Server) action(r *http.Request, actor string, raw []byte) (int, any) {
 			return 400, nil
 		}
 		job, err := s.db.Control(input.ID, input.Action)
+		s.reportStorage(err)
 		if errors.Is(err, download.ErrState) {
 			return 409, nil
 		}

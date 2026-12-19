@@ -201,6 +201,76 @@ func TestDaemonReportsWorkerFailure(t *testing.T) {
 	}
 }
 
+func TestDaemonReportsSettingsFailure(t *testing.T) {
+	dir := privateDir(t)
+	queue, err := download.Open(dir, download.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.ConsoleSettings(); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, ".jd2j", "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("CREATE TRIGGER full BEFORE INSERT ON console BEGIN SELECT RAISE(ABORT,'storage'); END")
+	if db.Close() != nil || err != nil {
+		t.Fatal("setup failure", err)
+	}
+	input, commands := io.Pipe()
+	output, console := io.Pipe()
+	defer commands.Close()
+	defer output.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, []string{"-dir", dir}, input, console, nil, "")
+		console.Close()
+		input.Close()
+	}()
+	reader := bufio.NewReader(output)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := strings.TrimSpace(line)
+	post := func(path, token, body string, status int) []byte {
+		req := request(origin, token, path, body).WithContext(ctx)
+		req.URL.Scheme = "http"
+		req.URL.Host = req.Host
+		req.RequestURI = ""
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != status {
+			t.Fatal("unexpected response", resp.StatusCode, err)
+		}
+		return data
+	}
+	var pair Pair
+	if json.Unmarshal(post("pair", "", "{}", 201), &pair) != nil {
+		t.Fatal("pairing")
+	}
+	if _, err := io.WriteString(commands, "grant "+pair.Code+" admin\n"); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := reader.ReadString('\n'); err != nil || line != "ok\n" {
+		t.Fatal("grant failed")
+	}
+	post("settings", pair.Token, `{"parts":1,"priority":2,"notify":true}`, 503)
+	if err := <-done; !errors.Is(err, download.ErrDisk) {
+		t.Fatal("lost settings error", err)
+	}
+}
+
 func TestWorkerCancellationBlocksAdmission(t *testing.T) {
 	s := testServer(t, local)
 	admin := pair(t, s, "admin")

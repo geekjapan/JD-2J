@@ -284,6 +284,25 @@ func stream(t *testing.T, ts *httptest.Server, token string) (*bufio.Reader, fun
 	return scan, frame, func() { res.Body.Close() }
 }
 
+func TestInitialEventFailure(t *testing.T) {
+	ts := httptest.NewUnstartedServer(nil)
+	s := testServer(t, "http://"+ts.Listener.Addr().String())
+	ts.Config.Handler = s
+	ts.Start()
+	defer ts.Close()
+	p := pair(t, s, "admin")
+	scan, frame, closeStream := stream(t, ts, p.Token)
+	defer closeStream()
+	frame()
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scan.ReadByte(); err != io.EOF {
+		t.Fatal("broken stream must end without a second response")
+	}
+	call(t, s, p.Token, "events", "", 503)
+}
+
 func TestEventStreamAndRevocation(t *testing.T) {
 	hold := make(chan struct{})
 	release := sync.OnceFunc(func() { close(hold) })

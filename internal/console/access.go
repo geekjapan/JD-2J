@@ -53,18 +53,25 @@ type session struct {
 type digest = [sha256.Size]byte
 
 type Server struct {
-	db       *download.Engine
-	policy   network.Policy
-	origin   string
-	assets   http.Handler
-	stopping <-chan struct{}
-	mu       sync.Mutex
+	db            *download.Engine
+	policy        network.Policy
+	origin        string
+	assets        http.Handler
+	stopping      <-chan struct{}
+	onDiskFailure func()
+	mu            sync.Mutex
 	config
 	live     atomic.Pointer[catalog]
 	sessions map[digest]session
 	log      []Entry
 	guest    rateWindow
 	streams  chan struct{}
+}
+
+func (s *Server) reportStorage(err error) {
+	if s.onDiskFailure != nil && errors.Is(err, download.ErrDisk) {
+		s.onDiskFailure()
+	}
 }
 
 func (s *Server) stopped() bool {
@@ -152,7 +159,11 @@ func (s *Server) save(c config) int {
 		return 400
 	}
 	data, err := json.Marshal(c)
-	if err != nil || s.db.SaveConsoleSettings(data) != nil {
+	if err != nil {
+		return 503
+	}
+	if err := s.db.SaveConsoleSettings(data); err != nil {
+		s.reportStorage(err)
 		return 503
 	}
 	s.config = c

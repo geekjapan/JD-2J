@@ -103,6 +103,9 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		}
 		return f, nil
 	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrIntegrity
+	}
 	if err != nil {
 		return nil, ErrDisk
 	}
@@ -117,6 +120,9 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		flags = os.O_RDWR
 	}
 	f, err := s.root.OpenFile(path, flags, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrIntegrity
+	}
 	if err != nil {
 		return nil, ErrDisk
 	}
@@ -209,6 +215,9 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 	// Pin the open, verified inode under the worker's private name before exposing it.
 	pin := stageName(id) + ".verified"
 	err = s.root.Link(stageName(id), pin)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ErrIntegrity
+	}
 	if err != nil && !errors.Is(err, fs.ErrExist) {
 		return ErrDisk
 	}

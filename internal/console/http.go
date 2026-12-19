@@ -164,11 +164,21 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, key digest) {
 		snapshot := s.config.display(s.role(record.actor))
 		s.mu.Unlock()
 		if err != nil || !valid || record.actor == "" {
+			if last == nil {
+				if err != nil {
+					send(w, http.StatusServiceUnavailable, nil)
+				} else {
+					send(w, http.StatusUnauthorized, nil)
+				}
+			}
 			return
 		}
 		snapshot["jobs"] = jobs
 		data, err := json.Marshal(snapshot)
 		if err != nil {
+			if last == nil {
+				send(w, http.StatusInternalServerError, nil)
+			}
 			return
 		}
 		if !bytes.Equal(data, last) || time.Since(sent) >= 5*time.Second {

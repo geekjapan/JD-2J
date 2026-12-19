@@ -228,6 +228,7 @@ func (s *Server) enqueue(r *http.Request, actor string, raw []byte) (int, any) {
 		plan.Size = input.Size
 		job, err = s.db.AddPlan(principal, download.Intent{Manifest: m, Plan: plan}, input.Priority)
 	}
+	s.reportStorage(err)
 	if errors.Is(err, download.ErrCollision) || errors.Is(err, download.ErrName) {
 		return 409, nil
 	}

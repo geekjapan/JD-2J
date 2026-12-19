@@ -11,13 +11,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/download"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
-func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, assets http.Handler, fixture string) error {
+func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, assets http.Handler, fixture string) (result error) {
 	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("dir", ".", "private download directory")
@@ -65,7 +66,11 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 	if err != nil {
 		return errors.New("cannot open private queue")
 	}
-	defer db.Close()
+	defer func() {
+		if db.Close() != nil {
+			result = errors.Join(result, download.ErrDisk)
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	server := &http.Server{
@@ -73,6 +78,7 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0),
 	}
 	served := make(chan error, 1)
+	var diskFailure atomic.Bool
 	start := func(worker context.Context) error {
 		var err error
 		handler, err = New(db, origin, fixture, assets)
@@ -80,6 +86,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 			return err
 		}
 		handler.stopping = worker.Done()
+		handler.onDiskFailure = func() {
+			diskFailure.Store(true)
+			cancel()
+		}
 		server.BaseContext = func(net.Listener) context.Context { return worker }
 		server.Handler = handler
 		if _, err := fmt.Fprintln(out, origin); err != nil {
@@ -117,6 +127,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		}
 	}
 	err = db.Watch(ctx, start, stop)
+	if diskFailure.Load() {
+		return errors.Join(download.ErrDisk, shutdownErr)
+	}
 	if errors.Is(err, download.ErrDisk) {
 		return errors.Join(err, shutdownErr)
 	}
