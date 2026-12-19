@@ -37,3 +37,5 @@ gitleaks dir --redact=100 --no-banner .
 [GitHub Actions](.github/workflows/m0.yml) は公開リポジトリの main 宛て PR と main 更新を対象に、標準の Linux、macOS、Windows ランナーで共通入口を実行する。Action はコミット単位で固定する。権限は contents の読取りのみ。checkout の認証を保持せず、上流の取得、付属物のアップロード、署名、配布を行わない。
 
 [固定版の実験手順](docs/verification/M0-LAB.md) は通常テストと別に扱う。隔離と権利審査が済んだローカル環境だけで行い、提出時は全コミットの由来と差分を確認する。
+
+[Legacy の検証手順](docs/LEGACY.md) は通常の自作 Java 試験と非公開の隔離実験に分かれる。前者は上記の2コマンドに含まれる。

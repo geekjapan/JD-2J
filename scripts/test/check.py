@@ -16,6 +16,8 @@ def main():
         [sys.executable, '--version'],
         [sys.executable, '-m', 'compileall', '-q', 'tools', 'tests', 'scripts'],
         [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests/m0', '-v'],
+        [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests/legacy', '-v'],
+        [sys.executable, 'scripts/test/legacy.py'],
     ):
         subprocess.run(call, check=True)
     if subprocess.check_output(['gofmt', '-l', '.'], cwd=GO):
