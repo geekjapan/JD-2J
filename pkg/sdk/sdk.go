@@ -45,6 +45,9 @@ func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFu
 
 func (h *scoped) NowMS() int64 { return h.host.NowMS() }
 func (h *scoped) Sleep(ctx context.Context, millis int64) error {
+	if h.invocation.Err() != nil {
+		return api.Public(h.invocation.Err())
+	}
 	if h.grant().Check(h.m) != nil || !slices.Contains(h.m.Permissions.Features, "sleep") {
 		return api.Denied
 	}
@@ -60,6 +63,9 @@ func (h *scoped) Sleep(ctx context.Context, millis int64) error {
 }
 
 func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
+	if h.invocation.Err() != nil {
+		return api.Response{}, api.Public(h.invocation.Err())
+	}
 	p := h.m.Permissions
 	if h.grant().Check(h.m) != nil || !p.Allows(r.URL, "http") || r.Session && !slices.Contains(p.Features, "session") {
 		return api.Response{}, api.Denied
@@ -108,7 +114,9 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(m.Limits.Millis)*time.Millisecond)
 	defer cancel()
-	out, err := p.Invoke(ctx, r, &scoped{invocation: ctx, host: host, grant: current, m: m})
+	invocation, finish := context.WithCancel(ctx)
+	out, err := p.Invoke(invocation, r, &scoped{invocation: invocation, host: host, grant: current, m: m})
+	finish()
 	if err != nil {
 		return empty, api.Public(err)
 	}

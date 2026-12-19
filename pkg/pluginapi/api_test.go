@@ -93,6 +93,11 @@ func TestExactPattern(t *testing.T) {
 	if err := g.Request(m, r); err != nil {
 		t.Fatal(err)
 	}
+	m.Pattern = `\Q` + r.URL
+	g.Pinned = m.Digest()
+	if err := g.Request(m, r); err != nil {
+		t.Fatal(err)
+	}
 	r.URL += "z"
 	if err := g.Request(m, r); err != api.Denied {
 		t.Fatal(err)

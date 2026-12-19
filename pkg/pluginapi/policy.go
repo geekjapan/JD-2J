@@ -97,11 +97,12 @@ func (g Grant) Request(m Manifest, r Request) error {
 	if !m.Permissions.Allows(r.URL, "") {
 		return Denied
 	}
-	re, err := regexp.Compile(`\A(?:` + m.Pattern + `)\z`)
+	re, err := regexp.Compile(m.Pattern)
 	if err != nil {
 		return Invalid
 	}
-	if !re.MatchString(r.URL) {
+	re.Longest()
+	if match := re.FindStringIndex(r.URL); len(match) != 2 || match[0] != 0 || match[1] != len(r.URL) {
 		return Denied
 	}
 	if (r.AccountRef != "" || r.Method == Authenticate || r.Method == RefreshSession) && (!slices.Contains(m.Permissions.Features, "authenticate") || !Identifier(r.AccountRef) || r.OperationID == "") {

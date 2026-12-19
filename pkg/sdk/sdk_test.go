@@ -111,13 +111,23 @@ func TestHostLifetime(t *testing.T) {
 	p := &retained{Hoster: examples.Hoster{Origin: origin}}
 	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
 	c := &clock{}
-	if _, err := sdk.Execute(t.Context(), p, r, c, grant(p.Manifest())); err != nil {
+	checked := false
+	current := func() api.Grant {
+		if c.calls == 1 && !checked {
+			checked = true
+			if err := p.host.Sleep(context.Background(), 1); err != api.Cancelled {
+				t.Fatal("retained privilege during result checks", err)
+			}
+		}
+		return grant(p.Manifest())()
+	}
+	if _, err := sdk.Execute(t.Context(), p, r, c, current); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.host.Fetch(context.Background(), api.Fetch{Method: "GET", URL: r.URL}); err != api.Cancelled {
 		t.Fatal(err)
 	}
-	if err := p.host.Sleep(context.Background(), 1); err != api.Cancelled || c.calls != 1 {
+	if err := p.host.Sleep(context.Background(), 1); err != api.Cancelled || c.calls != 1 || !checked {
 		t.Fatal(err, c.calls)
 	}
 }
