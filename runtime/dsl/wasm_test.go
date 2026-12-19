@@ -5,6 +5,7 @@ import (
 	"context"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/geekjapan/JD-2J/pkg/sdk"
 	"github.com/geekjapan/JD-2J/runtime/dsl"
 	"github.com/geekjapan/JD-2J/runtime/wasm"
+	guest "github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 )
 
 func image(t *testing.T, p ir.Program) []byte {
@@ -63,25 +66,41 @@ func TestWASMGenerated(t *testing.T) {
 			for i := range 5 {
 				batch := 1
 				if status == 200 && name == "session" {
-					batch = 20
+					batch = 100
 				}
-				start := time.Now()
+				var start time.Time
+				var ready time.Duration
+				entries := 0
+				ctx := t.Context()
+				if batch > 1 {
+					ctx = experimental.WithFunctionListenerFactory(ctx, experimental.FunctionListenerFactoryFunc(func(def guest.FunctionDefinition) experimental.FunctionListener {
+						if !slices.Contains(def.ExportNames(), string(api.CrawlLinks)) {
+							return nil
+						}
+						return experimental.FunctionListenerFunc(func(context.Context, guest.Module, guest.FunctionDefinition, []uint64, experimental.StackIterator) {
+							ready += time.Since(start)
+							entries++
+						})
+					}))
+				}
+				total := time.Now()
 				for range batch {
+					start = time.Now()
 					plugin, err := wasm.Load(code)
 					if err != nil {
 						t.Fatal(err)
 					}
-					actual, err := run(t.Context(), plugin, h)
+					actual, err := run(ctx, plugin, h)
 					if err != want || !reflect.DeepEqual(expected, actual) {
 						t.Fatalf("%s %d: %v %#v, want %v %#v", name, status, err, actual, want, expected)
 					}
 				}
 				if batch > 1 {
-					elapsed := time.Since(start)
-					if elapsed <= 0 {
-						t.Fatal("clock resolution")
+					elapsed := time.Since(total)
+					if entries != batch || ready <= 0 || ready > elapsed {
+						t.Fatal("invalid startup clock or guest entry count", entries, ready, elapsed)
 					}
-					t.Logf("wasm-init trial=%d us=%d bytes=%d batch=%d total_ns=%d", i+1, elapsed.Microseconds()/int64(batch), len(code), batch, elapsed.Nanoseconds())
+					t.Logf("wasm-init trial=%d us=%d bytes=%d batch=%d ready_ns=%d total_ns=%d", i+1, ready.Microseconds()/int64(batch), len(code), entries, ready.Nanoseconds(), elapsed.Nanoseconds())
 				}
 			}
 		}

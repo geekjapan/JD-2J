@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -47,6 +48,10 @@ func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFu
 
 // A caller deadline can reach the merged context before its parent timer fires.
 func hostError(ctx context.Context, err error) error {
+	var fault api.Fault
+	if err != nil && (errors.As(err, &fault) || !errors.Is(err, context.Canceled)) {
+		return api.Public(err)
+	}
 	if ctx.Err() != nil {
 		if context.Cause(ctx) == context.DeadlineExceeded {
 			return api.Limit
