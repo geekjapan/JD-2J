@@ -6,9 +6,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
-from zipfile import ZipFile, ZipInfo
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -23,7 +24,10 @@ from tools.distribution import (
     draft,
     encoded,
     package,
-    records,
+    inspect_binaries,
+    write_zip,
+    DESKTOP_TAGS,
+    BASE,
     verify_records,
 )
 from tools.m0.mirror import files
@@ -52,44 +56,71 @@ def sign(receipts):
 
 def rehearsal(folder, verifier, head):
     folder.mkdir()
+    source = folder.parent / 'sample'
+    source.mkdir()
+    for name in ('go.mod', 'go.sum'):
+        shutil.copyfile(ROOT / name, source / name)
+    for path in PROGRAMS.values():
+        package_dir = source / path
+        package_dir.mkdir(parents=True)
+        (package_dir / 'main.go').write_text(
+            'package main\nimport _ "golang.org/x/net/html/atom"\nimport _ "github.com/dustin/go-humanize"\nfunc main() {}\n',
+            encoding='utf-8',
+        )
+    # Cross-built, inert fixtures exercise real executable headers without publishing the application.
+    samples_by_os = {}
+    for platform in ('darwin', 'linux', 'windows'):
+        binaries = {}
+        suffix = '.exe' if platform == 'windows' else ''
+        for key, path in PROGRAMS.items():
+            exe = source / (platform + '-' + key + suffix)
+            desktop = key == 'desktop'
+            tags = DESKTOP_TAGS + (',gtk3' if platform == 'linux' else '')
+            env = dict(
+                os.environ, GOOS=platform, GOARCH='amd64', CGO_ENABLED='1' if desktop and not suffix else '0'
+            )
+            subprocess.run(
+                [*BASE, *(['-tags', tags] if desktop else []), '-o', exe, './' + path],
+                cwd=source,
+                env=env,
+                check=True,
+                timeout=240,
+            )
+            binaries[key] = exe
+        data, arch = inspect_binaries(binaries, head, platform)
+        require(arch == 'amd64', 'wrong architecture')
+        samples_by_os[platform] = data
 
     def samples(other, notice='JD-2J contributors. Synthetic data only.', omit=None):
         checks = []
-        for platform in ('darwin', 'windows', 'linux'):
+        for platform, mock in samples_by_os.items():
             item = folder / f'jd2j-{platform}-amd64.zip'
-            source = other if platform == 'windows' else head
-            suffix = '.exe' if platform == 'windows' else ''
-            names = sorted(Path(p).name + suffix for p in PROGRAMS.values())
-            body = b'no program, synthetic local check'
-            digest = sha256(body).hexdigest()
-            mock = records(
-                source,
-                dict.fromkeys(names, digest),
-                'go1.26.12',
-                {('test.example/sample', 'v1.0.0'): 'h1:' + b64encode(sha256(body).digest()).decode()},
-                platform,
-                'amd64',
-            )
             bom = json.loads(mock['sbom.json'])
             proof = json.loads(mock['provenance.json'])
             meta = proof['predicate']['buildDefinition']
+            if platform == 'windows':
+                meta['resolvedDependencies'][0]['digest']['gitCommit'] = other
             if omit in ('framework', 'library'):
-                bom['components'] = [c for c in bom['components'] if c['type'] != omit]
+                rows = bom['components']
+                rows.remove(next(c for c in rows if c['type'] == omit))
+                if omit == 'library':
+                    require(any(c['type'] == omit for c in rows), 'expected two linked modules')
             elif omit == 'runDetails':
                 del proof['predicate'][omit]
             elif omit == 'buildType':
                 del meta[omit]
-            with ZipFile(item, 'w') as z:
-                entries = {
-                    'NOTICE.txt': notice.encode(),
-                    'provenance.json': encoded(proof),
-                    'sbom.json': encoded(bom),
-                }
-                for name, data in (entries | dict.fromkeys(names, body)).items():
-                    entry = ZipInfo(name)
-                    entry.create_system = 3
-                    entry.external_attr = (0o100755 if name in names else 0o100644) << 16
-                    z.writestr(entry, data)
+            entries = mock | {
+                'NOTICE.txt': notice.encode(),
+                'sbom.json': encoded(bom),
+                'provenance.json': encoded(proof),
+            }
+            if platform == 'darwin' and omit in ('platform', 'program'):
+                entries['jd2j'] = samples_by_os['linux']['jd2j'] if omit == 'platform' else b'not a Go binary'
+                digest = sha256(entries['jd2j']).hexdigest()
+                next(c for c in bom['components'] if c['name'] == 'jd2j')['hashes'][0]['content'] = digest
+                next(c for c in proof['subject'] if c['name'] == 'jd2j')['digest']['sha256'] = digest
+                entries.update({'sbom.json': encoded(bom), 'provenance.json': encoded(proof)})
+            write_zip(item, entries, mode='w')
             receipt = item.with_name(item.name + '.sha256')
             receipt.write_bytes((sha256(item.read_bytes()).hexdigest() + '  ' + item.name + '\n').encode())
             checks.append(receipt)
@@ -120,7 +151,7 @@ def rehearsal(folder, verifier, head):
     rejects(mixed, review(mixed))
     restricted = samples(head, NOTICE)
     rejects(restricted, review(restricted))
-    for field in ['framework', 'library', 'runDetails', 'buildType']:
+    for field in ['framework', 'library', 'runDetails', 'buildType', 'platform', 'program']:
         incomplete = samples(head, omit=field)
         rejects(incomplete, review(incomplete))
     key = samples(head)
@@ -153,7 +184,7 @@ def unpack(root, archive, head):
             sorted(z.namelist()) == sorted(executables | {'sbom.json', 'provenance.json', 'NOTICE.txt'}),
             'unknown archive member',
         )
-        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], executables)
+        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
         provenance = json.loads(z.read('provenance.json'))
         predicate = provenance['predicate']['buildDefinition']
         require(predicate['resolvedDependencies'][0]['digest']['gitCommit'] == head, 'wrong source commit')

@@ -26,12 +26,12 @@ public final class {name} {parent} {{
 }}"""
 
 
-def fixture(root, version):
+def fixture(root, version, parent_version=None):
     root.mkdir()
     rows = {
-        'jd.plugins.Parent': f'package jd.plugins; public class Parent {{ public static final int V = {version}; }}',
+        'jd.plugins.Parent': f'package jd.plugins; public class Parent {{ public static final int V = {parent_version or version}; }}',
         'jd.plugins.Middle': 'package jd.plugins; public class Middle extends Parent {}',
-        MAPPER: mapper('Mapper', version),
+        MAPPER: mapper('Mapper', version, 'extends jd.plugins.Middle'),
         'jd.plugins.decrypter.Sibling': mapper('Sibling', 1, 'extends jd.plugins.Middle'),
         'jd.plugins.hoster.Pending': """package jd.plugins.hoster;
             import static jd.plugins.Parent.V;
@@ -61,10 +61,10 @@ def snapshot(root, revision, source):
     return Snapshot(source, copy, pin)
 
 
-def approved(root, tree, version, owner=MAPPER):
+def approved(root, tree, version, owner=MAPPER, parent_version=None):
     # Only this self-authored fixture is executed. The production collector never runs Java from a snapshot.
     classes = root / f'oracle-{version}-{owner}'
-    source = fixture(classes, version)
+    source = fixture(classes, version, parent_version)
     if tree_digest(files(source)) != tree:
         raise ValueError('oracle tree does not match the snapshot')
     oracle = classes / 'Oracle.java'
@@ -202,14 +202,16 @@ class Tracking(unittest.TestCase):
     def test_parent_alone(self):
         base = fixture(self.root / 'shared1', 1)
         old = snapshot(self.root, 30, base)
-        folder = shutil.copytree(base, self.root / 'shared2')
-        parent = folder / 'src/jd/plugins/Parent.java'
-        parent.write_text(parent.read_text().replace('V = 1', 'V = 2'), encoding='utf-8')
+        folder = fixture(self.root / 'shared2', 1, 2)
         new = snapshot(self.root, 31, folder)
-        report = compare(old, new, self.store)
+        target = self.root / 'parent-rebuild'
+        target.mkdir()
+        builder = Crawlers(target, {MAPPER: approved(target, new.pin['sha256'], 1, parent_version=2)})
+        report = synchronize(old, new, self.store, builder)
+        self.assertEqual(report['results'][MAPPER]['status'], 'tested')
         self.assertEqual(report['modified'], ['jd.plugins.Parent'])
         self.assertEqual(
-            list(report['rebuild']), ['jd.plugins.decrypter.Sibling', 'jd.plugins.hoster.Pending']
+            list(report['rebuild']), [MAPPER, 'jd.plugins.decrypter.Sibling', 'jd.plugins.hoster.Pending']
         )
 
     def test_static_import_switch(self):

@@ -95,9 +95,9 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 	if d.Sequence <= old.Sequence {
 		return api.Conflict
 	}
-	next := download.Installed{Sequence: d.Sequence, Highest: max(old.Highest, d.Revision), Signed: raw}
+	next := download.Installed{Sequence: d.Sequence, Highest: max(old.Highest, d.Revision, d.RollbackOf), Signed: raw}
 	if old.Sequence == 0 {
-		if d.Recovery {
+		if d.RollbackOf != 0 {
 			return api.Denied
 		}
 	} else {
@@ -106,12 +106,12 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 			return err
 		}
 		switch {
-		case d.Recovery:
-			if d.Digest != old.Previous || d.Revision >= current.Revision {
-				return api.Denied
-			}
 		case d.Digest == current.Digest:
 			next.Previous = old.Previous
+		case d.RollbackOf != 0:
+			if d.Digest != old.Previous || d.RollbackOf != current.Revision {
+				return api.Denied
+			}
 		case d.Revision <= old.Highest:
 			return api.Conflict
 		default:
@@ -121,10 +121,12 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 	if output, err := invoke(ctx, p, d.Input); err != nil || output != d.Expected {
 		return api.Denied
 	}
-	if !d.current(time.Now().Unix()) {
-		return api.Expired
-	}
-	return db.Activate(ctx, policy.slot(), old.Sequence, next)
+	return db.Activate(ctx, policy.slot(), old.Sequence, next, func() error {
+		if !d.current(time.Now().Unix()) {
+			return api.Expired
+		}
+		return nil
+	})
 }
 
 func (policy Policy) currentPlugin(ctx context.Context, db *download.Engine) (api.Plugin, []byte, error) {

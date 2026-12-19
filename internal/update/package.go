@@ -23,23 +23,23 @@ var commit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var id = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 
 type draft struct {
-	Plugin   string `json:"plugin"`
-	Runtime  string `json:"runtime"`
-	Sequence int64  `json:"sequence"`
-	Issued   int64  `json:"issued"`
-	Expires  int64  `json:"expires"`
-	Rollout  int    `json:"rollout"`
-	Recovery bool   `json:"recovery"`
-	Revision int    `json:"revision"`
-	Tree     string `json:"tree"`
-	Head     string `json:"head"`
-	Pull     int    `json:"pull"`
-	Review   string `json:"review"`
-	Digest   string `json:"digest"`
-	License  string `json:"license"`
-	Input    string `json:"input"`
-	Expected string `json:"expected"`
-	Payload  []byte `json:"payload"`
+	Plugin     string `json:"plugin"`
+	Runtime    string `json:"runtime"`
+	Sequence   int64  `json:"sequence"`
+	Issued     int64  `json:"issued"`
+	Expires    int64  `json:"expires"`
+	Rollout    int    `json:"rollout"`
+	RollbackOf int    `json:"rollback_of"`
+	Revision   int    `json:"revision"`
+	Tree       string `json:"tree"`
+	Head       string `json:"head"`
+	Pull       int    `json:"pull"`
+	Review     string `json:"review"`
+	Digest     string `json:"digest"`
+	License    string `json:"license"`
+	Input      string `json:"input"`
+	Expected   string `json:"expected"`
+	Payload    []byte `json:"payload"`
 }
 
 type bundle struct {
@@ -54,6 +54,7 @@ var ceiling = api.Limits{Millis: 2000, MemoryBytes: 8 << 20, Steps: 1024, Reques
 
 func (d draft) load() (api.Plugin, error) {
 	if !id.MatchString(d.Plugin) || d.Sequence < 1 || d.Revision < 1 || d.Revision > 999999999 ||
+		d.RollbackOf != 0 && (d.RollbackOf <= d.Revision || d.RollbackOf > 999999999) ||
 		d.Issued < 1 || d.Expires <= d.Issued || d.Expires-d.Issued > 31*86400 || d.Rollout < 1 || d.Rollout > 100 ||
 		!sha.MatchString(d.Tree) || !sha.MatchString(d.Review) || !commit.MatchString(d.Head) || d.Pull < 1 ||
 		api.Sum(d.Payload) != d.Digest || !known(d.License) || len(d.License) > 65536 {

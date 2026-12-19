@@ -1,4 +1,4 @@
-"""Two local commits, a read-only svnserve, independent exports and a selective Java replay."""
+"""Three local commits, a read-only svnserve, independent exports and a selective Java replay."""
 
 import argparse
 from contextlib import contextmanager
@@ -123,17 +123,24 @@ def trial(root, lab):
         # Exercise the controller with our isolated repository and the two real local exports.
         pins = root / 'approved.json'
         pins.write_text(json.dumps(dict(trunk=old.pin)), encoding='utf-8')
-        recipes = {MAPPER: approved(root, new.pin['sha256'], 2)}
-        before, after = root / 'cache-1', root / 'cache-2'
-        with patch('compiler.track.PINS', pins):
-            if lab is not None:
-                store = lab / (uuid + '.git')
-                report = follow(lab, before, after, old.pin, new.pin, store, recipes)
-                if 'image' not in report['environment'] or not report['poll_started']:
-                    raise RuntimeError('offline verification missing')
-            else:
-                old, new = checkout(before, old.pin), checkout(after, new.pin)
-                report = synchronize(old, new, root / 'private.git', Crawlers(root, recipes))
+
+        def compare(first, second):
+            before, after = first.source.parents[1], second.source.parents[1]
+            scratch = root / f'trial-{second.pin["revision"]}'
+            scratch.mkdir(mode=0o700)
+            recipes = {
+                MAPPER: approved(scratch, second.pin['sha256'], 2, parent_version=second.pin['revision'])
+            }
+            with patch('compiler.track.PINS', pins):
+                if lab is not None:
+                    result = follow(lab, before, after, first.pin, second.pin, lab / (uuid + '.git'), recipes)
+                    if 'image' not in result['environment'] or not result['poll_started']:
+                        raise RuntimeError('offline verification missing')
+                    return result
+                left, right = checkout(before, first.pin), checkout(after, second.pin)
+                return synchronize(left, right, root / 'private.git', Crawlers(scratch, recipes))
+
+        report = compare(old, new)
         ok = [k for k, v in report['results'].items() if v['status'] == 'tested']
         if (
             ok != [MAPPER]
@@ -144,6 +151,29 @@ def trial(root, lab):
             raise RuntimeError('tracking mismatch')
         print(
             'svn-replay revisions=2 affected_plugins=4 approved=1 held=3 retired=1 cases=4 elapsed_ms='
+            + str((time.monotonic_ns() - start) // 1000000),
+            flush=True,
+        )
+
+        changed = fixture(root / '3', 2, 3)
+        path = 'src/jd/plugins/Parent.java'
+        shutil.copyfile(changed / path, wc / path)
+        svn('commit', wc, '-m', 'parent only')
+        start = time.monotonic_ns()
+        latest = export(remote, 3, changed)
+        update = compare(new, latest)
+        child = update['results'][MAPPER]
+        if (
+            update['modified'] != ['jd.plugins.Parent']
+            or update['changed_files'] != 1
+            or len(update['results']) != 3
+            or child['status'] != 'tested'
+            or child['record']['source']['revision'] != 3
+            or any(child['record']['variants'][rt]['status'] != 'equal' for rt in ('dsl', 'wasm'))
+        ):
+            raise RuntimeError('inherited update missed')
+        print(
+            'svn-parent-only revision=3 affected_plugins=3 approved=1 held=2 cases=4 elapsed_ms='
             + str((time.monotonic_ns() - start) // 1000000)
         )
 

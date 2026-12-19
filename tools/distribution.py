@@ -113,53 +113,34 @@ def records(head, hashes, compiler, modules, target, arch):
     return files
 
 
-def verify_records(archive, head, target, arch, programs):
-    bom = json.loads(archive.read('sbom.json'))
-    try:
-        (compiler,) = [
-            r['version'] for r in bom['components'] if r['type'] == 'framework' and r['name'] == 'Go'
-        ]
-        modules = {
-            (r['name'], r['version']): r['properties'][0]['value']
-            for r in bom['components']
-            if r['type'] == 'library'
-        }
-        hashes = {name: sha256(archive.read(name)).hexdigest() for name in programs}
-        expected = records(head, hashes, compiler, modules, target, arch)
-    except (KeyError, TypeError, IndexError) as error:
-        raise ValueError('incomplete records') from error
-    if any(archive.read(name) != content for name, content in expected.items()):
-        raise ValueError('inconsistent SBOM or provenance')
-
-
-def package(binaries, output, head):
-    if ROOT in output.resolve().parents or output.resolve() == ROOT or not re.fullmatch('[a-f0-9]{40}', head):
-        raise ValueError('invalid destination or build revision')
-    if output.exists():
-        raise FileExistsError('use a new output directory')
+def inspect_binaries(binaries, head, target):
     hashes = {}
-    files = {'NOTICE.txt': NOTICE.encode()}
+    files = {}
+    suffix = '.exe' if target == 'windows' else ''
     toolchains = set()
     modules = {}
-    settings = {}
     for key, path in PROGRAMS.items():
         exe = binaries[key]
-        name = Path(path).name + EXE
-        info = json.loads(subprocess.check_output(['go', 'version', '-m', '-json', exe]))
+        name = Path(path).name + suffix
+        try:
+            info = json.loads(
+                subprocess.check_output(
+                    ['go', 'version', '-m', '-json', exe], stderr=subprocess.PIPE, timeout=30
+                )
+            )
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+            raise ValueError('unknown Go binary') from error
         flags = {s['Key']: s['Value'] for s in info['Settings']}
         if (
             info['Path'] != PROJECT + '/' + path
             or flags.get('-trimpath') != 'true'
-            or flags['GOOS'] != PLATFORM
+            or flags['GOOS'] != target
             or flags.get('-tags', '')
-            != (DESKTOP_TAGS + (',gtk3' if PLATFORM == 'linux' else '') if key == 'desktop' else '')
-            or flags['CGO_ENABLED'] != ('1' if key == 'desktop' and not EXE else '0')
+            != (DESKTOP_TAGS + (',gtk3' if target == 'linux' else '') if key == 'desktop' else '')
+            or flags['CGO_ENABLED'] != ('1' if key == 'desktop' and not suffix else '0')
         ):
             raise ValueError('unexpected binary')
         toolchains.add((info['GoVersion'], flags['GOARCH']))
-        settings[name] = {
-            k: flags[k] for k in ['CGO_ENABLED', 'GOOS', 'GOARCH', '-tags', '-trimpath'] if k in flags
-        }
         for dep in info['Deps']:
             if dep.get('Replace'):
                 if (
@@ -180,16 +161,47 @@ def package(binaries, output, head):
     if len(toolchains) != 1 or not modules:
         raise ValueError('unexpected toolchain mix')
     compiler, arch = toolchains.pop()
-    files.update(records(head, hashes, compiler, modules, PLATFORM, arch))
-    filename = f'jd2j-{PLATFORM}-{arch}.zip'
-    output.mkdir(mode=0o700)
-    archive = output / filename
-    with ZipFile(archive, 'x') as z:
+    files.update(records(head, hashes, compiler, modules, target, arch))
+    return files, arch
+
+
+def verify_records(archive, head, target, arch):
+    suffix = '.exe' if target == 'windows' else ''
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = {}
+        for key, path in PROGRAMS.items():
+            exe = Path(tmp) / (Path(path).name + suffix)
+            exe.write_bytes(archive.read(exe.name))
+            binaries[key] = exe
+        files, actual = inspect_binaries(binaries, head, target)
+        if arch != actual or any(
+            archive.read(name) != files[name] for name in ('provenance.json', 'sbom.json')
+        ):
+            raise ValueError('inconsistent build records')
+
+
+def write_zip(archive, files, *, mode='x'):
+    with ZipFile(archive, mode) as z:
         for name, content in sorted(files.items()):
             entry = ZipInfo(name)
             entry.create_system = 3
-            entry.external_attr = (0o100755 if name in settings else 0o100644) << 16
+            entry.external_attr = (
+                0o100644 if name in {'NOTICE.txt', 'sbom.json', 'provenance.json'} else 0o100755
+            ) << 16
             z.writestr(entry, content)
+
+
+def package(binaries, output, head):
+    if ROOT in output.resolve().parents or output.resolve() == ROOT or not re.fullmatch('[a-f0-9]{40}', head):
+        raise ValueError('invalid destination or build revision')
+    if output.exists():
+        raise FileExistsError('use a new output directory')
+    files, arch = inspect_binaries(binaries, head, PLATFORM)
+    files['NOTICE.txt'] = NOTICE.encode()
+    filename = f'jd2j-{PLATFORM}-{arch}.zip'
+    output.mkdir(mode=0o700)
+    archive = output / filename
+    write_zip(archive, files)
     receipt = output / (filename + '.sha256')
     receipt.write_bytes((sha256(archive.read_bytes()).hexdigest() + '  ' + filename + '\n').encode())
     return archive, receipt
@@ -244,7 +256,7 @@ def draft(directory, signed, tag, head, *, verifier, public, reviewer):
             notice = package_file.read('NOTICE.txt').decode().strip()
             if not notice or 'No redistribution approval' in notice:
                 raise ValueError('internal build')
-            verify_records(package_file, head, target, archive.stem.split('-')[-1], programs)
+            verify_records(package_file, head, target, archive.stem.split('-')[-1])
         assets.extend([archive, receipt, signature])
     if {x.name for x in assets} != set(approvals):
         raise ValueError('extra release assets')

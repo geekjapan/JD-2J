@@ -34,14 +34,25 @@ func (e *Engine) Installed(ctx context.Context, slot string) (Installed, error) 
 }
 
 // Activate never overwrites a newer decision made while the candidate was being checked.
-func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next Installed) error {
-	if next.Sequence <= prior {
+func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next Installed, authorize func() error) error {
+	if next.Sequence <= prior || prior < 0 || authorize == nil {
 		return ErrState
 	}
-	result, err := e.db.ExecContext(ctx, `INSERT INTO installed(slot,sequence,highest,previous,signed) VALUES(?,?,?,?,?)
-	ON CONFLICT(slot) DO UPDATE SET sequence=excluded.sequence,highest=excluded.highest,
-	previous=excluded.previous,signed=excluded.signed WHERE installed.sequence=? AND installed.highest<=excluded.highest`,
-		slot, next.Sequence, next.Highest, next.Previous, next.Signed, prior)
+	// BEGIN IMMEDIATE can wait on another writer past the signature deadline.
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ErrDisk
+	}
+	defer tx.Rollback()
+	if err := authorize(); err != nil {
+		return err
+	}
+	var result sql.Result
+	if prior == 0 {
+		result, err = tx.ExecContext(ctx, `INSERT INTO installed(slot,sequence,highest,previous,signed) VALUES(?,?,?,?,?) ON CONFLICT(slot) DO NOTHING`, slot, next.Sequence, next.Highest, next.Previous, next.Signed)
+	} else {
+		result, err = tx.ExecContext(ctx, `UPDATE installed SET sequence=?,highest=?,previous=?,signed=? WHERE slot=? AND sequence=? AND highest<=?`, next.Sequence, next.Highest, next.Previous, next.Signed, slot, prior, next.Highest)
+	}
 	if err != nil {
 		return ErrDisk
 	}
@@ -51,6 +62,12 @@ func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next In
 	}
 	if n != 1 {
 		return ErrState
+	}
+	if err := authorize(); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return ErrDisk
 	}
 	return nil
 }

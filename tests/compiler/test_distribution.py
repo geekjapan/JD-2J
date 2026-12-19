@@ -131,12 +131,15 @@ class Distribution(unittest.TestCase):
         folder = self.root / ('queue-' + runtime)
         folder.mkdir(mode=0o700)
 
-        def client(action, *args, data=b'', fail=False, cohort=0):
+        stable = self.root / ('stable-' + runtime)
+        stable.mkdir(mode=0o700)
+
+        def client(action, *args, data=b'', fail=False, cohort=0, dest=folder):
             cmd = [
                 self.client,
                 action,
                 '-dir',
-                folder,
+                dest,
                 '-key',
                 self.public,
                 '-id',
@@ -175,6 +178,8 @@ class Distribution(unittest.TestCase):
         self.assertIn(doc['manifest']['source']['copyright'], doc['notice'])
         self.assertEqual(doc['draft']['license'], self.results[1]['record']['license_text'])
         client('install', data=one)
+        client('install', data=one, cohort=99, dest=stable)
+        client('install', data=two, cohort=99, dest=stable, fail=True)
         active(1)
         client('crawl', 'https://outside.example/old/a', fail=True)
         client('install', data=two, cohort=10, fail=True)
@@ -207,15 +212,23 @@ class Distribution(unittest.TestCase):
         self.assertEqual(list(staged.iterdir()), [staged / f'fixture-mapper.{runtime}.jd2j'])
         self.assertEqual(next(staged.iterdir()).read_bytes(), two)
         client('stage', staged, fail=True)
-        for stale in [one, two, self.build(runtime, 1, 3), self.build(runtime, 2, 3, recovery=True)]:
+        for stale in [one, two, self.build(runtime, 1, 3), self.build(runtime, 1, 3, rollback_of=3)]:
             client('install', data=stale, fail=True)
         active(2)
-        recovery = self.build(runtime, 1, 3, recovery=True)
+        with self.assertRaises(Rejected):
+            self.build(runtime, 2, 3, rollback_of=2)
+        recovery = self.build(runtime, 1, 3, rollback_of=2, expires=self.now + 7200)
         start = time.monotonic_ns()
         client('install', data=recovery)
         active(1)
         elapsed = (time.monotonic_ns() - start) // 1000
-        client('install', data=two, fail=True)
-        client('install', data=self.build(runtime, 2, 4), fail=True)
+        client('install', data=recovery, cohort=99, dest=stable)
+        self.assertEqual(
+            json.loads(client('crawl', ORIGIN + '/old/check', dest=stable)), [ORIGIN + '/v1/check']
+        )
+        rejected = self.build(runtime, 2, 4)
+        for dest in (folder, stable):
+            client('install', data=two, fail=True, dest=dest)
+            client('install', data=rejected, fail=True, dest=dest)
         active(1)
         print(f'update-dry-run {runtime} rollback_us={elapsed} rebuilds=0', flush=True)

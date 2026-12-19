@@ -3,7 +3,9 @@ package download
 import (
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestActivationConflict(t *testing.T) {
@@ -24,18 +26,49 @@ func TestActivationConflict(t *testing.T) {
 			t.Fatal("initial state")
 		}
 	}
+	allowed := func() error { return nil }
 	good := Installed{Sequence: 2, Highest: 2, Signed: []byte("a")}
-	if err := a.Activate(ctx, slot, 0, good); err != nil {
+	if err := a.Activate(ctx, slot, 0, good, allowed); err != nil {
 		t.Fatal(err)
 	}
 	next := Installed{Sequence: 3, Highest: 3, Signed: []byte("b")}
-	if err := b.Activate(ctx, slot, 0, next); !errors.Is(err, ErrState) {
+	if err := b.Activate(ctx, slot, 0, next, allowed); !errors.Is(err, ErrState) {
 		t.Fatal("stale writer", err)
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	expired := errors.New("expired")
+	var stale atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		done <- b.Activate(ctx, slot, 2, next, func() error {
+			if stale.Load() {
+				return expired
+			}
+			return nil
+		})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for b.db.Stats().InUse == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("writer not waiting")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stale.Store(true)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, expired) {
+		t.Fatal("expired while blocked", err)
 	}
 	if _, err := b.db.Exec("CREATE TRIGGER full BEFORE UPDATE ON installed BEGIN SELECT RAISE(ABORT,'storage'); END"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Activate(ctx, slot, 2, next); !errors.Is(err, ErrDisk) {
+	if err := b.Activate(ctx, slot, 2, next, allowed); !errors.Is(err, ErrDisk) {
 		t.Fatal("failed activation", err)
 	}
 	if got, err := a.Installed(ctx, slot); err != nil || !reflect.DeepEqual(got, good) {

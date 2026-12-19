@@ -161,6 +161,7 @@ class Crawlers:
                 'java',
                 '-Xmx512m',
                 '-Djd2j.typed=true',
+                '-Djd2j.sources=' + str(snapshot.source / 'src'),
                 '-cp',
                 self.directory,
                 'Translate',

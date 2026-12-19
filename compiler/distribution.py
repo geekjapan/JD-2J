@@ -9,7 +9,7 @@ from compiler.review import select
 
 
 def package(
-    result, runtime, head, approval, builder, sign, *, sequence, issued, expires, rollout, recovery=False
+    result, runtime, head, approval, builder, sign, *, sequence, issued, expires, rollout, rollback_of=0
 ):
     if result.get('status') != 'tested':
         raise Rejected('untested_update')
@@ -28,7 +28,7 @@ def package(
         issued=issued,
         expires=expires,
         rollout=rollout,
-        recovery=recovery,
+        rollback_of=rollback_of,
         revision=row['source']['revision'],
         tree=row['source']['tree'],
         head=head,

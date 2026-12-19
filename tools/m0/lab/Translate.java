@@ -271,8 +271,11 @@ public final class Translate {
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8)) {
+            var options = new ArrayList<>(List.of("-proc:none", "-implicit:none", "-classpath", args[1]));
+            String sources = System.getProperty("jd2j.sources");
+            if (sources != null) options.addAll(List.of("-sourcepath", sources, "-Xprefer:source"));
             var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
-                    List.of("-proc:none", "-implicit:none", "-classpath", args[1]), null,
+                    options, null,
                     manager.getJavaFileObjectsFromPaths(List.of(file)));
             var unit = task.parse().iterator().next();
             check(diagnostics, true);
