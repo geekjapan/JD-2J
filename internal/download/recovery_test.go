@@ -331,6 +331,9 @@ func TestJournalAndPinCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(privateDir, file)
+		if err := e.root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
 		if err := e.root.Link("other", path); err != nil {
 			t.Fatal(err)
 		}
@@ -349,6 +352,10 @@ func TestConcurrentOpenAndControl(t *testing.T) {
 	defer srv.Close()
 	e := openTest(t, dir, srv, Options{})
 	j := add(t, e, Spec{URL: srv.URL, Name: "concurrent"})
+	var mode string
+	if err := e.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "truncate" {
+		t.Fatalf("journal mode %s: %v", mode, err)
+	}
 	stop := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {

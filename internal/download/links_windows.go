@@ -75,10 +75,17 @@ func trustedPath(path string, info os.FileInfo, private bool) bool {
 func syncDestination(*os.Root) error { return nil }
 
 func privateLink(root *os.Root, name string, info os.FileInfo) bool {
-	f, err := root.Open(name)
+	path := filepath.Join(root.Name(), name)
+	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return false
 	}
+	// Reading the contents would race SQLite's deny-read sharing mode.
+	handle, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(handle), path)
 	defer f.Close()
 	current, err := f.Stat()
 	return err == nil && os.SameFile(info, current) && singleLink(f, current)

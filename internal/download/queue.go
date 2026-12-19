@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -66,30 +67,25 @@ PRAGMA user_version=1;`
 
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
-	for range 4 {
+	for attempt := 0; ; attempt++ {
 		info, err := s.root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) && file != "queue.db" {
 			return nil
 		}
-		if err != nil || !info.Mode().IsRegular() {
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				return ErrName
+			}
+			if trustedPath(filepath.Join(s.dir, name), info, true) && privateLink(s.root, name, info) {
+				return nil
+			}
+		}
+		// A journal may be busy, unlinked or replaced while a different worker commits.
+		if attempt == 5 || !strings.HasPrefix(file, "queue.db-") {
 			return ErrName
 		}
-		if trustedPath(filepath.Join(s.dir, name), info, true) && privateLink(s.root, name, info) {
-			return nil
-		}
-		// SQLite can remove and recreate the journal between metadata calls.
-		if !strings.HasPrefix(file, "queue.db-") {
-			return ErrName
-		}
-		now, err := s.root.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil || os.SameFile(now, info) {
-			return ErrName
-		}
+		time.Sleep(time.Millisecond << attempt)
 	}
-	return ErrDisk
 }
 
 func Open(dir string, opt Options) (*Engine, error) {
@@ -126,7 +122,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 	}
 	for _, name := range []string{"queue.db", "queue.db-journal", "queue.db-wal", "queue.db-shm", "worker.lock"} {
 		if err = s.checkPrivate(name); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	path := filepath.ToSlash(filepath.Join(s.dir, privateDir, "queue.db"))
@@ -134,7 +130,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 		path = "/" + path
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	db, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
+	db, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, ErrDisk
 	}
