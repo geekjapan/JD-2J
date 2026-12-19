@@ -14,6 +14,7 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from interface import channel, eventually, measure, processes, terminate
+from native import exercise, verify_native
 from tools.distribution import (
     EXE,
     PROGRAMS,
@@ -263,6 +264,8 @@ def unpack(root, archive, head):
             path = folder / name
             path.write_bytes(content)
             path.chmod(0o700)
+    exercise(folder / ('jd2j' + EXE))
+    verify_native(folder / ('pluginctl' + EXE))
     for name in ['jd2j', 'pluginctl']:
         subprocess.run(
             [folder / (name + EXE), 'help'],
@@ -272,10 +275,33 @@ def unpack(root, archive, head):
             stdout=subprocess.DEVNULL,
             timeout=15,
         )
+    subprocess.run(
+        [
+            'go',
+            'test',
+            '-v',
+            '-count=1',
+            '-tags',
+            'portable_check',
+            './tests/portable',
+            '-args',
+            '-bin-dir',
+            folder,
+        ],
+        cwd=ROOT,
+        check=True,
+        timeout=180,
+    )
     profile = root / 'smoke'
     profile.mkdir(mode=0o700)
+    empty = profile / 'empty'
+    empty.mkdir(mode=0o700)
     env = dict(
         os.environ,
+        PATH=str(empty),
+        JAVA_HOME='',
+        JDK_HOME='',
+        CLASSPATH='',
         WEBVIEW2_USER_DATA_FOLDER=str(profile / 'webview'),
         XDG_DATA_HOME=str(profile / 'data'),
         XDG_CACHE_HOME=str(profile / 'cache'),
@@ -299,6 +325,7 @@ def unpack(root, archive, head):
             terminate(window)
         daemon.send('stop')
         require(daemon.proc.wait(20) == 0, 'shutdown failed')
+    print('portable-gui: daemon and WebView started with empty PATH directory', flush=True)
     return len(sbom['components'])
 
 

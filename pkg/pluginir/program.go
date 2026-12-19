@@ -15,6 +15,7 @@ import (
 
 const Version = "1.0"
 const ObservationVersion = "1.1"
+const InspectionVersion = "1.2"
 
 type Program struct {
 	Schema    string       `json:"schema"`
@@ -102,7 +103,7 @@ var observationOps = map[string]signature{
 }
 
 func (p Program) Validate() error {
-	if p.Schema != Version && p.Schema != ObservationVersion {
+	if p.Schema != Version && p.Schema != ObservationVersion && p.Schema != InspectionVersion {
 		return api.UnknownVersion
 	}
 	if err := p.Manifest.Validate(); err != nil {
@@ -111,8 +112,8 @@ func (p Program) Validate() error {
 	if len(p.Functions) != len(p.Manifest.Methods) {
 		return api.Invalid
 	}
-	v := validator{features: p.Manifest.Permissions.Features, observation: p.Schema == ObservationVersion}
-	if v.observation {
+	v := validator{features: p.Manifest.Permissions.Features, schema: p.Schema}
+	if p.Schema != Version {
 		for _, f := range v.features {
 			if !slices.Contains([]string{"metadata", "links", "session", "http"}, f) {
 				return api.Denied
@@ -120,6 +121,20 @@ func (p Program) Validate() error {
 		}
 		if len(p.Manifest.Methods) != 1 || len(p.Manifest.Dependencies) != 0 || !slices.Contains([]api.Method{api.NormalizeURL, api.FetchMetadata, api.CrawlLinks, api.CheckAvailability}, p.Manifest.Methods[0]) {
 			return api.Unsupported
+		}
+		if p.Schema == InspectionVersion {
+			method := p.Manifest.Methods[0]
+			kind := "hoster"
+			if method == api.CrawlLinks {
+				kind = "crawler"
+			}
+			if method == api.NormalizeURL || p.Manifest.Kind != kind {
+				return api.Unsupported
+			}
+			if method != api.FetchMetadata && slices.Contains(v.features, "metadata") ||
+				method != api.CrawlLinks && slices.Contains(v.features, "links") {
+				return api.Denied
+			}
 		}
 	}
 	for i, f := range p.Functions {
@@ -134,9 +149,9 @@ func (p Program) Validate() error {
 }
 
 type validator struct {
-	features    []string
-	observation bool
-	nodes       int
+	features []string
+	schema   string
+	nodes    int
 }
 
 func (v *validator) block(body []Node, env map[string]string, depth int) error {
@@ -230,8 +245,18 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 		}
 	default:
 		sig, ok := ops[n.Op]
-		if !ok && v.observation {
+		if !ok && v.schema == ObservationVersion {
 			sig, ok = observationOps[n.Op]
+		}
+		if !ok && v.schema == InspectionVersion {
+			switch n.Op {
+			case "http.session.inspect", "http.session.follow":
+				sig, ok = signature{"void", []string{"string"}, "session"}, true
+			case "temporary", "not.found":
+				sig, ok = observationOps[n.Op]
+			case "normalize":
+				sig, ok = signature{"void", []string{"string"}, "metadata"}, true
+			}
 		}
 		if !ok {
 			return &Diagnostic{n.At, api.Unsupported}
@@ -244,7 +269,8 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 				return bad
 			}
 		}
-		if sig.feature != "" && !slices.Contains(v.features, sig.feature) || (n.Op == "http.session.get" || n.Op == "visit") && !slices.Contains(v.features, "http") {
+		fetch := slices.Contains([]string{"http.session.get", "http.session.inspect", "http.session.follow", "visit"}, n.Op)
+		if sig.feature != "" && !slices.Contains(v.features, sig.feature) || fetch && !slices.Contains(v.features, "http") {
 			return &Diagnostic{n.At, api.Denied}
 		}
 		switch n.Op {

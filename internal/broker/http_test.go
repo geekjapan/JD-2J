@@ -49,6 +49,39 @@ func grant(m api.Manifest) func() api.Grant {
 	}
 }
 
+func TestStatusWithoutBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			t.Error("wrong method")
+		}
+		w.Header().Set("Content-Length", "2097152")
+		if r.URL.Path == "/start" {
+			w.Header().Set("Location", "/end")
+			w.Header().Set("Set-Cookie", "test=sent; Path=/")
+			w.WriteHeader(302)
+		} else if r.Header.Get("Cookie") != "test=sent" {
+			t.Error("cookie not forwarded")
+		}
+		_, _ = w.Write([]byte{0xff})
+	}))
+	defer srv.Close()
+	m := examples.Crawler{Origin: srv.URL}.Manifest()
+	m.Permissions.Features = []string{"http", "session"}
+	m.Limits.Requests, m.Limits.ResponseBytes = 3, 128
+	h, c := newHost(m, grant(m))
+	defer c.CloseIdleConnections()
+	h.transport = client(t, srv.URL)
+	req := api.Fetch{Method: "GET", URL: srv.URL + "/start", Session: true, Follow: true, SkipBody: true}
+	got, err := h.Fetch(t.Context(), req)
+	if err != nil || got.Status != 200 || got.Body != nil || h.limits.Requests != 1 {
+		t.Fatalf("status, session, or request accounting failed: %+v %v", got, err)
+	}
+	req.SkipBody = false
+	if _, err := h.Fetch(t.Context(), req); err != api.Limit {
+		t.Fatal("ordinary GET bypassed byte limit", err)
+	}
+}
+
 func TestSessionScope(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string

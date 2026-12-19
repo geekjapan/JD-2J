@@ -28,6 +28,13 @@ Windows は `python3` を `python` に置き換える。PR 検証では対象の
 
 [Core の検証](scripts/test/core.py) は Java を使わずにビルドし、合成配信元で CLI を別プロセスから操作する。短時間の検査は `--bench` を外す。CGO 対応環境では `CGO_ENABLED=1 go test -race ./...` で競合も調べる。
 
+配布試験では展開した実物を使って [Java なしの転送と検査](tests/portable/portable_test.go) も実行する。手元でこの部分だけ試す場合は、検証済みの `jd2j` と `pluginctl` を置いたディレクトリの絶対パスを `BIN_DIR` に指定する。上流ソースやサイト接続は不要。
+
+```sh
+go test -v -count=1 -tags portable_check ./tests/portable -args -bin-dir "$BIN_DIR"
+go test -run '^TestJSONLoadBoundaries$' -bench '^BenchmarkLoad$' -benchmem -cpu=1 -count=7 -benchtime=400ms ./runtime/dsl
+```
+
 [M0 の回帰検査](scripts/test/check.py) は Python のコンパイル、合成データの単体・統合テスト、Java の警告をエラー扱いにした解析ツールのコンパイル、候補抽出・変換の成功と拒否、文書のリンクと依存関係を検査する。続いて CGO と Go workspace を無効にし、gofmt、モジュール照合、go vet、go test、依存ファイルの差分を検査する。POSIX 以外では非公開台帳の作成を拒否することを試す。
 
 追加の静的解析はリポジトリ直下から実行する。GitHub の認証、実サイト、リリース用の鍵は不要。govulncheck は公開の脆弱性データベースを参照する。

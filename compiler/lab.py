@@ -100,10 +100,22 @@ def lower(cache, folder, owner, rights, exe, runtime):
         ir=sha256(raw).hexdigest(),
         dsl=sha256(dsl).hexdigest(),
         source=rights['sha256'],
+        typed=sha256(typed).hexdigest(),
         redistribution='HOLD',
     )
     (artifacts / 'analysis.json').write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
     return report
+
+
+def exchanges(case):
+    steps = []
+    raw = fixture_url(case)
+    u = urlsplit(raw)
+    for entry in replay.exchanges(case):
+        step = entry.copy()
+        step['url'] = f'{u.scheme}://{u.netloc}' + step.pop('path')
+        steps.append(step)
+    return dict(steps=steps, clock_ms=replay.CLOCK * 1000)
 
 
 def packet(case, dsl):
@@ -116,19 +128,40 @@ def packet(case, dsl):
         text={k: case[k] for k in replay.HOST_KEYS[:4] if case.get(k) is not None},
         numbers={'directsize': case['directsize']} if job == 'host' else {},
     )
-    steps = []
-    raw = fixture_url(case)
-    u = urlsplit(raw)
-    for entry in replay.exchanges(case):
-        step = entry.copy()
-        step['url'] = f'{u.scheme}://{u.netloc}' + step.pop('path')
-        steps.append(step)
     return dict(
-        request=dict(api='1.0', method=method, url=raw),
+        request=dict(api='1.0', method=method, url=fixture_url(case)),
         input=data,
-        replay=dict(steps=steps, clock_ms=replay.CLOCK * 1000),
+        replay=exchanges(case),
         dsl=b64encode(dsl).decode(),
     )
+
+
+def read_observation(raw, *, packaged=False):
+    duplicate = False
+
+    def fields(pairs):
+        nonlocal duplicate
+        data = dict(pairs)
+        duplicate |= len(data) != len(pairs)
+        if packaged:
+            for key, value in pairs:
+                if (
+                    key == 'plan'
+                    or (key == 'transfer_allowed' and value is not False)
+                    or (key == 'replay' and value is not True)
+                ):
+                    raise Rejected('runtime_unsafe_result')
+        return data
+
+    def reject_number(_):
+        raise ValueError('expected integer')
+
+    value = json.loads(
+        raw.decode('utf-8'), object_pairs_hook=fields, parse_constant=reject_number, parse_float=reject_number
+    )
+    if duplicate:
+        raise ValueError('duplicate field')
+    return value
 
 
 def convert(job, obs):
@@ -198,6 +231,11 @@ FAULTS = {
     'runtime_intent_conflict',
     'runtime_unknown_operation',
     'runtime_needs_reconciliation',
+    'runtime_timeout',
+    'runtime_exit',
+    'runtime_invalid_output',
+    'runtime_unsafe_result',
+    'not-started',
 }
 
 
@@ -232,17 +270,29 @@ def compare(folder, exe, rejected, runtime):
                 del data['dsl']
                 data['wasm'] = b64encode(module).decode()
                 hashes['wasm'] = sha256(module).hexdigest()
-            attempts[name] = hashes
-            native[name] = convert(job, json.loads(invoke(exe, data)))
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             continue
+        attempts[name] = hashes
+        try:
+            result = convert(job, read_observation(invoke(exe, data)))
+            if not differential.complete(name, result, metadata=True):
+                raise ValueError('invalid observation')
+            native[name] = result
+        except OSError:
+            native[name] = dict(fault='not-started')
+        except subprocess.TimeoutExpired:
+            native[name] = dict(fault='runtime_timeout')
+        except subprocess.SubprocessError:
+            native[name] = dict(fault='runtime_exit')
         except Rejected as error:
             if error.reason in FAULTS:
                 native[name] = dict(fault=error.reason)
-            elif error.reason != 'backend_failure':
+            elif error.reason.startswith('load_') or error.reason in ('unsupported', 'limit', 'invalid'):
                 native[name] = None
-        except (KeyError, TypeError, ValueError):
-            native[name] = None
+            else:
+                native[name] = dict(fault='runtime_exit')
+        except (KeyError, TypeError, ValueError, RecursionError):
+            native[name] = dict(fault='runtime_invalid_output')
     (folder / 'attempts.json').write_text(json.dumps(attempts, sort_keys=True, indent=2) + '\n')
     failures = differences(java, native)
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
@@ -274,15 +324,20 @@ def failure(folder):
     return {}
 
 
+def case_status(diff):
+    if diff in (['not-run'], ['not-started']):
+        return 'not-run'
+    if diff == ['unsupported']:
+        return 'unsupported'
+    return 'different' if diff else 'equal'
+
+
 def record(folder, reports, rejected, failures, negative, runtime):
     methods = [m for r in reports for m in r['methods']]
     counts = dict(equal=0, different=0, unsupported=0, **{'not-run': 0})
     outcomes = {}
     for name in replay.CASES:
-        diff = failures.get(name)
-        state = 'different' if diff else 'equal'
-        if diff in (['unsupported'], ['not-run']):
-            state = diff[0]
+        state = case_status(failures.get(name))
         counts[state] += 1
         outcomes[name] = state
     summary = dict(
@@ -316,6 +371,7 @@ def run(cache, ledger, folder, runtime='dsl'):
     os.umask(0o077)
     if (
         cache.is_relative_to(ROOT)
+        or ROOT.is_relative_to(cache)
         or folder.parent != cache
         or folder.exists()
         or cache.stat().st_mode & 0o077

@@ -1,4 +1,4 @@
-// Command pluginctl installs and runs a signed offline crawler without a JVM.
+// Command pluginctl inspects links and manages signed offline crawlers without a JVM.
 package main
 
 import (
@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 
+	"github.com/geekjapan/JD-2J/internal/broker"
 	"github.com/geekjapan/JD-2J/internal/download"
 	"github.com/geekjapan/JD-2J/internal/update"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
@@ -20,6 +21,9 @@ import (
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (result error) {
 	if len(args) == 0 {
 		return api.Invalid
+	}
+	if args[0] == "inspect" {
+		return inspectLink(ctx, args[1:], in, out)
 	}
 	flags := flag.NewFlagSet("pluginctl", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -32,6 +36,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	flags.StringVar(&policy.Origin, "origin", "", "allowed link origin")
 	flags.IntVar(&policy.Cohort, "cohort", 99, "installation rollout group from 0 to 99")
 	if args[0] == "help" || args[0] == "--help" {
+		fmt.Fprintln(out, "pluginctl inspect [-runtime dsl|wasm] [-live ORIGIN] < check.json")
 		fmt.Fprintln(out, "pluginctl install [options] | pluginctl crawl [options] URL | pluginctl stage [options] NEW_DIRECTORY | pluginctl verify -key HEX ARCHIVE | pluginctl verify-review -key HEX")
 		flags.SetOutput(out)
 		flags.PrintDefaults()
@@ -107,12 +112,20 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	return json.NewEncoder(out).Encode([]string{link})
 }
 
+func publicError(err error) error {
+	switch err {
+	case broker.Mismatch("cookie"), broker.Mismatch("requests"):
+		return err
+	}
+	return api.Public(err)
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	err := run(ctx, os.Args[1:], os.Stdin, os.Stdout)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, api.Public(err))
+		fmt.Fprintln(os.Stderr, publicError(err))
 		os.Exit(1)
 	}
 }

@@ -11,6 +11,25 @@ from compiler import lab
 from compiler.lower import Rejected
 
 
+def oracles():
+    oracle = {}
+    for name, case in lab.replay.CASES.items():
+        row = oracle[name] = dict(requests=[], error=None, retry_ms=None)
+        if case['job'] == 'host':
+            row.update(
+                normalized='https://files.example/a',
+                metadata=dict(name='a', size=1),
+                follow=True,
+                exclusive=True,
+                plan=None,
+            )
+        else:
+            row['cookie'] = True
+            if case['job'] == 'crawl':
+                row.update(links=[], follow=False)
+    return oracle
+
+
 class Outcomes(unittest.TestCase):
     def failed_run(self, folder):
         output = io.StringIO()
@@ -52,7 +71,6 @@ class Outcomes(unittest.TestCase):
                     self.assertEqual(summary['rejected'], dict(crawl='unsupported_syntax at 3:2'))
 
     def test_observer_failure_preserves_other_cases(self):
-        oracle = dict(cookie=True, requests=[], error=None, retry_ms=None)
         different = dict(
             result=dict(api='1.0', status='ok'),
             cookie=False,
@@ -63,7 +81,7 @@ class Outcomes(unittest.TestCase):
         )
         with TemporaryDirectory() as temp:
             folder = Path(temp)
-            (folder / 'java-observed.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
+            (folder / 'java-observed.json').write_text(json.dumps(oracles()))
             for job in ('host', 'crawl', 'retry'):
                 target = folder / 'converted' / job
                 target.mkdir(parents=True)
@@ -85,11 +103,12 @@ class Outcomes(unittest.TestCase):
             ):
                 summary = self.failed_run(folder)
                 self.assertEqual(observe.call_count, 8)
-            self.assertEqual(summary['counts'], {'equal': 1, 'different': 1, 'not-run': 1, 'unsupported': 5})
+            self.assertEqual(summary['counts'], {'equal': 1, 'different': 6, 'not-run': 0, 'unsupported': 1})
             self.assertEqual(summary['failures']['rate-limit'], ['cookie'])
-            self.assertEqual(summary['outcomes']['existing'], 'not-run')
+            self.assertEqual(summary['failures']['existing'], ['runtime_timeout'])
             self.assertEqual(summary['outcomes']['metadata'], 'unsupported')
-            self.assertEqual(summary['outcomes']['missing'], 'unsupported')
+            for name in ('missing', 'redirect', 'missing-location', 'not-found'):
+                self.assertEqual(summary['failures'][name], ['runtime_invalid_output'])
             self.assertEqual(summary['cases'], ['after-redirect'])
 
     def test_host_outcome_changes(self):

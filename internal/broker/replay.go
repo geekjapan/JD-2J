@@ -133,12 +133,13 @@ func (h *playback) Fetch(ctx context.Context, f api.Fetch) (api.Response, error)
 
 func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
 	i := len(h.events)
-	if i >= len(h.script.Steps) || req.Method != "GET" || req.URL.String() != h.script.Steps[i].URL {
+	if i >= len(h.script.Steps) || req.Method != "GET" {
 		h.mismatch = "requests"
 		return nil, network.ErrDenied
 	}
 	step := h.script.Steps[i]
-	if step.WaitMS != h.waited {
+	expected, err := network.Parse(step.URL)
+	if err != nil || expected.String() != req.URL.String() || step.WaitMS != h.waited {
 		h.mismatch = "requests"
 		return nil, network.ErrDenied
 	}

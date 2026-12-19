@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ type Options struct {
 	Jobs, Connections, Retries int
 	BytesPerSecond             int64
 	FixtureOrigin              string
+	FixtureRoots               *x509.CertPool
 	Timeout                    time.Duration
 	Authority                  Authority
 }
@@ -168,7 +170,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrName
 	}
 	ok = true
-	policy := network.Policy{FixtureOrigin: opt.FixtureOrigin, MaxConnections: opt.Connections}
+	policy := network.Policy{FixtureOrigin: opt.FixtureOrigin, FixtureRoots: opt.FixtureRoots, MaxConnections: opt.Connections}
 	return &Engine{storage: s, db: db, opt: opt, client: network.Client(policy), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}, nil
 }
 

@@ -109,10 +109,11 @@ def product(folder, runtime, owner, record):
         names['wasm'] = 'plugin.wasm'
     inputs = {k: (directory / name).read_bytes() for k, name in names.items()}
     hashes = {k: sha256(value).hexdigest() for k, value in inputs.items()}
+    hashes['typed'] = digest(folder / Path(*owner.split('.')[-2:]).with_suffix('.typed'))
     program = json.loads(inputs['ir'])
     manifest = program['manifest']
     if (
-        any(hashes[k] != report[k] for k in hashes)
+        any(hashes[k] != report.get(k) for k in hashes)
         or report['source'] != record['source']['sha256']
         or report['redistribution'] != 'HOLD'
         or [m['name'] for m in report['methods']] != record['scope']['methods']
@@ -163,6 +164,7 @@ def evaluate(runtime, folder, records):
     ):
         raise Rejected('comparison_mismatch')
     attempts = {}
+    reference = None
     if (folder / 'observed.json').exists():
         reference = oracle(folder)
         observed = read(folder / 'observed.json')
@@ -174,6 +176,7 @@ def evaluate(runtime, folder, records):
     elif (
         not rejected
         or rejected != lab.failure(folder)
+        or any((folder / name).exists() for name in ('java.json', 'java-observed.json', 'attempts.json'))
         or any(
             errors.get(name) != ['unsupported' if case['job'] in rejected else 'not-run']
             for name, case in cases.items()
@@ -187,9 +190,7 @@ def evaluate(runtime, folder, records):
         states = {}
         for name in row['scope']['cases']:
             diff = errors.get(name)
-            state = 'different' if diff else 'equal'
-            if diff in (['not-run'], ['unsupported']):
-                state = diff[0]
+            state = lab.case_status(diff)
             if state != summary['outcomes'][name] or (not artifact and state in ('equal', 'different')):
                 raise Rejected('invalid_case_status')
             if name in attempts or state in ('equal', 'different'):
@@ -198,7 +199,10 @@ def evaluate(runtime, folder, records):
             states[name] = dict(status=state, differences=diff or [])
         if artifact and refusal:
             raise Rejected('conflicting_outcomes')
+        if artifact and reference is None:
+            raise Rejected('missing_observations')
         row['variants'][runtime] = assessment(artifact, refusal, states)
+    return reference
 
 
 def assessment(artifact, refusal, states):
@@ -260,6 +264,7 @@ def run(cache, ledger, items, dest):
     os.umask(0o077)
     if (
         cache.is_relative_to(ROOT)
+        or ROOT.is_relative_to(cache)
         or cache.stat().st_mode & 0o077
         or ledger.parent != cache
         or not items.resolve().is_relative_to(cache)

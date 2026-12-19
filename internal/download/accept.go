@@ -221,7 +221,7 @@ func (t *transfer) authorize() (time.Time, error) {
 		return time.Time{}, api.Conflict
 	}
 	t.client = network.Client(network.Policy{
-		FixtureOrigin: t.opt.FixtureOrigin, Origins: x.Manifest.Permissions.Origins, MaxConnections: min(t.opt.Connections, p.Connections),
+		FixtureOrigin: t.opt.FixtureOrigin, FixtureRoots: t.opt.FixtureRoots, Origins: x.Manifest.Permissions.Origins, MaxConnections: min(t.opt.Connections, p.Connections),
 		Reauthorize: func(u *url.URL) bool {
 			return t.check(principal, x) == nil && x.Manifest.Permissions.Allows(u.String(), "download")
 		},
