@@ -190,6 +190,14 @@ public final class Translate {
                 if (!(qualifier instanceof TypeElement) || e == null || !e.getModifiers().contains(Modifier.STATIC)
                         || !qualifier.equals(e.getEnclosingElement()))
                     throw reject(field, "unsupported constant qualifier");
+                if (typed && System.getProperty("jd2j.sources") != null && e instanceof VariableElement constant
+                        && constant.getConstantValue() instanceof String value
+                        && trees.getPath(constant) != null) {
+                    if (!StandardCharsets.UTF_8.newEncoder().canEncode(value))
+                        throw reject(field, "semantic mismatch: unpaired surrogate");
+                    dependencies.add(e.getEnclosingElement() + "." + e.getSimpleName());
+                    return List.of("STRING_LITERAL", position(tree), "java.lang.String", value);
+                }
                 node.add(switch (e.getEnclosingElement() + "." + e.getSimpleName()) {
                     case "jd.plugins.LinkStatus.ERROR_TEMPORARILY_UNAVAILABLE" -> "temporary";
                     case "jd.plugins.LinkStatus.ERROR_FILE_NOT_FOUND" -> "not-found";

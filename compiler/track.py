@@ -3,7 +3,7 @@
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -22,24 +22,25 @@ from tools.m0.report import impact
 from tools.m0.run_lab import IMAGE, RUNTIME, launch
 
 
-def head(pin):
+def svn_read(pin, *args):
     with tempfile.TemporaryDirectory() as config:
-        raw = subprocess.check_output(
-            [
-                'svn',
-                '--non-interactive',
-                '--no-auth-cache',
-                '--config-dir',
-                config,
-                'info',
-                '--xml',
-                '-r',
-                'HEAD',
-                pin['url'],
-            ],
+        return subprocess.check_output(
+            ['svn', '--non-interactive', '--no-auth-cache', '--config-dir', config, *args, pin['url']],
             timeout=60,
             stderr=subprocess.DEVNULL,
         )
+
+
+def change_time(pin):
+    date = svn_read(pin, 'propget', '--revprop', '-r', str(pin['revision']), 'svn:date')
+    changed = datetime.fromisoformat(date.decode('ascii').strip())
+    if changed.tzinfo is None:
+        raise Rejected('missing_revision_time')
+    return changed.astimezone(UTC)
+
+
+def head(pin):
+    raw = svn_read(pin, 'info', '--xml', '-r', 'HEAD')
     entry = ET.fromstring(raw).find('entry')
     if (
         entry is None
@@ -239,7 +240,7 @@ def compare(old, new, store, *, lab=None):
     )
 
 
-def synchronize(old, new, store, rebuild, *, lab=None):
+def synchronize(old, new, store, rebuild, *, lab=None, changed_at=None):
     """The controller supplies an isolated converter and its independently reviewed oracle."""
     started = time.monotonic_ns()
     report = compare(old, new, store, lab=lab)
@@ -251,6 +252,14 @@ def synchronize(old, new, store, rebuild, *, lab=None):
             results[owner] = dict(status='held', reason=failure.reason)
     new.checked_files()
     report.update(results=results, elapsed_ns=time.monotonic_ns() - started)
+    if changed_at is not None:
+        generated = datetime.now(UTC)
+        measured = any(r.get('status') == 'tested' for r in results.values()) and generated >= changed_at
+        report.update(
+            upstream_at=changed_at.isoformat(),
+            finished_at=generated.isoformat(),
+            tracking_ms=(generated - changed_at) // timedelta(milliseconds=1) if measured else None,
+        )
     return report
 
 
@@ -276,9 +285,12 @@ def follow(lab, before, after, old_pin, new_pin, store, recipes):
         raise Rejected('private_cache_required')
     if head(old_pin) < new_pin['revision']:
         raise Rejected('unexpected_revision')
+    changed = change_time(new_pin)
     old, new = checkout(before, old_pin), checkout(after, new_pin)
     with tempfile.TemporaryDirectory(dir=lab) as scratch:
-        report = synchronize(old, new, store, Crawlers(Path(scratch), recipes, lab=lab), lab=lab)
+        report = synchronize(
+            old, new, store, Crawlers(Path(scratch), recipes, lab=lab), lab=lab, changed_at=changed
+        )
     report.update(poll_started=detected, elapsed_ns=time.monotonic_ns() - start)
     return report
 

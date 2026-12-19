@@ -18,18 +18,21 @@ UUID = '11111111-2222-4333-8444-555555555555'
 
 
 def mapper(name, version, parent=''):
+    suffix = ' + jd.plugins.Parent.SUFFIX' if name == 'Mapper' else ''
     return f"""package jd.plugins.decrypter;
 public final class {name} {parent} {{
     public static String normalize(String input) {{
-        return input.replace("/old/", "/v{version}/");
+        return input.replace("/old/", "/v{version}/"){suffix};
     }}
 }}"""
 
 
 def fixture(root, version, parent_version=None):
     root.mkdir()
+    parent = parent_version or version
+    suffix = 'x' if parent == 3 else ''
     rows = {
-        'jd.plugins.Parent': f'package jd.plugins; public class Parent {{ public static final int V = {parent_version or version}; }}',
+        'jd.plugins.Parent': f'package jd.plugins; public class Parent {{ public static final int V = {parent}; public static final String SUFFIX = "{suffix}"; }}',
         'jd.plugins.Middle': 'package jd.plugins; public class Middle extends Parent {}',
         MAPPER: mapper('Mapper', version, 'extends jd.plugins.Middle'),
         'jd.plugins.decrypter.Sibling': mapper('Sibling', 1, 'extends jd.plugins.Middle'),

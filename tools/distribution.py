@@ -24,7 +24,7 @@ PROGRAMS = {
     'pluginctl': 'cmd/pluginctl',
 }
 DESKTOP_TAGS = 'production,release'
-BASE = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false']
+BASE = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=true']
 NOTICE = (
     'JD-2J development build. Internal verification only. No redistribution approval.\n'
     'See sbom.json for linked Go modules. System components are provided by the OS.\n'
@@ -133,6 +133,9 @@ def inspect_binaries(binaries, head, target):
         flags = {s['Key']: s['Value'] for s in info['Settings']}
         if (
             info['Path'] != PROJECT + '/' + path
+            or flags.get('vcs') != 'git'
+            or flags.get('vcs.revision') != head
+            or flags.get('vcs.modified') != 'false'
             or flags.get('-trimpath') != 'true'
             or flags['GOOS'] != target
             or flags.get('-tags', '')

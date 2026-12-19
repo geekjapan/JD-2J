@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/compiler'))
 
 from compiler.lower import Rejected
 from compiler.crawler import Crawlers
-from compiler.track import Snapshot, checkout, follow, head, synchronize
+from compiler.track import Snapshot, change_time, checkout, follow, head, synchronize
 from test_track import MAPPER, approved, fixture
 from tools.m0.mirror import files, tree_digest
 
@@ -110,7 +110,6 @@ def trial(root, lab):
         shutil.copytree(b / 'src', wc / 'src')
         svn('add', wc / 'src')
         svn('commit', wc, '-m', 'second')
-        start = time.monotonic_ns()
         if head(old.pin) != 2:
             raise RuntimeError('update missed')
         for invalid in [dict(old.pin, revision=3), dict(old.pin, uuid='wrong')]:
@@ -138,12 +137,19 @@ def trial(root, lab):
                         raise RuntimeError('offline verification missing')
                     return result
                 left, right = checkout(before, first.pin), checkout(after, second.pin)
-                return synchronize(left, right, root / 'private.git', Crawlers(scratch, recipes))
+                return synchronize(
+                    left,
+                    right,
+                    root / 'private.git',
+                    Crawlers(scratch, recipes),
+                    changed_at=change_time(second.pin),
+                )
 
         report = compare(old, new)
         ok = [k for k, v in report['results'].items() if v['status'] == 'tested']
         if (
             ok != [MAPPER]
+            or not report['tracking_ms']
             or len(report['results']) != 4
             or report['retire'] != ['jd.plugins.decrypter.Removed']
             or len(report['mirrors']) != 2
@@ -151,7 +157,7 @@ def trial(root, lab):
             raise RuntimeError('tracking mismatch')
         print(
             'svn-replay revisions=2 affected_plugins=4 approved=1 held=3 retired=1 cases=4 elapsed_ms='
-            + str((time.monotonic_ns() - start) // 1000000),
+            + str(report['tracking_ms']),
             flush=True,
         )
 
@@ -159,22 +165,24 @@ def trial(root, lab):
         path = 'src/jd/plugins/Parent.java'
         shutil.copyfile(changed / path, wc / path)
         svn('commit', wc, '-m', 'parent only')
-        start = time.monotonic_ns()
         latest = export(remote, 3, changed)
         update = compare(new, latest)
         child = update['results'][MAPPER]
         if (
             update['modified'] != ['jd.plugins.Parent']
+            or not update['tracking_ms']
             or update['changed_files'] != 1
-            or len(update['results']) != 3
+            or set(update['results']) != {MAPPER, 'jd.plugins.decrypter.Sibling', 'jd.plugins.hoster.Pending'}
+            or [k for k, v in update['results'].items() if v['status'] == 'tested'] != [MAPPER]
             or child['status'] != 'tested'
             or child['record']['source']['revision'] != 3
+            or child['record']['probe'][1] != report['results'][MAPPER]['record']['probe'][1] + 'x'
             or any(child['record']['variants'][rt]['status'] != 'equal' for rt in ('dsl', 'wasm'))
         ):
             raise RuntimeError('inherited update missed')
         print(
             'svn-parent-only revision=3 affected_plugins=3 approved=1 held=2 cases=4 elapsed_ms='
-            + str((time.monotonic_ns() - start) // 1000000)
+            + str(update['tracking_ms'])
         )
 
 

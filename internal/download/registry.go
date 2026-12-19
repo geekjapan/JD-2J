@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 )
 
@@ -38,12 +39,24 @@ func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next In
 	if next.Sequence <= prior || prior < 0 || authorize == nil {
 		return ErrState
 	}
-	// BEGIN IMMEDIATE can wait on another writer past the signature deadline.
-	tx, err := e.db.BeginTx(ctx, nil)
+	// Take the exclusive lock before checking expiry so COMMIT never waits for a reader.
+	tx, err := e.db.Conn(ctx)
 	if err != nil {
 		return ErrDisk
 	}
-	defer tx.Rollback()
+	defer tx.Close()
+	if _, err = tx.ExecContext(ctx, "BEGIN EXCLUSIVE"); err != nil {
+		_ = tx.Raw(func(any) error { return driver.ErrBadConn })
+		return ErrDisk
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if _, err := tx.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				_ = tx.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}
+	}()
 	if err := authorize(); err != nil {
 		return err
 	}
@@ -66,8 +79,9 @@ func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next In
 	if err := authorize(); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if _, err := tx.ExecContext(ctx, "COMMIT"); err != nil {
 		return ErrDisk
 	}
+	committed = true
 	return nil
 }

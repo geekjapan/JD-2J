@@ -54,7 +54,7 @@ def sign(receipts):
     return public
 
 
-def rehearsal(folder, verifier, head):
+def rehearsal(folder, verifier):
     folder.mkdir()
     source = folder.parent / 'sample'
     source.mkdir()
@@ -67,17 +67,37 @@ def rehearsal(folder, verifier, head):
             'package main\nimport _ "golang.org/x/net/html/atom"\nimport _ "github.com/dustin/go-humanize"\nfunc main() {}\n',
             encoding='utf-8',
         )
+    # Isolate fixture history and identity from the user's Git configuration.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    clean.update(
+        GIT_CONFIG_NOSYSTEM='1',
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_AUTHOR_NAME='Fixture',
+        GIT_COMMITTER_NAME='Fixture',
+        GIT_AUTHOR_EMAIL='noreply@github.com',
+        GIT_COMMITTER_EMAIL='noreply@github.com',
+        GIT_AUTHOR_DATE='2000-01-01T00:00:00Z',
+        GIT_COMMITTER_DATE='2000-01-01T00:00:00Z',
+    )
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=source, env=clean, text=True, timeout=15).strip()
+
+    git('init', '--quiet', '--template=')
+    git('add', '--', 'go.mod', 'go.sum', 'cmd', 'frontend')
+    git('commit', '--quiet', '-m', 'Inert cross-build fixtures')
+    head = git('rev-parse', 'HEAD')
     # Cross-built, inert fixtures exercise real executable headers without publishing the application.
     samples_by_os = {}
     for platform in ('darwin', 'linux', 'windows'):
         binaries = {}
         suffix = '.exe' if platform == 'windows' else ''
         for key, path in PROGRAMS.items():
-            exe = source / (platform + '-' + key + suffix)
+            exe = folder.parent / (platform + '-' + key + suffix)
             desktop = key == 'desktop'
             tags = DESKTOP_TAGS + (',gtk3' if platform == 'linux' else '')
             env = dict(
-                os.environ, GOOS=platform, GOARCH='amd64', CGO_ENABLED='1' if desktop and not suffix else '0'
+                clean, GOOS=platform, GOARCH='amd64', CGO_ENABLED='1' if desktop and not suffix else '0'
             )
             subprocess.run(
                 [*BASE, *(['-tags', tags] if desktop else []), '-o', exe, './' + path],
@@ -90,6 +110,23 @@ def rehearsal(folder, verifier, head):
         data, arch = inspect_binaries(binaries, head, platform)
         require(arch == 'amd64', 'wrong architecture')
         samples_by_os[platform] = data
+
+    def alternative(name):
+        exe = folder.parent / name
+        subprocess.run(
+            [*BASE, '-o', exe, './cmd/jd2j'],
+            cwd=source,
+            env=dict(clean, GOOS='darwin', GOARCH='amd64', CGO_ENABLED='0'),
+            check=True,
+            timeout=240,
+        )
+        return exe.read_bytes()
+
+    with (source / 'cmd/jd2j/main.go').open('a', encoding='utf-8') as output:
+        output.write('\n')
+    dirty = alternative('uncommitted')
+    git('commit', '-am', 'Other revision', '--quiet')
+    different = alternative('other-revision')
 
     def samples(other, notice='JD-2J contributors. Synthetic data only.', omit=None):
         checks = []
@@ -114,8 +151,13 @@ def rehearsal(folder, verifier, head):
                 'sbom.json': encoded(bom),
                 'provenance.json': encoded(proof),
             }
-            if platform == 'darwin' and omit in ('platform', 'program'):
-                entries['jd2j'] = samples_by_os['linux']['jd2j'] if omit == 'platform' else b'not a Go binary'
+            if platform == 'darwin' and omit in ('platform', 'program', 'commit', 'dirty'):
+                entries['jd2j'] = {
+                    'platform': samples_by_os['linux']['jd2j'],
+                    'program': b'not a Go binary',
+                    'commit': different,
+                    'dirty': dirty,
+                }[omit]
                 digest = sha256(entries['jd2j']).hexdigest()
                 next(c for c in bom['components'] if c['name'] == 'jd2j')['hashes'][0]['content'] = digest
                 next(c for c in proof['subject'] if c['name'] == 'jd2j')['digest']['sha256'] = digest
@@ -151,7 +193,16 @@ def rehearsal(folder, verifier, head):
     rejects(mixed, review(mixed))
     restricted = samples(head, NOTICE)
     rejects(restricted, review(restricted))
-    for field in ['framework', 'library', 'runDetails', 'buildType', 'platform', 'program']:
+    for field in [
+        'framework',
+        'library',
+        'runDetails',
+        'buildType',
+        'platform',
+        'program',
+        'commit',
+        'dirty',
+    ]:
         incomplete = samples(head, omit=field)
         rejects(incomplete, review(incomplete))
     key = samples(head)
@@ -279,7 +330,7 @@ def test(root):
     with archive.open('ab') as output:
         output.write(b'x')
     require(subprocess.run(cmd, timeout=30, capture_output=True).returncode == 1, 'tampering accepted')
-    rehearsal(root / 'rehearsal', verifier, head)
+    rehearsal(root / 'rehearsal', verifier)
     print(
         'release-dry-run '
         + json.dumps(

@@ -8,7 +8,7 @@
 2. [M0 の隔離環境](verification/M0-LAB.md)にある固定版の依存関係を使います。新旧の版ごとに、checkout の外にある所有者専用の別ディレクトリを用意します。初回は取得先をまだ作成せず、信頼した制御プロセスから `compiler.track.follow(lab, before, after, old_pin, new_pin, store, recipes)` を呼びます。`lab` は固定環境のルート、`store` はその直下のリモートなしの bare Git です。パスは `pathlib.Path`。新旧の pin には `url`、`uuid`、`revision`、`files`、`sha256` を渡します。既存の `git` と `ref` があれば一緒に照合します。
 3. 直接 export、作業コピー経由の export、ファイル一覧と版を照合し、SVN の版ごとに不変の Git 参照を作ります。固定した隔離環境の javac で `jd/plugins/` と `org/jdownloader/plugins/` の Java ファイル（ide・test・tests ディレクトリを除く）を解析し、旧版と新版の逆依存をたどります。削除は `retire` に記録します。コメントだけの変更も `rights_review` に残ります。未解決の型、未解析の変更ファイル、Java 以外の変更では停止し、依存関係と範囲を再審査します。
 4. `recipes` はクラス名から [Recipe](../compiler/crawler.py) への対応です。信頼した側で、対象の全ツリー、権利、クラス全体の対象範囲、Java の比較結果を固定します。更新対象は `normalize(String)` で同一 HTTPS 配信元のリンクを1件返す Crawler に限定しています。選んだクラスの型付き構文木も同じ隔離環境で抽出し、DSL と WASM を通常の実行環境に読み込んで各入力を比較します。未審査や不一致は保留です。取得物から認可やテストの期待値を生成しません。
-5. 結果には非公開のパスや生成物が含まれます。記録は隔離領域に限定し、公開用の集計を分けます。照会開始時刻から生成までと、変更発生からの待ち時間を区別します。検知や変換だけでは署名できません。
+5. 結果には非公開のパスや生成物が含まれます。記録は隔離領域に限定し、公開用の集計を分けます。照会開始からの所要時間と、SVN の `svn:date` から検証済み更新の生成までの追従時間を区別します。後者はサーバーと端末の時計に依存します。時刻が逆転した場合や生成成功が0件の場合は未測定です。検知や変換だけでは署名できません。
 
 ## プラグインの審査と利用
 
@@ -32,7 +32,7 @@ set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://f
 
 ## 3 OS の配布準備
 
-[ビルド環境](../CONTRIBUTING.md)で、変更のない同一コミットから OS ごとに `python3 -m tools.distribution NEW_DIRECTORY` を実行します。出力先はリポジトリ外です。開発用 ZIP は再配布不可の表示を含み、署名用の本番鍵を使いません。各 OS の ZIP は CLI、daemon、desktop、pluginctl、NOTICE、SBOM、来歴の7ファイルを含みます。掲載前には実行せずに Go のビルド情報を読み直し、OS・CPU・ビルド設定・依存モジュールとハッシュを SBOM・来歴に照合します。WebView と OS の動的ライブラリは同梱しません。
+[ビルド環境](../CONTRIBUTING.md)で、変更のない同一コミットから OS ごとに `python3 -m tools.distribution NEW_DIRECTORY` を実行します。出力先はリポジトリ外です。開発用 ZIP は再配布不可の表示を含み、署名用の本番鍵を使いません。各 OS の ZIP は CLI、daemon、desktop、pluginctl、NOTICE、SBOM、来歴の7ファイルを含みます。掲載前には実行せずに Go のビルド情報を読み直し、Git リビジョン、変更の有無、OS・CPU・ビルド設定・依存モジュールとハッシュを SBOM・来歴に照合します。WebView と OS の動的ライブラリは同梱しません。
 
 将来、公開が許可された場合も以下の審査を経る必要があります。
 
