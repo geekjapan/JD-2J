@@ -9,7 +9,7 @@
 
 ## クリーンな環境での検証
 
-Git を導入し、[Python 3.13.12](https://www.python.org/downloads/)、[JDK 21](https://adoptium.net/temurin/releases/?version=21) と [Go 1.26.12](https://go.dev/dl/) の対象 OS 向けパッケージを入れる。CI は Temurin 21.0.13 系を使う。JRE だけでは javac が不足する。PATH に python3（Windows は python）、java、javac、go、gofmt、git を通す。
+Git を導入し、[Python 3.13.17](https://www.python.org/downloads/)、[JDK 21](https://adoptium.net/temurin/releases/?version=21) と [Go 1.26.12](https://go.dev/dl/) の対象 OS 向けパッケージを入れる。CI は Temurin 21.0.13 系を使う。JRE だけでは javac が不足する。PATH に python3（Windows は python）、java、javac、go、gofmt、git を通す。
 
 ```sh
 git clone https://github.com/geekjapan/JD-2J.git
