@@ -3,6 +3,7 @@ package dsl_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"os/exec"
 	"reflect"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/geekjapan/JD-2J/pkg/sdk"
 	"github.com/geekjapan/JD-2J/runtime/dsl"
 	"github.com/geekjapan/JD-2J/runtime/wasm"
+	"github.com/tetratelabs/wazero"
 	guest "github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/experimental"
 )
@@ -107,16 +109,42 @@ func TestWASMGenerated(t *testing.T) {
 		if _, err := wasm.LoadObservation(code); err != api.UnknownVersion {
 			t.Fatal(err)
 		}
-		for _, bad := range [][]byte{code[:len(code)-1], append(bytes.Clone(code), 0, 1, 0), bytes.Clone(code)} {
+		for _, bad := range [][]byte{bytes.Clone(code[:len(code)-1]), append(bytes.Clone(code), 0, 1, 0), bytes.Clone(code)} {
 			bad[len(bad)-1] ^= 1
 			if _, err := wasm.Load(bad); err == nil {
 				t.Fatal("unverified module")
 			}
 		}
-		if _, err := wasm.Load(append(code, 8, 1, 0)); err == nil {
-			t.Fatal("start section")
-		}
 	}
+}
+
+func TestRejectStartSection(t *testing.T) {
+	code := image(t, program(t, "session"))
+	// Insert a valid call to the first defined function before the code section.
+	for i := 8; i < len(code); {
+		size, n := binary.Uvarint(code[i+1:])
+		if n <= 0 || size > uint64(len(code)-i-1-n) {
+			t.Fatal("invalid control module")
+		}
+		if code[i] == 10 {
+			altered := append(bytes.Clone(code[:i]), 8, 1, 2)
+			altered = append(altered, code[i:]...)
+			rt := wazero.NewRuntimeWithConfig(t.Context(), wazero.NewRuntimeConfigInterpreter())
+			defer rt.Close(t.Context())
+			if _, err := rt.CompileModule(t.Context(), altered); err != nil {
+				t.Fatal("invalid test module", err)
+			}
+			if _, err := wasm.Load(altered); err != api.Denied {
+				t.Fatal("start section", err)
+			}
+			if _, err := wasm.Load(code); err != nil {
+				t.Fatal("clean version unavailable", err)
+			}
+			return
+		}
+		i += 1 + n + int(size)
+	}
+	t.Fatal("missing code section")
 }
 
 type counted struct {

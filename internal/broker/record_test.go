@@ -1,0 +1,220 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/geekjapan/JD-2J/internal/network"
+	"github.com/geekjapan/JD-2J/internal/observation"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+	"github.com/geekjapan/JD-2J/plugins/examples"
+)
+
+const sampleOrigin = "https://source.example"
+const marker = "redacted-sample-value"
+
+func captures(t *testing.T) []Sample {
+	t.Helper()
+	request := func(path string, session bool) *http.Request {
+		r, err := http.NewRequest(http.MethodGet, sampleOrigin+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session {
+			r.Header.Set("Cookie", "private="+marker)
+		}
+		return r
+	}
+	redirect := &http.Response{StatusCode: 302, Header: http.Header{}}
+	next := "/step?signature=" + marker
+	redirect.Header.Set("Location", next)
+	redirect.Header.Set("Set-Cookie", "private="+marker+"; Secure; HttpOnly; Path=/")
+	return []Sample{
+		{Request: request("/"+marker, false), Response: redirect},
+		{Request: request(next, true), Response: &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{"3"}}}},
+		{Request: request(next, true), WaitMS: 3000, Err: context.DeadlineExceeded},
+		{Request: request(next, true), Err: network.ErrUnavailable},
+		{Request: request(next, true), Response: &http.Response{StatusCode: 200}},
+	}
+}
+
+type sequence struct{}
+
+func (sequence) Manifest() api.Manifest {
+	m := examples.Crawler{Origin: fixtureOrigin}.Manifest()
+	m.Limits.Requests = 5
+	m.Permissions.Features = []string{"http", "links", "session", "sleep"}
+	return m
+}
+func (sequence) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Result, error) {
+	var empty api.Result
+	if h.NowMS() != fixtureEpoch {
+		return empty, api.Invalid
+	}
+	f := api.Fetch{Method: "GET", URL: r.URL, Follow: true, Session: true}
+	res, err := h.Fetch(ctx, f)
+	if err != nil || res.Status != 429 {
+		return empty, api.Invalid
+	}
+	if err = h.Sleep(ctx, 3000); err != nil || h.NowMS() != fixtureEpoch+3000 {
+		return empty, api.Invalid
+	}
+	f.URL = fixtureOrigin + "/item/2"
+	for _, want := range []error{api.Limit, api.Unavailable, nil} {
+		res, err = h.Fetch(ctx, f)
+		if err != want {
+			return empty, api.Invalid
+		}
+	}
+	if res.Status != 200 {
+		return empty, api.Invalid
+	}
+	return api.Result{API: api.Version, Links: []string{f.URL}}, nil
+}
+
+func TestSanitizedRecording(t *testing.T) {
+	samples := captures(t)
+	data, err := Record(sampleOrigin, samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{sampleOrigin, marker, "private", "signature", "step?"} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatal("unsanitized output")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "recording.json")
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := OpenRecording(saved)
+	if err != nil || len(script.Steps) != 5 || script.Steps[0].Location != script.Steps[1].URL || script.Steps[1].Cookie != "sid=c1" {
+		t.Fatal(err)
+	}
+	r := api.Request{API: api.Version, Method: api.CrawlLinks, URL: script.Steps[0].URL}
+	var first Observation
+	start := time.Now()
+	for i := range 10 {
+		reencoded, err := Record(sampleOrigin, samples)
+		if err != nil || !bytes.Equal(saved, reencoded) {
+			t.Fatal("unstable encoding", err)
+		}
+		actual, err := Inspect(t.Context(), sequence{}, r, observation.Input{}, script)
+		if err != nil || !actual.Cookie || len(actual.Requests) != 5 || len(actual.Result.Links) != 1 {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = actual
+		} else if !reflect.DeepEqual(actual, first) {
+			t.Fatal("unstable replay")
+		}
+	}
+	t.Log("record-replay runs=10 matches=10 events=5 virtual_wait_ms=3000 leaks=0")
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("wall clock wait")
+	}
+	script.Steps[2].WaitMS = 100
+	if _, err := Inspect(t.Context(), sequence{}, r, observation.Input{}, script); err != Mismatch("requests") {
+		t.Fatal("ignored wait", err)
+	}
+	for _, change := range []string{fixtureOrigin + "/item/1", "sid=c1", "connection", "jd2j-replay/1"} {
+		if _, err := OpenRecording(bytes.Replace(saved, []byte(change), []byte(marker), 1)); err == nil {
+			t.Fatal("tampered record accepted")
+		}
+	}
+}
+
+func TestRefuseUnsafeCapture(t *testing.T) {
+	if data, err := Record("", captures(t)); err == nil || data != nil {
+		t.Fatal("approval missing")
+	}
+	for _, mutate := range []func([]Sample){
+		func(s []Sample) { s[0].Request.Header.Add("Authorization", marker) },
+		func(s []Sample) { s[0].Request.Method = "POST" },
+		func(s []Sample) { s[0].Request.URL.Host = "another.invalid" },
+		func(s []Sample) { s[0].Response.Header.Set("Location", "https://unapproved.invalid/") },
+		func(s []Sample) { s[0].Response.Header.Set("Set-Cookie", "private="+marker+"; Max-Age=12; Path=/") },
+		func(s []Sample) { s[0].Response.Header.Add("Set-Cookie", "other="+marker) },
+		func(s []Sample) { s[0].Response.ContentLength = 5 },
+		func(s []Sample) { s[1].Request.Header.Set("Cookie", "other="+marker) },
+		func(s []Sample) { s[2].Err = context.Canceled },
+		func(s []Sample) { s[2].WaitMS = 2999 },
+		func(s []Sample) { s[1].Response.Header.Set("Retry-After", marker) },
+		func(s []Sample) { s[4].Response.Header = http.Header{"X-Unreviewed": []string{marker}} },
+	} {
+		raw := captures(t)
+		mutate(raw)
+		data, err := Record(sampleOrigin, raw)
+		if err == nil || data != nil || bytes.Contains([]byte(err.Error()), []byte(marker)) {
+			t.Fatal("unsafe recording")
+		}
+	}
+}
+
+func TestCaptureHTTP(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "key="+marker+"; Path=/; Secure")
+		w.Header().Set("Location", "/end?token="+marker)
+		w.WriteHeader(302)
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/start?token="+marker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	data, err := Record(server.URL, []Sample{{Request: req, Response: res}})
+	if err != nil || bytes.Contains(data, []byte(marker)) || bytes.Contains(data, []byte(server.URL)) {
+		t.Fatal("local capture", err)
+	}
+	record, err := OpenRecording(data)
+	if err != nil || record.Steps[0].Code != 302 || record.Steps[0].SetCookie == "" || record.Steps[0].Location != fixtureOrigin+"/item/2" {
+		t.Fatal("capture shape", err)
+	}
+}
+
+func FuzzRecording(f *testing.F) {
+	req, _ := http.NewRequest(http.MethodGet, sampleOrigin+"/start?signed="+marker, nil)
+	raw, err := Record(sampleOrigin, []Sample{{Request: req, Response: &http.Response{StatusCode: 200}}})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(raw)
+	f.Add(bytes.Replace(raw, []byte(fixtureOrigin), []byte(sampleOrigin), 1))
+	f.Add([]byte("{}"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		script, err := OpenRecording(data)
+		if err != nil {
+			if !reflect.DeepEqual(script, Replay{}) || (err != api.Invalid && err != api.Denied) {
+				t.Fatal("failure contains data")
+			}
+			return
+		}
+		if len(script.Steps) == 0 || len(script.Steps) > 64 || bytes.Contains(data, []byte(marker)) || bytes.Contains(data, []byte(sampleOrigin)) {
+			t.Fatal("unsafe script")
+		}
+		for _, step := range script.Steps {
+			if !strings.HasPrefix(step.URL, fixtureOrigin+"/item/") {
+				t.Fatal("unapproved host")
+			}
+		}
+	})
+}
