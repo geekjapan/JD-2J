@@ -64,6 +64,10 @@ func send(w http.ResponseWriter, status int, data any) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	consolehttp.Protect(h)
+	if r.Context().Err() != nil {
+		send(w, http.StatusServiceUnavailable, nil)
+		return
+	}
 	if !consolehttp.Valid(s.origin, r) {
 		send(w, 403, nil)
 		return

@@ -143,6 +143,18 @@ func TestDaemonHandover(t *testing.T) {
 	}
 }
 
+func TestShutdownRefusesNewRequests(t *testing.T) {
+	s := testServer(t, local)
+	admin := pair(t, s, "admin")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := request(s.origin, admin.Token, "jobs", `{"url":"https://example.org/file","name":"stale"}`)
+	check(t, s, req.WithContext(ctx), http.StatusServiceUnavailable)
+	if got := call(t, s, admin.Token, "jobs", "", 200); strings.Contains(string(got), "stale") {
+		t.Fatal("accepted work after shutdown")
+	}
+}
+
 func TestSecureDaemon(t *testing.T) {
 	dir := privateDir(t)
 	pub, key, err := ed25519.GenerateKey(rand.Reader)

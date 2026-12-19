@@ -305,6 +305,81 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	assertFile(t, dir, high.Name, []byte("older"))
 }
 
+func TestWatchRefillAndShutdown(t *testing.T) {
+	dir := private(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, "response")
+	}))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{Jobs: 2})
+	first := add(t, e, Spec{URL: srv.URL + "/first", Name: "first"})
+	paused := add(t, e, Spec{URL: srv.URL + "/resumed", Name: "resumed"})
+	if _, err := e.Control(paused.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	entered, hold, stopping := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	var publishes atomic.Int32
+	e.fault = func(phase string) error {
+		if phase == "before-link" && publishes.Add(1) == 1 {
+			close(entered)
+			<-hold
+		}
+		return nil
+	}
+	live, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		done <- e.Watch(live, func() error { return nil }, func() { close(stopping) })
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first worker stalled")
+	}
+	later := add(t, e, Spec{URL: srv.URL + "/later", Name: "later"})
+	for _, j := range []Job{later, paused} {
+		if j.ID == paused.ID {
+			if _, err := e.Control(j.ID, "resume"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for {
+			job, err := e.Get(j.ID)
+			if err != nil || ctx.Err() != nil {
+				t.Fatal("spare worker did not make progress", err)
+			}
+			if job.State == "complete" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	state(t, e, first.ID, "publishing")
+	if calls.Load() != 3 || publishes.Load() != 3 {
+		t.Fatal("work repeated")
+	}
+	stop()
+	select {
+	case <-stopping:
+	case <-ctx.Done():
+		t.Fatal("shutdown waited for worker before stopping listener")
+	}
+	if err := e.Run(ctx, ""); !errors.Is(err, ErrBusy) {
+		t.Fatal("released worker lock before final write", err)
+	}
+	release()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
 func TestPinCleanup(t *testing.T) {
 	dir := private(t)
 	srv := httptest.NewServer(http.NotFoundHandler())

@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/filename"
@@ -464,7 +466,7 @@ func (e *Engine) Run(ctx context.Context, id string) error {
 	if err = e.recover(); err != nil {
 		return err
 	}
-	return e.drain(ctx, id)
+	return e.drain(ctx, id, nil)
 }
 
 // Watch holds the worker lock from recovery through the last write by the owner's handlers.
@@ -481,48 +483,75 @@ func (e *Engine) Watch(ctx context.Context, ready func() error, shutdown func())
 		return err
 	}
 	if shutdown != nil {
-		defer shutdown()
+		stop := sync.OnceFunc(shutdown)
+		unregister := context.AfterFunc(ctx, stop)
+		defer unregister()
+		defer stop()
 	}
-	for {
-		if err = e.drain(ctx, ""); err != nil {
-			var pending int
-			if e.db.QueryRow("SELECT count(*) FROM jobs WHERE state='publishing'").Scan(&pending) != nil || pending > 0 || errors.Is(err, ErrDisk) {
-				return err
-			}
-		}
-		if err = delay(ctx, 200*time.Millisecond); err != nil {
-			return err
-		}
-	}
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	return e.drain(ctx, "", tick.C)
 }
 
-func (e *Engine) drain(ctx context.Context, id string) error {
+func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time) error {
 	ids, err := e.pending(id)
 	if err != nil {
 		return err
 	}
-	results := make(chan error, e.opt.Jobs)
+	type result struct {
+		id  string
+		err error
+	}
+	active := make(map[string]bool)
+	results := make(chan result, e.opt.Jobs)
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		for range len(active) {
+			<-results
+		}
+	}()
 	var first error
-	active := 0
-	for len(ids) > 0 || active > 0 {
-		for len(ids) > 0 && active < e.opt.Jobs && ctx.Err() == nil {
+	for ctx.Err() == nil {
+		for len(ids) > 0 && len(active) < e.opt.Jobs && ctx.Err() == nil {
 			key := ids[0]
 			ids = ids[1:]
-			active++
-			go func() { results <- e.runJob(ctx, key) }()
+			active[key] = true
+			go func() { results <- result{key, e.runJob(ctx, key)} }()
 		}
-		if active == 0 {
-			break
+		if poll == nil && len(active) == 0 {
+			return first
 		}
-		if err := <-results; err != nil && first == nil {
-			first = err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-poll:
+			// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
+			if len(ids) == 0 && len(active) < e.opt.Jobs {
+				ids, err = e.pending("")
+				if err != nil {
+					return err
+				}
+				ids = slices.DeleteFunc(ids, func(key string) bool { return active[key] })
+			}
+		case done := <-results:
+			delete(active, done.id)
+			if done.err == nil {
+				continue
+			}
+			if poll == nil {
+				if first == nil {
+					first = done.err
+				}
+				continue
+			}
+			job, err := e.Get(done.id)
+			if err != nil || job.State == "publishing" || errors.Is(done.err, ErrDisk) {
+				return done.err
+			}
 		}
-		active--
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return first
+	return ctx.Err()
 }
 
 func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc, done chan<- struct{}) {
