@@ -133,7 +133,7 @@ def convert(job, obs):
         raise ValueError('invalid observation')
     out = dict(
         error=None if result['status'] == 'ok' else result['status'],
-        retry_ms=result.get('retry_after_ms'),
+        retry_ms=result.get('retry_after_ms', 0 if result['status'] == 'temporary' else None),
         requests=obs['requests'],
     )
     if job == 'host':
@@ -156,7 +156,7 @@ def compare(folder, exe, rejected):
     java = json.loads((folder / 'java.json').read_bytes())
     if not isinstance(java, dict):
         raise Rejected('invalid_oracle')
-    native = {}
+    native, mismatches = {}, {}
     for name, case in replay.CASES.items():
         job = case['job']
         if job in rejected:
@@ -168,11 +168,13 @@ def compare(folder, exe, rejected):
         except (OSError, subprocess.SubprocessError):
             continue
         except Rejected as error:
-            if error.reason != 'backend_failure':
+            if error.reason in ('different_cookie', 'different_requests') and differential.complete(name, java.get(name)):
+                mismatches[name] = [error.reason.removeprefix('different_')]
+            elif error.reason != 'backend_failure':
                 native[name] = None
         except (KeyError, TypeError, ValueError):
             native[name] = None
-    failures = differential.compare(java, native)
+    failures = differential.compare(java, native) | mismatches
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
     if failures:
         return failures, {}
@@ -194,7 +196,8 @@ def failure(folder):
     target, _, message = path.read_bytes().partition(b'\n')
     for owner, (job, _) in ENTRIES.items():
         if target == '/'.join(owner.split('.')[-2:]).encode():
-            return {job: str(diagnose(message))}
+            error = diagnose(message)
+            return {} if error.reason == 'manual_review' else {job: str(error)}
     return {}
 
 
@@ -250,6 +253,8 @@ def experiment(cache, rows, folder):
                 try:
                     reports.append(lower(cache, folder, owner, rights, compiler))
                 except Rejected as error:
+                    if error.reason == 'backend_failure':
+                        continue
                     rejected[ENTRIES[owner][0]] = str(error)
             failures, negative = compare(folder, observer, rejected)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

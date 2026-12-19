@@ -258,8 +258,8 @@ public final class Translate {
         try {
             translate(args);
         } catch (Rejection failure) {
-            System.err.println(failure.getMessage());
-            System.exit(1);
+            System.err.println("JD2J_REJECT " + failure.getMessage());
+            System.exit(2);
         } catch (Exception failure) {
             System.err.println("manual review");
             System.exit(1);

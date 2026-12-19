@@ -25,13 +25,12 @@ class Outcomes(unittest.TestCase):
         return summary
 
     def test_oracle_and_translation_exit(self):
-        for translation in (False, True):
+        for message in ('', 'sentinel unsupported JVM', 'JD2J_REJECT unsupported syntax at 3:2'):
+            translation = message.startswith('JD2J_REJECT')
             with TemporaryDirectory() as temp, patch.object(lab, 'launch', side_effect=RuntimeError('sentinel')):
                 folder = Path(temp)
-                if translation:
-                    (folder / 'translation-error').write_text(
-                        'decrypter/PinterestComShorturl\nunsupported syntax at 3:2\n'
-                    )
+                if message:
+                    (folder / 'translation-error').write_text(f'decrypter/PinterestComShorturl\n{message}\n')
                 summary = self.failed_run(folder)
                 self.assertEqual(summary['counts']['not-run'], 5 if translation else 8)
                 if translation:
@@ -71,3 +70,23 @@ class Outcomes(unittest.TestCase):
             self.assertEqual(summary['outcomes']['metadata'], 'unsupported')
             self.assertEqual(summary['outcomes']['missing'], 'unsupported')
             self.assertEqual(summary['cases'], ['after-redirect'])
+
+    def test_replay_differences(self):
+        oracle = dict(cookie=True, requests=[], error='temporary', retry_ms=0)
+        zero = dict(result=dict(status='temporary'), cookie=True, requests=[])
+        self.assertEqual(lab.convert('retry', zero), oracle)
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'java.json').write_text(json.dumps(dict.fromkeys(lab.replay.CASES, oracle)))
+            target = folder / 'converted' / 'retry'
+            target.mkdir(parents=True)
+            (target / 'plugin.yaml').write_text('{"manifest":{"methods":["check_availability"]}}')
+            with (
+                patch.object(lab, 'launch'),
+                patch.object(lab, 'build', return_value=(None, None)),
+                patch.object(lab, 'invoke', side_effect=[Rejected('different_requests'), Rejected('different_cookie')]),
+            ):
+                summary = self.failed_run(folder)
+            self.assertEqual(summary['counts']['different'], 2)
+            self.assertEqual(summary['failures']['rate-limit'], ['requests'])
+            self.assertEqual(summary['failures']['after-redirect'], ['cookie'])

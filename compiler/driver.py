@@ -55,7 +55,10 @@ def generate(exe, program):
 
 def diagnose(stderr):
     # Return only the compiler's category and position, never source snippets or host paths.
-    message = stderr.decode(errors='replace')
+    match = re.search(rb'(?m)^JD2J_REJECT ([^\r\n]+)\r?$', stderr)
+    if not match:
+        return Rejected('manual_review')
+    message = match[1].decode(errors='replace')
     position = re.search(r' at ([1-9]\d*:[1-9]\d*)', message)
     for token, reason in (
         ('unresolved', 'unresolved_dependency'),

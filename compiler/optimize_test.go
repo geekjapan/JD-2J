@@ -123,12 +123,16 @@ func TestObservationReplay(t *testing.T) {
 	if err != nil || !out.Cookie || len(out.Requests) != 2 || out.Result.Metadata.Name != "data.bin" || !out.Follow {
 		t.Fatal(err)
 	}
+	noFollow := compile(t, input(node("visit", "void", node("input", "string"))))
+	if _, err = broker.Inspect(t.Context(), noFollow, r, observation.Input{}, script); err != broker.Mismatch("requests") {
+		t.Fatal("unconsumed replay step hidden", err)
+	}
 	script.Steps[1].Cookie = ""
-	if _, err = broker.Inspect(t.Context(), p, r, observation.Input{}, script); err != api.Denied {
+	if _, err = broker.Inspect(t.Context(), p, r, observation.Input{}, script); err != broker.Mismatch("cookie") {
 		t.Fatal("wrong cookie accepted", err)
 	}
 	script.Steps = nil
-	if _, err = broker.Inspect(t.Context(), p, r, observation.Input{}, script); err != api.Denied {
+	if _, err = broker.Inspect(t.Context(), p, r, observation.Input{}, script); err != broker.Mismatch("requests") {
 		t.Fatal("left replay", err)
 	}
 }
@@ -165,6 +169,17 @@ func TestObservationSchemas(t *testing.T) {
 	}
 	if err := validate(doc); err != nil {
 		t.Fatal(err)
+	}
+	for _, runtime := range []string{"legacy", "wasm", "sdk"} {
+		p := input(node("normalize", "void", node("input", "string")))
+		p.Manifest.Runtime = runtime
+		data, err := p.Canonical()
+		if err != nil || validate(data) == nil {
+			t.Fatal("wrong runtime in DSL schema", runtime, err)
+		}
+		if _, err := compiler.Compile(data); err != api.Unsupported {
+			t.Fatal("compiler advertised an unusable DSL", runtime, err)
+		}
 	}
 	for _, invalid := range []string{"missing", "download", "sleep", "prepare_download", "multiple", "permission"} {
 		p := input(node("normalize", "void", node("input", "string")))

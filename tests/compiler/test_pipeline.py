@@ -82,6 +82,9 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(observed['result'], dict(api='1.0', url=java, status='ok'))
             self.assertEqual(observed['requests'], [])
             self.assertNotIn('candidate', observed)
+            payload['replay']['steps'].append(dict(url=url, code=200))
+            with self.assertRaisesRegex(Rejected, '^different_requests$'):
+                invoke(self.observer, payload)
         with self.assertRaisesRegex(Rejected, 'source_mismatch'):
             translate(ast, data + b' ', *config)
         obj['functions'][0]['body'][0]['op'] = 'command'

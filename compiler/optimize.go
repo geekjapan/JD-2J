@@ -35,6 +35,13 @@ func Compile(data []byte) (Output, error) {
 	if err != nil {
 		return Output{}, err
 	}
+	load := dsl.Load
+	if p.Schema == ir.ObservationVersion {
+		load = dsl.LoadObservation
+	}
+	if _, err := load(result.DSL); err != nil {
+		return Output{}, err
+	}
 	return result, nil
 }
 

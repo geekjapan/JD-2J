@@ -3,10 +3,12 @@ cd /lab || exit 1
 . ./runtime.sh
 javac -classpath /work/classes -proc:none -Xlint:all -Werror -encoding UTF-8 -d /work/classes /lab/Translate.java
 checked_java() {
-  if ! java "$@" 2>/work/diagnostic; then
-    { echo "$target"; tail -n 1 /work/diagnostic; } > /out/translation-error
+  java "$@" 2>/work/diagnostic || {
+    if [ "$?" -eq 2 ]; then
+      { echo "$target"; tail -n 1 /work/diagnostic; } > /out/translation-error
+    fi
     exit 1
-  fi
+  }
 }
 translate() {
   target="$1"

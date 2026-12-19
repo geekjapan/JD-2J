@@ -46,7 +46,11 @@ func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
 
 func main() {
 	if err := run(context.Background(), os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, api.Public(err))
+		if mismatch, ok := err.(broker.Mismatch); ok {
+			fmt.Fprintln(os.Stderr, mismatch)
+		} else {
+			fmt.Fprintln(os.Stderr, api.Public(err))
+		}
 		os.Exit(1)
 	}
 }

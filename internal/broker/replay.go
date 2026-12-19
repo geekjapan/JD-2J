@@ -31,7 +31,13 @@ type Observation struct {
 	Cookie   bool     `json:"cookie"`
 }
 
+// Mismatch identifies a difference in a replay without exposing either request.
+type Mismatch string
+
+func (m Mismatch) Error() string { return "different_" + string(m) }
+
 type playback struct {
+	mismatch Mismatch
 	*host
 	script Replay
 	events [][3]any
@@ -40,11 +46,17 @@ type playback struct {
 func (h *playback) NowMS() int64 { return h.script.Clock }
 
 func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
-	if len(h.events) >= len(h.script.Steps) || req.Method != "GET" {
+	i := len(h.events)
+	if i >= len(h.script.Steps) || req.Method != "GET" || req.URL.String() != h.script.Steps[i].URL {
+		h.mismatch = "requests"
 		return nil, network.ErrDenied
 	}
-	step := h.script.Steps[len(h.events)]
-	if req.URL.String() != step.URL || req.Header.Get("Cookie") != step.Cookie || step.Code < 100 || step.Code > 599 {
+	step := h.script.Steps[i]
+	if step.Code < 100 || step.Code > 599 {
+		return nil, network.ErrDenied
+	}
+	if req.Header.Get("Cookie") != step.Cookie {
+		h.mismatch = "cookie"
 		return nil, network.ErrDenied
 	}
 	h.events = append(h.events, [3]any{req.Method, req.URL.RequestURI(), step.Cookie != ""})
@@ -73,11 +85,14 @@ func Inspect(ctx context.Context, p api.Plugin, r api.Request, in observation.In
 	h := &playback{host: base, script: script, events: make([][3]any, 0, len(script.Steps))}
 	h.transport = h
 	report, err := observation.Run(h.memory.Bind(ctx), p, r, h, current, in)
+	if h.mismatch != "" {
+		return empty, h.mismatch
+	}
 	if err != nil {
 		return empty, err
 	}
 	if len(h.events) != len(script.Steps) {
-		return empty, api.Invalid
+		return empty, Mismatch("requests")
 	}
 	out := Observation{Report: report, Requests: h.events}
 	u, err := network.Parse(r.URL)
