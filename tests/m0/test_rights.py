@@ -8,6 +8,13 @@ from tools.m0.rights import signals
 
 
 class RightsTests(unittest.TestCase):
+    def test_missing_review_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'sample.txt').write_bytes(b'synthetic CI rejection control')
+            row = dict(sha256=files(root)['sample.txt'], decision='ALLOW', license='MIT')
+            verify(root, {'sample.txt': row})
+
     def test_markers_are_not_grants(self):
         sample = '// "AppWork Utilities" License\npackage t;\n// GNU Lesser General Public License\n'
         self.assertEqual(signals(sample)[0], ['LGPL', 'LicenseRef-AppWork-Utilities'])
