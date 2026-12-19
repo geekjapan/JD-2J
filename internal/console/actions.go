@@ -71,7 +71,7 @@ func (s *Server) jobs() ([]download.Job, error) {
 func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r.Context().Err() != nil {
+	if s.stopped() || r.Context().Err() != nil {
 		return http.StatusServiceUnavailable, nil
 	}
 	record, ok := s.active(key, time.Now())

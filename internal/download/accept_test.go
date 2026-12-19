@@ -134,6 +134,22 @@ func TestLostReceipt(t *testing.T) {
 	}
 }
 
+func TestPlanStorageError(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	tr := transfer{Engine: e, job: Job{ID: "absent"}}
+	if _, err := tr.authorize(); !errors.Is(err, api.Denied) {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec("ALTER TABLE operations RENAME TO unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.authorize(); !errors.Is(err, ErrDisk) {
+		t.Fatal(err)
+	}
+}
+
 func TestPlanReauthorization(t *testing.T) {
 	for _, phase := range []string{"restart", "redirect", "retry", "revoked", "query-redirect"} {
 		t.Run(phase, func(t *testing.T) {

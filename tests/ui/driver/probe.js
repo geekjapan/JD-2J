@@ -123,12 +123,17 @@ async function run() {
   await signal("configured");
   await page("queue");
   add("/pause","check.bin");
+  await until("add-reply",()=>id("composer").hidden);
   const row=()=>find("#jobs li");
   await until("progress",()=>row()?.dataset.state==="running" && row().querySelector("progress").value>0);
+  stage="progress-label";
   const progress=row().querySelector("progress");
   check(progress.value<100 && progress.getAttribute("aria-label").includes("check.bin"));
+  stage="progress-privacy";
   check(!document.body.textContent.includes("PRIVATE") && !id("composer").elements.url.value);
+  stage="progress-width";
   check(document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+  stage="pause-control";
   click(row().querySelector(".change"));
   await until("pause",()=>row()?.dataset.state==="paused" && !row().querySelector(".change").hasAttribute("aria-disabled"));
   const resume = row().querySelector(".change");
@@ -150,7 +155,7 @@ async function run() {
   mapped.site.value="library";
   check(mapped.site.value==="library" && !id("use-site").hidden);
   click(id("composer").querySelector(".primary"));
-  await until("alias",()=>id("finished").textContent==="2");
+  await until("alias",()=>id("composer").hidden && id("finished").textContent==="2");
   await page("settings");
   const confirm=window.confirm;
   window.confirm=()=>true;
@@ -164,7 +169,7 @@ async function run() {
   await signal("mapped");
   await page("queue");
   add("/busy","background.bin");
-  await until("background",()=>row()?.dataset.state==="running" && row().querySelector("progress").value>0);
+  await until("background",()=>id("composer").hidden && row()?.dataset.state==="running" && row().querySelector("progress").value>0);
   await signal("transferring");
   await page("history");
   await until("logs",()=>id("log").textContent.includes("転送操作"));

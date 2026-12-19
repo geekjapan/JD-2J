@@ -49,6 +49,11 @@ def eventually(condition, message, seconds=25):
     raise RuntimeError(message)
 
 
+def wait_for_cleanup(folder):
+    # The verified hard link is visible before the queue commit and stage removal.
+    eventually(lambda: not any((folder / '.jd2j').glob('*.part*')), 'stale stage after publication')
+
+
 def terminate(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -148,6 +153,7 @@ def check_cli(cli, url, daemon, folder, runner):
         runner.server.release.set()
         peer.command('resume ' + job['id'])
         eventually(lambda: peer.command('list')[0]['state'] == 'complete', 'resume')
+        wait_for_cleanup(folder)
         runner.check(folder, 'check.bin')
         peer.command('plugin ' + json.dumps(dict(id='example-hoster', origin=runner.origin, enabled=True)))
         peer.command('site {"name":"library","plugin":"example-hoster"}')
@@ -372,6 +378,16 @@ def trial(mode, folder, runner, binaries, profile):
                     'transfer stopped when client exited',
                     40,
                 )
+                wait_for_cleanup(folder)
+                jobs = runner.call(folder, 'list')
+                require(
+                    len(jobs) == 3
+                    and sorted(job['name'] for job in jobs) == ['alias.bin', 'background.bin', 'check.bin']
+                    and all(job['state'] == 'complete' for job in jobs)
+                    and daemon.proc.poll() is None,
+                    'client exit left unfinished work',
+                )
+                print('interface-finalized', mode, 'complete=3 pending=0', flush=True)
                 runner.check(folder, 'check.bin')
                 runner.check(folder, 'background.bin')
                 require(

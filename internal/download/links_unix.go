@@ -9,15 +9,16 @@ import (
 )
 
 func mkdirPrivate(root *os.Root, _ string) error { return root.Mkdir(privateDir, 0700) }
-func trustedPath(_ string, info os.FileInfo, private bool) bool {
+func checkPath(_ string, info os.FileInfo, private bool) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != uint32(os.Geteuid()) {
-		return false
-	}
+	mask := os.FileMode(0022)
 	if private {
-		return info.Mode().Perm()&0077 == 0
+		mask = 0077
 	}
-	return info.Mode().Perm()&0022 == 0
+	if !ok || st.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&mask != 0 {
+		return ErrName
+	}
+	return nil
 }
 
 func syncDestination(root *os.Root) error {
@@ -38,15 +39,21 @@ func (s *storage) privateFile(name string) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || !trustedPath(name, info, true) || !singleLink(nil, info) {
+	if !info.Mode().IsRegular() {
+		return ErrName
+	}
+	if err := checkPath(name, info, true); err != nil {
+		return err
+	}
+	return checkLinks(nil, info)
+}
+
+func checkLinks(_ *os.File, info os.FileInfo) error {
+	s, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || s.Nlink != 1 {
 		return ErrName
 	}
 	return nil
-}
-
-func singleLink(_ *os.File, info os.FileInfo) bool {
-	s, ok := info.Sys().(*syscall.Stat_t)
-	return ok && s.Nlink == 1
 }
 func lockFile(f *os.File) error {
 	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)

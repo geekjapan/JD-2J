@@ -81,7 +81,7 @@ func TestPrivateAccessList(t *testing.T) {
 	for _, file := range []string{privateDir, filepath.Join(privateDir, "queue.db")} {
 		name := filepath.Join(safe, file)
 		stat, err := os.Lstat(name)
-		if err != nil || !trustedPath(name, stat, true) {
+		if err != nil || checkPath(name, stat, true) != nil {
 			t.Fatal("missing private ACL", err)
 		}
 	}

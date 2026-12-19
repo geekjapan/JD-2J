@@ -39,8 +39,11 @@ func openStorage(dir string) (*storage, error) {
 		return nil, ErrName
 	}
 	info, err := os.Lstat(abs)
-	if err != nil || !info.IsDir() || !trustedPath(abs, info, false) {
+	if err != nil || !info.IsDir() {
 		return nil, ErrName
+	}
+	if err = checkPath(abs, info, false); err != nil {
+		return nil, err
 	}
 	root, err := os.OpenRoot(abs)
 	if err != nil {
@@ -59,8 +62,11 @@ func openStorage(dir string) (*storage, error) {
 		return nil, ErrDisk
 	}
 	meta, e := root.Lstat(privateDir)
-	if e != nil || !meta.IsDir() || !trustedPath(filepath.Join(abs, privateDir), meta, true) {
+	if e != nil || !meta.IsDir() {
 		return nil, ErrName
+	}
+	if e = checkPath(filepath.Join(abs, privateDir), meta, true); e != nil {
+		return nil, e
 	}
 	ok = true
 	return &storage{root, abs}, nil
@@ -97,8 +103,14 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		}
 		return f, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || !trustedPath(filepath.Join(s.dir, path), info, true) {
+	if err != nil {
+		return nil, ErrDisk
+	}
+	if !info.Mode().IsRegular() {
 		return nil, ErrName
+	}
+	if err = checkPath(filepath.Join(s.dir, path), info, true); err != nil {
+		return nil, err
 	}
 	flags := os.O_RDONLY
 	if write {
@@ -109,9 +121,16 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		return nil, ErrDisk
 	}
 	actual, err := f.Stat()
-	if err != nil || !os.SameFile(info, actual) || write && !singleLink(f, actual) {
+	if err != nil {
+		err = ErrDisk
+	} else if !os.SameFile(info, actual) {
+		err = ErrName
+	} else if write {
+		err = checkLinks(f, actual)
+	}
+	if err != nil {
 		f.Close()
-		return nil, ErrName
+		return nil, err
 	}
 	return f, nil
 }
@@ -119,10 +138,16 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 func (s *storage) checkFile(f *os.File, path string) error {
 	actual, err := f.Stat()
 	named, ne := s.root.Lstat(path)
-	if err != nil || ne != nil || !actual.Mode().IsRegular() || !os.SameFile(actual, named) || !singleLink(f, actual) || !trustedPath(filepath.Join(s.dir, path), named, true) {
+	if err != nil || ne != nil {
+		return ErrDisk
+	}
+	if !actual.Mode().IsRegular() || !os.SameFile(actual, named) {
 		return ErrName
 	}
-	return nil
+	if err := checkLinks(f, actual); err != nil {
+		return err
+	}
+	return checkPath(filepath.Join(s.dir, path), named, true)
 }
 
 func digest(ctx context.Context, f io.ReaderAt, off, length int64) (string, error) {
@@ -134,7 +159,10 @@ func digest(ctx context.Context, f io.ReaderAt, off, length int64) (string, erro
 		}
 		n, err := io.CopyN(h, r, min(length, 1<<20))
 		if err != nil {
-			return "", ErrIntegrity
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return "", ErrIntegrity
+			}
+			return "", ErrDisk
 		}
 		length -= n
 	}
@@ -188,10 +216,13 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 	same := pe == nil && pinned.Mode().IsRegular() && os.SameFile(expected, pinned)
 	if err == nil || same {
 		defer func() {
-			if s.root.Remove(pin) != nil && result == nil {
+			if err := s.root.Remove(pin); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				result = ErrDisk
 			}
 		}()
+	}
+	if pe != nil {
+		return ErrDisk
 	}
 	if !same {
 		return ErrName
@@ -207,7 +238,10 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 		return ErrDisk
 	}
 	final, err := s.root.Lstat(name)
-	if err != nil || !final.Mode().IsRegular() || !os.SameFile(expected, final) {
+	if err != nil {
+		return ErrDisk
+	}
+	if !final.Mode().IsRegular() || !os.SameFile(expected, final) {
 		return ErrCollision
 	}
 	return syncDestination(s.root)

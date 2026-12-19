@@ -64,7 +64,7 @@ func send(w http.ResponseWriter, status int, data any) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	consolehttp.Protect(h)
-	if r.Context().Err() != nil {
+	if s.stopped() || r.Context().Err() != nil {
 		send(w, http.StatusServiceUnavailable, nil)
 		return
 	}
@@ -110,7 +110,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
-		if r.Context().Err() != nil {
+		if s.stopped() || r.Context().Err() != nil {
 			s.mu.Unlock()
 			send(w, http.StatusServiceUnavailable, nil)
 			return

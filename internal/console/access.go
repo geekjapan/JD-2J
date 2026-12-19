@@ -53,17 +53,27 @@ type session struct {
 type digest = [sha256.Size]byte
 
 type Server struct {
-	db     *download.Engine
-	policy network.Policy
-	origin string
-	assets http.Handler
-	mu     sync.Mutex
+	db       *download.Engine
+	policy   network.Policy
+	origin   string
+	assets   http.Handler
+	stopping <-chan struct{}
+	mu       sync.Mutex
 	config
 	live     atomic.Pointer[catalog]
 	sessions map[digest]session
 	log      []Entry
 	guest    rateWindow
 	streams  chan struct{}
+}
+
+func (s *Server) stopped() bool {
+	select {
+	case <-s.stopping:
+		return true
+	default:
+		return false
+	}
 }
 
 var account = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,23}$`)
@@ -213,6 +223,9 @@ func (s *Server) pair(now time.Time) (Pair, bool) {
 func (s *Server) Command(line string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped() {
+		return false
+	}
 	args := strings.Fields(line)
 	if len(args) == 2 && args[0] == "revoke" || len(args) == 3 && args[0] == "grant" && s.role(args[2]) != "" {
 		now := time.Now()

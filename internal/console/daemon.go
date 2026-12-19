@@ -69,17 +69,18 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	server := &http.Server{
-		BaseContext:    func(net.Listener) context.Context { return ctx },
 		MaxHeaderBytes: 16384, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0),
 	}
 	served := make(chan error, 1)
-	start := func() error {
+	start := func(worker context.Context) error {
 		var err error
 		handler, err = New(db, origin, fixture, assets)
 		if err != nil {
 			return err
 		}
+		handler.stopping = worker.Done()
+		server.BaseContext = func(net.Listener) context.Context { return worker }
 		server.Handler = handler
 		if _, err := fmt.Fprintln(out, origin); err != nil {
 			return errors.New("cannot announce listener")
@@ -90,7 +91,7 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		}()
 		go func() {
 			scanner := bufio.NewScanner(input)
-			for scanner.Scan() && ctx.Err() == nil {
+			for scanner.Scan() && worker.Err() == nil {
 				if scanner.Text() == "stop" {
 					cancel()
 					return
@@ -116,6 +117,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		}
 	}
 	err = db.Watch(ctx, start, stop)
+	if errors.Is(err, download.ErrDisk) {
+		return errors.Join(err, shutdownErr)
+	}
 	if shutdownErr != nil {
 		return shutdownErr
 	}

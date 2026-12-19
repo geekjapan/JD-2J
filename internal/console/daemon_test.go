@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -169,6 +170,47 @@ func TestShutdownRefusesNewRequests(t *testing.T) {
 	}
 	if got := call(t, s, admin.Token, "jobs", "", 200); strings.Contains(string(got), "stale") {
 		t.Fatal("accepted work after shutdown")
+	}
+}
+
+func TestDaemonReportsWorkerFailure(t *testing.T) {
+	dir := privateDir(t)
+	origin := httptest.NewServer(http.NotFoundHandler())
+	defer origin.Close()
+	queue, err := download.Open(dir, download.Options{FixtureOrigin: origin.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = queue.Add(download.Spec{URL: origin.URL, Name: "file"})
+	if queue.Close() != nil || err != nil {
+		t.Fatal("setup job", err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, ".jd2j", "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("CREATE TRIGGER full BEFORE UPDATE OF state ON jobs WHEN NEW.state='running' BEGIN SELECT RAISE(ABORT,'storage'); END")
+	if db.Close() != nil || err != nil {
+		t.Fatal("setup failure", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err = Run(ctx, []string{"-dir", dir}, strings.NewReader(""), io.Discard, nil, origin.URL)
+	if !errors.Is(err, download.ErrDisk) {
+		t.Fatal("daemon lost worker failure", err)
+	}
+}
+
+func TestWorkerCancellationBlocksAdmission(t *testing.T) {
+	s := testServer(t, local)
+	admin := pair(t, s, "admin")
+	worker, stop := context.WithCancelCause(t.Context())
+	s.stopping = worker.Done()
+	stop(download.ErrDisk)
+	call(t, s, admin.Token, "jobs", `{"name":"new","url":"https://example.org/file"}`, 503)
+	call(t, s, "", "pair", "{}", 503)
+	if s.Command("revoke " + admin.Code) {
+		t.Fatal("accepted terminal command during shutdown")
 	}
 }
 

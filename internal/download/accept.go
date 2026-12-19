@@ -203,8 +203,11 @@ func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNo
 func (t *transfer) authorize() (time.Time, error) {
 	var data []byte
 	var principal string
-	if t.db.QueryRow("SELECT principal,intent FROM operations WHERE id=? AND state='accepted'", t.job.ID).Scan(&principal, &data) != nil {
-		return time.Time{}, api.Denied
+	if err := t.db.QueryRow("SELECT principal,intent FROM operations WHERE id=? AND state='accepted'", t.job.ID).Scan(&principal, &data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, api.Denied
+		}
+		return time.Time{}, ErrDisk
 	}
 	x, err := api.Decode[Intent](data)
 	if err != nil || x.Plan == nil {
