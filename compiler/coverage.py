@@ -100,6 +100,9 @@ def compare(inspector, base, oracles):
     stopped = False
     for rt in batch.RUNTIMES:
         observed = observations[rt] = {}
+        if oracles[rt] is None:
+            failures[rt] = {name: ['not-run'] for name in lab.replay.CASES}
+            continue
         for name, case in lab.replay.CASES.items():
             if stopped:
                 break
@@ -267,6 +270,7 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
     cache = cache.resolve()
     if (
         cache.is_relative_to(ROOT)
+        or ROOT.is_relative_to(cache)
         or cache.stat().st_mode & 0o077
         or destination.parent != cache
         or destination.exists()
@@ -297,8 +301,7 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
     for rt in batch.RUNTIMES:
         folder = comparison.with_name(comparison.name + '-' + rt)
         private_input(cache, folder, tree=True)
-        batch.evaluate(rt, folder, records)
-        oracles[rt] = batch.oracle(folder)
+        oracles[rt] = batch.evaluate(rt, folder, records)
     if (
         batch.read(settings) != opts
         or batch.digest(inspector) != digest

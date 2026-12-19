@@ -11,6 +11,7 @@ import (
 
 	backend "github.com/geekjapan/JD-2J/compiler/wasm"
 	"github.com/geekjapan/JD-2J/internal/broker"
+	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
 	"github.com/geekjapan/JD-2J/internal/observation"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
@@ -82,21 +83,15 @@ func (c Check) metadata(input *url.URL) ([]ir.Node, string, error) {
 	if err != nil || base.Scheme != "https" || strings.ContainsAny(f.Base, "?#\\") || base.RawPath != "" || strings.Contains(base.Path, "\\") {
 		return nil, "", api.Invalid
 	}
+	segments := strings.Split(base.Path, "/")
+	if strings.Contains(base.Path, "//") || slices.Contains(segments, ".") || slices.Contains(segments, "..") {
+		return nil, "", api.Invalid
+	}
 	parts := []string{f.Group, f.Object, f.Version}
 	for _, part := range parts {
-		if part == "" {
-			return append(body, node("not.found", "void")), "", nil
-		}
 		if len(part) > 256 || part == "." || part == ".." || url.PathEscape(part) != part || strings.ContainsAny(part, ";?&=:@+$") {
 			return nil, "", api.Invalid
 		}
-	}
-	candidate := base.JoinPath(parts...).String()
-	if candidate != strings.TrimSuffix(base.String(), "/")+"/"+strings.Join(parts, "/") {
-		return nil, "", api.Invalid
-	}
-	if _, err = network.Parse(candidate); err != nil {
-		return nil, "", api.Invalid
 	}
 	name, size := f.Name, f.Size
 	if f.PreviousName != "" {
@@ -104,6 +99,19 @@ func (c Check) metadata(input *url.URL) ([]ir.Node, string, error) {
 	}
 	if f.PreviousSize != nil {
 		size = f.PreviousSize
+	}
+	if slices.Contains(parts, "") {
+		if (name != "" && !filename.Valid(name)) || (size != nil && *size < 0) {
+			return nil, "", api.Invalid
+		}
+		return append(body, node("not.found", "void")), "", nil
+	}
+	candidate := base.JoinPath(parts...).String()
+	if candidate != strings.TrimSuffix(base.String(), "/")+"/"+strings.Join(parts, "/") {
+		return nil, "", api.Invalid
+	}
+	if _, err = network.Parse(candidate); err != nil {
+		return nil, "", api.Invalid
 	}
 	if size == nil {
 		return nil, "", api.Invalid

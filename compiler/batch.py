@@ -164,6 +164,7 @@ def evaluate(runtime, folder, records):
     ):
         raise Rejected('comparison_mismatch')
     attempts = {}
+    reference = None
     if (folder / 'observed.json').exists():
         reference = oracle(folder)
         observed = read(folder / 'observed.json')
@@ -175,6 +176,7 @@ def evaluate(runtime, folder, records):
     elif (
         not rejected
         or rejected != lab.failure(folder)
+        or any((folder / name).exists() for name in ('java.json', 'java-observed.json', 'attempts.json'))
         or any(
             errors.get(name) != ['unsupported' if case['job'] in rejected else 'not-run']
             for name, case in cases.items()
@@ -197,7 +199,10 @@ def evaluate(runtime, folder, records):
             states[name] = dict(status=state, differences=diff or [])
         if artifact and refusal:
             raise Rejected('conflicting_outcomes')
+        if artifact and reference is None:
+            raise Rejected('missing_observations')
         row['variants'][runtime] = assessment(artifact, refusal, states)
+    return reference
 
 
 def assessment(artifact, refusal, states):
@@ -259,6 +264,7 @@ def run(cache, ledger, items, dest):
     os.umask(0o077)
     if (
         cache.is_relative_to(ROOT)
+        or ROOT.is_relative_to(cache)
         or cache.stat().st_mode & 0o077
         or ledger.parent != cache
         or not items.resolve().is_relative_to(cache)

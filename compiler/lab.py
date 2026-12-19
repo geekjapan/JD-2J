@@ -371,6 +371,7 @@ def run(cache, ledger, folder, runtime='dsl'):
     os.umask(0o077)
     if (
         cache.is_relative_to(ROOT)
+        or ROOT.is_relative_to(cache)
         or folder.parent != cache
         or folder.exists()
         or cache.stat().st_mode & 0o077

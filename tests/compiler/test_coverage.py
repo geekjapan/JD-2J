@@ -317,3 +317,10 @@ class Coverage(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, 'private_inputs_required'):
                 coverage.run(base, base, base, base, base, base, '', base, target)
             self.assertEqual(target.read_bytes(), b'previous')
+            with (
+                patch.object(coverage, 'ROOT', base / 'checkout'),
+                patch.object(batch, 'digest') as digest,
+                self.assertRaisesRegex(Rejected, 'private_inputs_required'),
+            ):
+                coverage.run(base, base, base, base, base, target, '', base, base / 'output')
+            digest.assert_not_called()

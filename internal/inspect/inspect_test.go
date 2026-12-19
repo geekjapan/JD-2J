@@ -69,10 +69,19 @@ func TestInspectionBoundaries(t *testing.T) {
 			c.File.Object = bad
 			deny(c, "", api.Invalid)
 		}
+		c.File.Group = ""
+		c.File.Object = ".."
+		deny(c, "", api.Invalid)
 		c.File.Object = "id"
-		for _, path := range []string{"/a//b", "/a/./b", "/a/../b", "/a/%2E%2E/b", "/a%5Cb"} {
-			c.File.Base = "https://files.example" + path
-			deny(c, "", api.Invalid)
+		c.File.Name = "aux.bin"
+		deny(c, "", api.Invalid)
+		c.File.Name = "f.bin"
+		for _, group := range []string{"", "dir"} {
+			c.File.Group = group
+			for _, path := range []string{"/a//b", "/a/./b", "/a/../b", "/a/%2E%2E/b", "/a%5Cb"} {
+				c.File.Base = "https://files.example" + path
+				deny(c, "", api.Invalid)
+			}
 		}
 		c.File.Base = "https://files.example/b/"
 		c.File.Name = "a\ufffe\uffff.bin"

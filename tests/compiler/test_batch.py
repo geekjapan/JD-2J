@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from compiler import batch, lab
+from compiler import batch, coverage, lab
 from compiler.lower import Rejected
 
 
@@ -105,6 +105,7 @@ class Batch(unittest.TestCase):
 
     def test_failed_comparison_registry(self):
         rows = batch.inventory(*inventory())
+        oracles = {}
         with TemporaryDirectory() as temp:
             for runtime in batch.RUNTIMES:
                 folder = Path(temp) / runtime
@@ -118,7 +119,11 @@ class Batch(unittest.TestCase):
                     self.assertRaises(Rejected),
                 ):
                     lab.experiment(folder.parent, {}, folder, runtime)
-                batch.evaluate(runtime, folder, rows)
+                oracles[runtime] = batch.evaluate(runtime, folder, rows)
+                (folder / 'java.json').write_bytes(b'changed')
+                with self.assertRaisesRegex(Rejected, 'missing_observations'):
+                    batch.evaluate(runtime, folder, rows)
+                (folder / 'java.json').unlink()
                 summary = batch.read(folder / 'summary.json')
                 summary['outcomes']['missing'] = 'equal'
                 (folder / 'summary.json').write_text(json.dumps(summary))
@@ -132,6 +137,18 @@ class Batch(unittest.TestCase):
                 self.assertEqual(v['cases'], {'unsupported': 3, 'not-run': 5})
                 self.assertEqual(v['executed'], 0)
                 self.assertEqual(v['classes'], {'unsupported': 1, 'not-run': 3})
+
+        with patch.object(coverage, 'execute') as execute:
+            observed, failures = coverage.compare(None, None, oracles)
+        execute.assert_not_called()
+        for runtime in batch.RUNTIMES:
+            self.assertEqual(observed[runtime], {})
+            self.assertEqual(failures[runtime], dict.fromkeys(lab.replay.CASES, ['not-run']))
+        coverage.references(rows, [], {})
+        self.assertEqual(
+            coverage.summarize(rows, failures)['features'],
+            {'unsupported': 1, 'not-run': 2, 'unmeasured': 1},
+        )
 
     def test_mixed_comparisons(self):
         rows = batch.inventory(*inventory())
