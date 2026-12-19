@@ -1,0 +1,82 @@
+schema: "1.0"
+manifest:
+  schema: "1.0"
+  api: "1.0"
+  id: session-example
+  version: "1.0.0"
+  kind: crawler
+  runtime: dsl
+  pattern: 'https://files\.example/item/[a-z0-9]+'
+  methods: [crawl_links]
+  permissions:
+    origins: ["https://files.example"]
+    features: [download, http, links, metadata, session]
+  limits:
+    millis: 1000
+    memory_bytes: 1048576
+    steps: 64
+    requests: 1
+    response_bytes: 65536
+  source:
+    repository: local
+    revision: "1"
+    file: plugins/examples/session.md
+    sha256: 6fd2682bfcd7e2a7f06e2e547bc8056b438383935258f29148263282c93f7c26
+    license: LicenseRef-Project
+    copyright: JD-2J contributors
+functions:
+  - method: crawl_links
+    body:
+      - {at: {line: 3, column: 1}, op: let, type: void, name: page, args: [
+          {at: {line: 3, column: 1}, op: http.session.get, type: string, args: [
+            {at: {line: 3, column: 1}, op: input, type: string}]}]}
+      - at: {line: 4, column: 1}
+        op: if
+        type: void
+        args:
+          - {at: {line: 4, column: 1}, op: eq, type: bool, args: [
+              {at: {line: 4, column: 1}, op: http.status, type: i32},
+              {at: {line: 4, column: 1}, op: i32, type: i32, text: "200"}]}
+        body:
+          - at: {line: 5, column: 1}
+            op: let
+            type: void
+            name: name
+            args:
+              - at: {line: 5, column: 1}
+                op: regex
+                type: string
+                args:
+                  - at: {line: 5, column: 1}
+                    op: json.string
+                    type: string
+                    args:
+                      - {at: {line: 5, column: 1}, op: html.attr, type: string, args: [
+                          {at: {line: 5, column: 1}, op: var, name: page, type: string},
+                          {at: {line: 5, column: 1}, op: text, type: string, text: a},
+                          {at: {line: 5, column: 1}, op: text, type: string, text: data-item}]}
+                      - {at: {line: 5, column: 1}, op: text, type: string, text: name}
+                  - {at: {line: 5, column: 1}, op: text, type: string, text: '^([a-z]+\.bin)$'}
+          - at: {line: 6, column: 1}
+            op: let
+            type: void
+            name: target
+            args:
+              - at: {line: 6, column: 1}
+                op: resolve
+                type: string
+                args:
+                  - {at: {line: 6, column: 1}, op: input, type: string}
+                  - {at: {line: 6, column: 1}, op: html.attr, type: string, args: [
+                      {at: {line: 6, column: 1}, op: var, name: page, type: string},
+                      {at: {line: 6, column: 1}, op: text, type: string, text: a},
+                      {at: {line: 6, column: 1}, op: text, type: string, text: href}]}
+          - {at: {line: 7, column: 1}, op: link, type: void, args: [
+              {at: {line: 7, column: 1}, op: var, name: target, type: string}]}
+          - {at: {line: 7, column: 1}, op: filename, type: void, args: [
+              {at: {line: 7, column: 1}, op: var, name: name, type: string}]}
+          - {at: {line: 7, column: 1}, op: download, type: void, args: [
+              {at: {line: 7, column: 1}, op: var, name: target, type: string},
+              {at: {line: 7, column: 1}, op: var, name: name, type: string}]}
+        else:
+          - {at: {line: 4, column: 1}, op: fail, type: void, name: unavailable}

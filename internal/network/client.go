@@ -29,8 +29,11 @@ type Policy struct {
 }
 
 func Parse(raw string) (*url.URL, error) {
+	if len(raw) > 8192 {
+		return nil, ErrDenied
+	}
 	u, err := url.Parse(raw)
-	if err != nil || len(raw) > 8192 || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
 		strings.ContainsAny(u.Host, "%\\") || strings.HasSuffix(u.Host, ":") || strings.HasSuffix(u.Hostname(), ".") {
 		return nil, ErrDenied
 	}
@@ -157,6 +160,13 @@ func Client(p Policy) *http.Client {
 	t.base = &http.Transport{DialContext: t.dialContext, DisableCompression: true, ForceAttemptHTTP2: true,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second, IdleConnTimeout: 30 * time.Second,
 		MaxConnsPerHost: p.MaxConnections, MaxResponseHeaderBytes: 1 << 20}
+	// An internal transport retry would bypass the request budget and current grant.
+	if p.Reauthorize != nil {
+		t.base.DisableKeepAlives = true
+		t.base.ForceAttemptHTTP2 = false
+		t.base.Protocols = new(http.Protocols)
+		t.base.Protocols.SetHTTP1(true)
+	}
 	if p.FixtureOrigin != "" && p.FixtureRoots != nil {
 		t.base.TLSClientConfig = &tls.Config{RootCAs: p.FixtureRoots, MinVersion: tls.VersionTLS12}
 	}

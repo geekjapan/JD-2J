@@ -16,7 +16,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 
 ## プラグインの仕様と検証
 
-[Runtime API](docs/PLUGIN_API.md)、[Plugin IR](docs/PLUGIN_IR.md)、[DSL](docs/DSL_SPEC.md) は版1.0です。自作の [Hoster・Crawler](plugins/examples/plugins.go) と [DSL の例](plugins/examples/direct.yaml) を使って、許可範囲とデータの往復を検証できます。受入結果は [M1 の転送](docs/verification/M1.md)、[M2 の契約](docs/verification/M2.md)、[M3 の Java 互換試験](docs/verification/M3.md) に記録しています。通常版では上流 Java クラスの実行を無効にしています。
+[Runtime API](docs/PLUGIN_API.md)、[Plugin IR](docs/PLUGIN_IR.md)、[DSL](docs/DSL_SPEC.md) は版1.0です。自作の [Hoster・Crawler](plugins/examples/plugins.go) と [DSL の例](plugins/examples/direct.yaml) を使って、許可範囲とデータの往復を検証できます。受入結果は [M1 の転送](docs/verification/M1.md)、[M2 の契約](docs/verification/M2.md)、[M3 の Java 互換試験](docs/verification/M3.md)、[M4 の DSL 実行](docs/verification/M4.md) に記録しています。通常版では上流 Java クラスの実行を無効にしています。
 
 ## M0 で分かったこと
 

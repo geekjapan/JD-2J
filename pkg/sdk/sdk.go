@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
@@ -94,6 +95,12 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 	if h.received.Add(int64(len(out.Body))) > int64(h.m.Limits.ResponseBytes) {
 		return api.Response{}, api.Limit
 	}
+	if len(out.Location) > 8192 || !utf8.ValidString(out.Location) {
+		return api.Response{}, api.Invalid
+	}
+	if ctx.Err() != nil {
+		return api.Response{}, api.Public(ctx.Err())
+	}
 	return out, nil
 }
 
@@ -138,6 +145,9 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	if out.URL != "" && !m.Permissions.Allows(out.URL, "") {
 		return empty, api.Denied
 	}
+	if len(out.Links) > 0 && m.Kind != "crawler" {
+		return empty, api.Denied
+	}
 	if len(out.Links) > 256 {
 		return empty, api.Limit
 	}
@@ -148,6 +158,9 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	}
 	if out.Metadata != nil && !slices.Contains(m.Permissions.Features, "metadata") {
 		return empty, api.Denied
+	}
+	if err := ctx.Err(); err != nil {
+		return empty, api.Public(err)
 	}
 	return out, nil
 }

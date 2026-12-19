@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
+	"sync/atomic"
 	"testing"
 )
 
@@ -64,5 +66,35 @@ func TestRedirectPolicy(t *testing.T) {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
+	}
+}
+
+func TestAuthorizedSingleSend(t *testing.T) {
+	var requests, checks atomic.Int32
+	var revoked atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(204)
+			return
+		}
+		revoked.Store(true)
+		panic(http.ErrAbortHandler)
+	}))
+	defer srv.Close()
+	c := Client(Policy{FixtureOrigin: srv.URL, Reauthorize: func(*url.URL) bool { checks.Add(1); return !revoked.Load() }})
+	defer c.CloseIdleConnections()
+	res, err := c.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if _, err := c.Get(srv.URL); err == nil {
+		t.Fatal("closed connection succeeded")
+	}
+	if checks.Load() != 2 || requests.Load() != 2 {
+		t.Fatalf("%d requests after %d authorizations", requests.Load(), checks.Load())
+	}
+	if _, err := c.Get(srv.URL); !errors.Is(err, ErrDenied) || checks.Load() != 3 || requests.Load() != 2 {
+		t.Fatal("lost revocation", err)
 	}
 }
