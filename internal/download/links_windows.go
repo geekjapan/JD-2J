@@ -29,7 +29,7 @@ func mkdirPrivate(_ *os.Root, dir string) error {
 func checkPath(path string, info os.FileInfo, private bool) error {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return ErrDisk
+		return pathError(err)
 	}
 	return checkACL(sd, info, private)
 }

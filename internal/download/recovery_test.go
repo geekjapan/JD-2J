@@ -104,6 +104,17 @@ func TestReadFailureKeepsCheckpoint(t *testing.T) {
 	assertFile(t, dir, j.Name, payload)
 }
 
+func TestStageErrors(t *testing.T) {
+	for _, x := range []struct{ err, want error }{
+		{os.ErrNotExist, ErrIntegrity}, {pathError(os.ErrNotExist), ErrIntegrity},
+		{ErrName, ErrName}, {os.ErrPermission, ErrDisk}, {syscall.EIO, ErrDisk}, {pathError(syscall.EIO), ErrDisk},
+	} {
+		if got := stageError(x.err); got != x.want {
+			t.Errorf("stageError(%v) = %v, want %v", x.err, got, x.want)
+		}
+	}
+}
+
 func TestMissingStageRecovery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
 	defer srv.Close()
@@ -124,6 +135,12 @@ func TestMissingStageRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.fault = nil
+	watchNext(t, e, dir, srv)
+	state(t, e, j.ID, "failed")
+}
+
+func watchNext(t *testing.T, e *Engine, dir string, srv *httptest.Server) {
+	t.Helper()
 	other := add(t, e, Spec{URL: srv.URL, Name: "next"})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -147,8 +164,48 @@ func TestMissingStageRecovery(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	state(t, e, j.ID, "failed")
 	assertFile(t, dir, other.Name, []byte("ok"))
+}
+
+func TestMissingPin(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{Jobs: 1})
+	j := add(t, e, Spec{URL: srv.URL, Name: "lost", Priority: 10})
+	var hit, protected bool
+	e.fault = func(phase string) error {
+		if phase != "after-pin" || hit {
+			return nil
+		}
+		hit = true
+		err := e.root.Remove(stageName(j.ID) + ".verified")
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(32)) {
+			protected = true
+			return nil
+		}
+		return err
+	}
+	watchNext(t, e, dir, srv)
+	if !hit {
+		t.Fatal("missing verification point")
+	}
+	if protected {
+		assertFile(t, dir, j.Name, []byte("ok"))
+		return
+	}
+	if state(t, e, j.ID, "failed").Failure != ErrIntegrity.Error() {
+		t.Fatal("missing pin was not recorded as a verification failure")
+	}
+	absent(t, filepath.Join(dir, j.Name))
+	e.fault = nil
+	if _, err := e.Control(j.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Run(t.Context(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dir, j.Name, []byte("ok"))
 }
 
 func TestLateStorageFailure(t *testing.T) {

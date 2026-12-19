@@ -86,6 +86,25 @@ func (s *storage) free(name string) error {
 
 func stageName(id string) string { return filepath.Join(privateDir, id+".part") }
 
+// Absence is fatal for shared metadata. Losing one job's working file only invalidates that job.
+func pathError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(ErrDisk, fs.ErrNotExist)
+	}
+	return ErrDisk
+}
+
+func stageError(err error) error {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return ErrIntegrity
+	case errors.Is(err, ErrName):
+		return ErrName
+	default:
+		return ErrDisk
+	}
+}
+
 func (s *storage) openStage(id string, write bool) (*os.File, error) {
 	if !filename.Valid(id) {
 		return nil, ErrName
@@ -99,32 +118,26 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 		}
 		if err := s.checkFile(f, path); err != nil {
 			f.Close()
-			return nil, err
+			return nil, stageError(err)
 		}
 		return f, nil
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrIntegrity
-	}
 	if err != nil {
-		return nil, ErrDisk
+		return nil, stageError(err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, ErrName
 	}
 	if err = checkPath(filepath.Join(s.dir, path), info, true); err != nil {
-		return nil, err
+		return nil, stageError(err)
 	}
 	flags := os.O_RDONLY
 	if write {
 		flags = os.O_RDWR
 	}
 	f, err := s.root.OpenFile(path, flags, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrIntegrity
-	}
 	if err != nil {
-		return nil, ErrDisk
+		return nil, stageError(err)
 	}
 	actual, err := f.Stat()
 	if err != nil {
@@ -136,7 +149,7 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 	}
 	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, stageError(err)
 	}
 	return f, nil
 }
@@ -144,8 +157,11 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 func (s *storage) checkFile(f *os.File, path string) error {
 	actual, err := f.Stat()
 	named, ne := s.root.Lstat(path)
-	if err != nil || ne != nil {
+	if err != nil {
 		return ErrDisk
+	}
+	if ne != nil {
+		return pathError(ne)
 	}
 	if !actual.Mode().IsRegular() || !os.SameFile(actual, named) {
 		return ErrName
@@ -215,11 +231,8 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 	// Pin the open, verified inode under the worker's private name before exposing it.
 	pin := stageName(id) + ".verified"
 	err = s.root.Link(stageName(id), pin)
-	if errors.Is(err, fs.ErrNotExist) {
-		return ErrIntegrity
-	}
 	if err != nil && !errors.Is(err, fs.ErrExist) {
-		return ErrDisk
+		return stageError(err)
 	}
 	pinned, pe := s.root.Lstat(pin)
 	same := pe == nil && pinned.Mode().IsRegular() && os.SameFile(expected, pinned)
@@ -231,7 +244,7 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 		}()
 	}
 	if pe != nil {
-		return ErrDisk
+		return stageError(pe)
 	}
 	if !same {
 		return ErrName
@@ -244,11 +257,11 @@ func (s *Engine) publish(ctx context.Context, id, name string, size int64, sum s
 	}
 	// Only a surviving hard link proves this publication belongs to the interrupted job.
 	if err = s.root.Link(pin, name); err != nil && !errors.Is(err, fs.ErrExist) {
-		return ErrDisk
+		return stageError(err)
 	}
 	final, err := s.root.Lstat(name)
 	if err != nil {
-		return ErrDisk
+		return stageError(err)
 	}
 	if !final.Mode().IsRegular() || !os.SameFile(expected, final) {
 		return ErrCollision
