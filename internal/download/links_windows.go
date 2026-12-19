@@ -27,15 +27,16 @@ func mkdirPrivate(_ *os.Root, dir string) error {
 }
 
 func trustedPath(path string, info os.FileInfo, private bool) bool {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	return err == nil && trustedACL(sd, info, private)
+}
+
+func trustedACL(sd *windows.SECURITY_DESCRIPTOR, info os.FileInfo, private bool) bool {
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	if !ok || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return false
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return false
-	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false
 	}
@@ -74,21 +75,31 @@ func trustedPath(path string, info os.FileInfo, private bool) bool {
 // Windows does not expose directory fsync. Reconcile process interruption by file identity.
 func syncDestination(*os.Root) error { return nil }
 
-func privateLink(root *os.Root, name string, info os.FileInfo) bool {
-	path := filepath.Join(root.Name(), name)
+func (s *storage) privateFile(name string) error {
+	path := filepath.Join(s.dir, name)
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return false
+		return err
 	}
-	// Reading the contents would race SQLite's deny-read sharing mode.
-	handle, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	// Read ACL, type and link count from one handle without requesting file data.
+	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return false
+		return err
 	}
-	f := os.NewFile(uintptr(handle), path)
+	f := os.NewFile(uintptr(h), path)
 	defer f.Close()
-	current, err := f.Stat()
-	return err == nil && os.SameFile(info, current) && singleLink(f, current)
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !trustedACL(sd, info, true) || !singleLink(f, info) {
+		return ErrName
+	}
+	return nil
 }
 
 func singleLink(f *os.File, _ os.FileInfo) bool {

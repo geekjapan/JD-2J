@@ -10,6 +10,28 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestJournalInspectionNeedsNoFileData(t *testing.T) {
+	dir := private(t)
+	s, err := openStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.root.Close()
+	file := "queue.db-journal"
+	path, err := windows.UTF16PtrFromString(filepath.Join(dir, privateDir, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(path, windows.GENERIC_WRITE, 0, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	if err = s.checkPrivate(file); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTrustedOwnerRights(t *testing.T) {
 	path := filepath.Join(private(t), "owned")
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")

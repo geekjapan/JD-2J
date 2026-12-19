@@ -304,7 +304,7 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 	assertFile(t, dir, high.Name, []byte("older"))
 }
 
-func TestJournalAndPinCleanup(t *testing.T) {
+func TestPinCleanup(t *testing.T) {
 	dir := private(t)
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
@@ -323,6 +323,15 @@ func TestJournalAndPinCleanup(t *testing.T) {
 	}
 	absent(t, filepath.Join(dir, stageName(j.ID)))
 	absent(t, filepath.Join(dir, stageName(j.ID)+".verified"))
+}
+
+func TestJournalLinks(t *testing.T) {
+	dir := private(t)
+	e, err := openStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.root.Close()
 	if err := os.WriteFile(filepath.Join(dir, "other"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -331,9 +340,6 @@ func TestJournalAndPinCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(privateDir, file)
-		if err := e.root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Fatal(err)
-		}
 		if err := e.root.Link("other", path); err != nil {
 			t.Fatal(err)
 		}

@@ -68,17 +68,12 @@ PRAGMA user_version=1;`
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
 	for attempt := 0; ; attempt++ {
-		info, err := s.root.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) && file != "queue.db" {
+		err := s.privateFile(name)
+		if err == nil || file != "queue.db" && errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		if err == nil {
-			if !info.Mode().IsRegular() {
-				return ErrName
-			}
-			if trustedPath(filepath.Join(s.dir, name), info, true) && privateLink(s.root, name, info) {
-				return nil
-			}
+		if errors.Is(err, ErrName) {
+			return err
 		}
 		// A journal may be busy, unlinked or replaced while a different worker commits.
 		if attempt == 5 || !strings.HasPrefix(file, "queue.db-") {
