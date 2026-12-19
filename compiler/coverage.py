@@ -49,27 +49,27 @@ def execute(binary, runtime, request):
             capture_output=True,
             timeout=15,
         )
+        output = proc.stdout
+        fault = None
+        if proc.returncode:
+            code = proc.stderr.strip().decode('ascii', errors='replace')
+            fault = code if code in ('different_cookie', 'different_requests') else 'runtime_' + code
+            if proc.returncode != 1 or output or fault not in lab.FAULTS:
+                fault = 'runtime_exit'
     except OSError:
         return dict(fault='not-started')
-    except subprocess.TimeoutExpired:
-        return dict(fault='runtime_timeout')
-    if proc.returncode:
-        code = proc.stderr.strip().decode('ascii', errors='replace')
-        fault = code if code in ('different_cookie', 'different_requests') else 'runtime_' + code
-        if proc.returncode != 1 or proc.stdout or fault not in lab.FAULTS:
-            return dict(fault='runtime_exit')
-        return dict(fault=fault)
+    except subprocess.TimeoutExpired as error:
+        output, fault = error.stdout, 'runtime_timeout'
     try:
-        result = json.loads(proc.stdout)
-        if not isinstance(result, dict):
-            return dict(fault='runtime_invalid_output')
-        if result.pop('transfer_allowed') is not False or result.pop('replay') is not True:
-            return dict(fault='runtime_unsafe_result')
-        if isinstance(result.get('result'), dict) and 'plan' in result['result']:
-            return dict(fault='runtime_unsafe_result')
+        result = lab.read_observation(output or b'', packaged=True)
+        if fault or not isinstance(result, dict):
+            return dict(fault=fault or 'runtime_invalid_output')
+        del result['transfer_allowed'], result['replay']
         return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
+    except Rejected as error:
+        return dict(fault=error.reason)
     except (KeyError, TypeError, ValueError, RecursionError):
-        return dict(fault='runtime_invalid_output')
+        return dict(fault=fault or 'runtime_invalid_output')
 
 
 def compare(inspector, base, oracles):

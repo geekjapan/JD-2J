@@ -71,6 +71,6 @@ pluginctl inspect -runtime wasm < check.json
 
 ## 許可済みの接続先を調べる
 
-`crawl_links` と `check_availability` に限り、利用権限を確認した公開先で `replay` を省き、`pluginctl inspect -live "$ORIGIN" < check.json` と指定する。`ORIGIN` は入力の URL と同じオリジンを別途指定する。オリジンには任意のパスが含まれるため、送信前に JSON の URL を確認する。`output_origin` はリンクの返却用で、別のサーバーへの追従許可には使わない。自動試験では実サイトに接続しない。
+`crawl_links` と `check_availability` に限り、利用権限を確認した公開先で `replay` を省き、`pluginctl inspect -live "$ORIGIN" < check.json` と指定する。`ORIGIN` は入力の URL と同じオリジンを別途指定する。パスは JSON の `url` に含め、送信前に確認する。`output_origin` はリンクの返却用で、別のサーバーへの追従許可には使わない。自動試験では実サイトに接続しない。
 
 [実行上限と命令](DSL_SPEC.md)・[設計判断](adr/0010-native-inspection.md)・[検証済み範囲の集計](COMPATIBILITY.md) を参照。

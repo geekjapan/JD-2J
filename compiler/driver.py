@@ -39,7 +39,7 @@ def invoke(exe, payload, *options):
     result = subprocess.run([str(exe), *options], input=data, capture_output=True, timeout=15)
     if result.returncode:
         match = re.fullmatch(rb'(?:(\d+:\d+) )?([a-z_]+)\s*', result.stderr)
-        if match:
+        if result.returncode == 1 and not result.stdout and match:
             raise Rejected(match[2].decode(), match[1].decode() if match[1] else None)
         raise Rejected('backend_failure')
     return result.stdout

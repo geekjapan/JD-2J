@@ -135,6 +135,29 @@ def packet(case, dsl):
     )
 
 
+def read_observation(raw, *, packaged=False):
+    duplicate = False
+
+    def fields(pairs):
+        nonlocal duplicate
+        data = dict(pairs)
+        duplicate |= len(data) != len(pairs)
+        if packaged:
+            for key, value in pairs:
+                if (
+                    key == 'plan'
+                    or (key == 'transfer_allowed' and value is not False)
+                    or (key == 'replay' and value is not True)
+                ):
+                    raise Rejected('runtime_unsafe_result')
+        return data
+
+    value = json.loads(raw.decode('utf-8'), object_pairs_hook=fields)
+    if duplicate:
+        raise ValueError('duplicate field')
+    return value
+
+
 def convert(job, obs):
     flags = {'follow', 'exclusive', 'cookie', 'available'}
     keys = flags | {'result', 'requests'}
@@ -241,17 +264,29 @@ def compare(folder, exe, rejected, runtime):
                 del data['dsl']
                 data['wasm'] = b64encode(module).decode()
                 hashes['wasm'] = sha256(module).hexdigest()
-            attempts[name] = hashes
-            native[name] = convert(job, json.loads(invoke(exe, data)))
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             continue
+        attempts[name] = hashes
+        try:
+            result = convert(job, read_observation(invoke(exe, data)))
+            if not differential.complete(name, result, metadata=True):
+                raise ValueError('invalid observation')
+            native[name] = result
+        except OSError:
+            native[name] = dict(fault='not-started')
+        except subprocess.TimeoutExpired:
+            native[name] = dict(fault='runtime_timeout')
+        except subprocess.SubprocessError:
+            native[name] = dict(fault='runtime_exit')
         except Rejected as error:
             if error.reason in FAULTS:
                 native[name] = dict(fault=error.reason)
-            elif error.reason != 'backend_failure':
+            elif error.reason.startswith('load_') or error.reason in ('unsupported', 'limit', 'invalid'):
                 native[name] = None
-        except (KeyError, TypeError, ValueError):
-            native[name] = None
+            else:
+                native[name] = dict(fault='runtime_exit')
+        except (KeyError, TypeError, ValueError, RecursionError):
+            native[name] = dict(fault='runtime_invalid_output')
     (folder / 'attempts.json').write_text(json.dumps(attempts, sort_keys=True, indent=2) + '\n')
     failures = differences(java, native)
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
@@ -284,8 +319,10 @@ def failure(folder):
 
 
 def case_status(diff):
-    if diff in (['unsupported'], ['not-run']):
-        return diff[0]
+    if diff in (['not-run'], ['not-started']):
+        return 'not-run'
+    if diff == ['unsupported']:
+        return 'unsupported'
     return 'different' if diff else 'equal'
 
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from compiler import batch, coverage, lab
 from compiler.lower import Rejected
 from test_batch import inventory
+from test_outcomes import oracles
 
 
 def examples():
@@ -116,22 +117,84 @@ class Coverage(unittest.TestCase):
             call.return_value = subprocess.CompletedProcess([], 2, b'', b'crash')
             self.assertEqual(coverage.execute('inspector', 'wasm', req), {'fault': 'runtime_exit'})
 
-    def test_case_failures_are_preserved(self):
-        oracle = {}
-        for name, case in lab.replay.CASES.items():
-            row = oracle[name] = dict(requests=[], error=None, retry_ms=None)
-            if case['job'] == 'host':
-                row.update(
-                    normalized='https://files.example/a',
-                    metadata=dict(name='a', size=1),
-                    follow=True,
-                    exclusive=True,
-                    plan=None,
+    def test_unsafe_output_stops_both_runtimes(self):
+        proc = subprocess.CompletedProcess
+        oracle = oracles()
+        for unsafe in (
+            proc([], 1, b'{"transfer_allowed":true}', b'sentinel'),
+            proc([], 0, b'{"replay":false}'),
+            proc([], 0, b'{"result":{"plan":{}}}'),
+            proc([], 0, b'{"result":{"api":1,"api":2},"replay":false}'),
+            proc([], 0, b'{"transfer_allowed":true,"transfer_allowed":false,"replay":true}'),
+            subprocess.TimeoutExpired('sentinel', 15, output=b'{"replay":false}'),
+        ):
+            with (
+                self.subTest(unsafe=unsafe),
+                patch('compiler.coverage.subprocess.run', side_effect=[unsafe]) as run,
+            ):
+                observed, failures = coverage.compare(
+                    'inspector', 'https://files.example/b', dict.fromkeys(batch.RUNTIMES, oracle)
                 )
-            else:
-                row['cookie'] = True
-                if case['job'] == 'crawl':
-                    row.update(links=[], follow=False)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(observed['wasm'], {})
+                self.assertEqual(
+                    failures['dsl'],
+                    dict.fromkeys(oracle, ['not-run']) | {'metadata': ['runtime_unsafe_result']},
+                )
+                self.assertEqual(failures['wasm'], dict.fromkeys(oracle, ['not-run']))
+
+    def test_translated_errors_reach_ledger(self):
+        proc = subprocess.CompletedProcess
+        attempts = [
+            FileNotFoundError('sentinel'),
+            subprocess.TimeoutExpired('sentinel', 15),
+            proc([], 2, b'', b'load_unsupported'),
+            proc([], 1, b'', b'sentinel'),
+            proc([], 0, b'not json'),
+            proc([], 0, b'null'),
+            proc([], 1, b'', b'load_denied'),
+            proc([], 1, b'', b'runtime_limit'),
+        ]
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            lab.read_observation(b'{"cookie":false,"cookie":true}')
+        records = examples()
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'java-observed.json').write_text(json.dumps(oracles()))
+            for job in ('host', 'crawl', 'retry'):
+                target = folder / 'converted' / job
+                target.mkdir(parents=True)
+                (target / 'plugin.yaml').write_text('{"manifest":{"methods":["check_availability"]}}')
+            with patch('compiler.driver.subprocess.run', side_effect=attempts):
+                failures, _ = lab.compare(folder, 'compat', {}, 'dsl')
+            self.assertNotIn('sentinel', (folder / 'observed.json').read_text())
+        self.assertEqual(
+            failures,
+            {
+                'metadata': ['not-started'],
+                'existing': ['runtime_timeout'],
+                'missing': ['runtime_exit'],
+                'redirect': ['runtime_exit'],
+                'missing-location': ['runtime_invalid_output'],
+                'not-found': ['runtime_invalid_output'],
+                'rate-limit': ['unsupported'],
+                'after-redirect': ['runtime_limit'],
+            },
+        )
+        for row in records.values():
+            if row['scope']:
+                for name, trial in row['variants']['dsl']['cases'].items():
+                    trial.update(status=lab.case_status(failures[name]), differences=failures[name])
+        coverage.references(records, [], {})
+        stats = coverage.summarize(records, dict(dsl={}, wasm={}))
+        self.assertEqual(stats['execution_errors'], 3)
+        self.assertEqual(stats['semantic_differences'], 0)
+        self.assertEqual(stats['not_run'], 1)
+        self.assertEqual(stats['unsupported'], 1)
+        self.assertEqual(lab.case_status(failures['metadata']), 'not-run')
+
+    def test_case_failures_are_preserved(self):
+        oracle = oracles()
         ok = dict(
             result=dict(api='1.0', status='ok'),
             requests=[],
