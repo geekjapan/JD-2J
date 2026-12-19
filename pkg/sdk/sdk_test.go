@@ -107,6 +107,26 @@ func (c *clock) Sleep(ctx context.Context, _ int64) error {
 	return ctx.Err()
 }
 
+type expired struct{ *retained }
+
+func (p expired) Invoke(parent context.Context, r api.Request, h api.Host) (api.Result, error) {
+	ctx, cancel := context.WithTimeout(parent, 0)
+	defer cancel()
+	if err := h.Sleep(ctx, 1); err != api.Limit {
+		return api.Result{}, err
+	}
+	_, err := h.Fetch(ctx, api.Fetch{Method: "GET", URL: r.URL})
+	return api.Result{}, err
+}
+
+func TestHostDeadline(t *testing.T) {
+	p := expired{&retained{Hoster: examples.Hoster{Origin: origin}}}
+	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
+	if _, err := sdk.Execute(t.Context(), p, r, fixture{}, grant(p.Manifest())); err != api.Limit {
+		t.Fatal(err)
+	}
+}
+
 func TestHostLifetime(t *testing.T) {
 	p := &retained{Hoster: examples.Hoster{Origin: origin}}
 	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}

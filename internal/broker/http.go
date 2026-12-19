@@ -30,12 +30,9 @@ type host struct {
 
 // Dispatch authorizes and executes exactly one installed variant, including on ambiguous failures.
 func Dispatch(ctx context.Context, variants []api.Plugin, preferred string, r api.Request, current func(string) api.Grant) (api.Result, sdk.Selection, error) {
-	p, choice, err := sdk.Select(variants, preferred)
+	p, choice, err := sdk.Select(variants, preferred, r, current)
 	if err != nil {
 		return api.Result{}, choice, err
-	}
-	if current == nil {
-		return api.Result{}, choice, api.Invalid
 	}
 	out, err := Execute(ctx, p, r, func() api.Grant { return current(choice.Runtime) })
 	return out, choice, err

@@ -7,6 +7,8 @@ import (
 
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"github.com/tetratelabs/wazero"
+	guest "github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 )
 
 // Construct small, valid probes without a toolchain or binary fixtures.
@@ -25,13 +27,14 @@ func probe(module, field string, pages byte, instructions ...byte) []byte {
 		section(2, append(item, 0, 0)...)
 		index = 1
 	}
-	section(3, 1, 0)
+	// The second function is an empty marker called from inside the loop probe.
+	section(3, 2, 0, 0)
 	if pages != 0 {
 		section(5, 1, 0, pages)
 	}
 	section(7, 1, 3, 'r', 'u', 'n', 0, index)
-	body := append([]byte{1, byte(len(instructions) + 2), 0}, instructions...)
-	section(10, append(body, 0x0b)...)
+	body := append([]byte{2, byte(len(instructions) + 2), 0}, instructions...)
+	section(10, append(body, 0x0b, 2, 0, 0x0b)...)
 	return b
 }
 
@@ -68,24 +71,38 @@ func TestWASMIsolation(t *testing.T) {
 }
 
 func TestWASMStop(t *testing.T) {
-	loop := probe("", "", 0, 0x03, 0x40, 0x0c, 0, 0x0b)
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	loop := probe("", "", 0, 0x03, 0x40, 0x10, 1, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b)
+	run := func(ctx context.Context, want error, enter func()) {
+		entered := false
+		ctx = experimental.WithFunctionListenerFactory(ctx, experimental.FunctionListenerFactoryFunc(func(def guest.FunctionDefinition) experimental.FunctionListener {
+			if def.Index() != 1 {
+				return nil
+			}
+			return experimental.FunctionListenerFunc(func(ctx context.Context, _ guest.Module, _ guest.FunctionDefinition, _ []uint64, _ experimental.StackIterator) {
+				if ctx.Err() == nil {
+					entered = true
+					enter()
+				}
+			})
+		}))
+		if err := new(invocation).run(ctx, loop, 65536, "run"); err != want || !entered {
+			t.Fatalf("entered=%v err=%v want=%v", entered, err, want)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	if err := new(invocation).run(ctx, loop, 65536, "run"); err != api.Limit {
-		t.Fatal(err)
-	}
+	run(ctx, api.Limit, func() {})
 	elapsed := time.Since(deadline)
-	ctx, stop := context.WithCancel(t.Context())
+	guard, release := context.WithTimeout(t.Context(), 3*time.Second)
+	defer release()
+	ctx, stop := context.WithCancel(guard)
 	defer stop()
 	at := make(chan time.Time, 1)
-	time.AfterFunc(40*time.Millisecond, func() { at <- time.Now(); stop() })
-	if err := new(invocation).run(ctx, loop, 65536, "run"); err != api.Cancelled {
-		t.Fatal(err)
-	}
+	run(ctx, api.Cancelled, func() { time.AfterFunc(25*time.Millisecond, func() { at <- time.Now(); stop() }) })
 	delay := time.Since(<-at)
 	if elapsed > 2*time.Second || delay > 2*time.Second {
 		t.Fatal(elapsed, delay)
 	}
-	t.Logf("wasm-stop deadline_us=%d cancel_us=%d", elapsed.Microseconds(), delay.Microseconds())
+	t.Logf("wasm-stop deadline_us=%d cancel_us=%d reached=2", elapsed.Microseconds(), delay.Microseconds())
 }

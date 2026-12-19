@@ -10,9 +10,12 @@ type Selection struct {
 }
 
 // Select compares installed native variants of one plugin before any invocation.
-// URL, method and grants are rechecked by Execute for the selected variant.
-func Select(variants []api.Plugin, preferred string) (api.Plugin, Selection, error) {
+// Execute rechecks the request and the current grant after selection.
+func Select(variants []api.Plugin, preferred string, r api.Request, current func(string) api.Grant) (api.Plugin, Selection, error) {
 	var none Selection
+	if current == nil {
+		return nil, none, api.Invalid
+	}
 	if preferred != "" && preferred != "dsl" && preferred != "wasm" {
 		return nil, none, api.Unsupported
 	}
@@ -57,6 +60,13 @@ func Select(variants []api.Plugin, preferred string) (api.Plugin, Selection, err
 		if byRuntime["dsl"] == nil {
 			runtime = "wasm"
 		}
+	}
+	check := func(name string) error { return current(name).Request(byRuntime[name].Manifest(), r) }
+	if err := check(runtime); err != nil {
+		if reason != "dsl_first" || err != api.Denied || check("wasm") != nil {
+			return nil, none, err
+		}
+		runtime, reason = "wasm", "dsl_denied"
 	}
 	return byRuntime[runtime], Selection{ID: id, Runtime: runtime, Reason: reason}, nil
 }
