@@ -21,6 +21,16 @@ func TestInspectionCLI(t *testing.T) {
 	if err := call(query + "\n"); err != nil || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"status":"ok"`) {
 		t.Fatal(err, out.String())
 	}
+	for _, path := range []string{`/\ud83d\ude80`, `/\ufffd`, "/�", `/\\ud800`} {
+		if err := call(strings.ReplaceAll(query, "/in", path)); err != nil {
+			t.Fatalf("valid string %q: %v", path, err)
+		}
+	}
+	for _, path := range []string{`/\ud800`, `/\uDc00`, `/\ud800a`, `/\ud800\ud801`, `/\ud800\\udc00`, `/\udfff\ud800`} {
+		if err := call(strings.ReplaceAll(query, "/in", path)); !errors.Is(err, api.Invalid) || out.Len() != 0 {
+			t.Fatalf("unpaired surrogate %q: %v", path, err)
+		}
+	}
 	for key, reason := range map[string]string{"cookie": "different_cookie", "url": "different_requests"} {
 		wrong := strings.Replace(query, `"code":200`, `"code":200,"cookie":"session=private"`, 1)
 		if key == "url" {
@@ -36,6 +46,7 @@ func TestInspectionCLI(t *testing.T) {
 		strings.Replace(query, `"code":200`, `"code":200,"code":500`, 1),
 		strings.Replace(query, `"replay"`, `"REPLAY"`, 1),
 		strings.Replace(query, `"steps"`, `"ſteps"`, 1),
+		strings.Replace(strings.Replace(query, "/in", `/\ud800`, 1), "/in", "/�", 1),
 		query + strings.Repeat(" ", api.MaxDocument),
 		"\xff" + query,
 	} {

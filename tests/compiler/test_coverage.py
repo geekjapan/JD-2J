@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -272,6 +273,41 @@ class Coverage(unittest.TestCase):
         self.assertEqual(stats['not_run'], 3)
         self.assertEqual(stats['semantic_differences'], 1)
         self.assertEqual(stats['features']['partial'], 0)
+
+    def test_cli_errors_hide_private_paths(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve() / 'sentinel'
+            for exists, reason in [(False, b'invalid_coverage_input'), (True, b'private_inputs_required')]:
+                if exists:
+                    base.mkdir()
+                run = subprocess.run(
+                    [sys.executable, '-m', 'compiler.coverage', *([str(base)] * 8), '--digest', '0' * 64],
+                    cwd=coverage.ROOT,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 1)
+                self.assertEqual(run.stdout, b'')
+                self.assertEqual(run.stderr.strip(), reason)
+
+    def test_nested_evidence_links(self):
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp).resolve()
+            folder = cache / 'batch'
+            part = folder / 'converted'
+            part.mkdir(parents=True, mode=0o700)
+            evidence = part / 'item.typed'
+            evidence.write_bytes(b'known')
+            if sys.platform != 'win32':
+                folder.chmod(0o700)
+                coverage.private_input(cache, folder, tree=True)
+                (part / 'analysis.json').symlink_to(evidence)
+                with self.assertRaisesRegex(Rejected, 'private_inputs_required'):
+                    coverage.private_input(cache, folder, tree=True)
+                (part / 'analysis.json').unlink()
+            (cache / 'alias').hardlink_to(evidence)
+            with self.assertRaisesRegex(Rejected, 'private_inputs_required'):
+                coverage.private_input(cache, folder, tree=True)
 
     def test_private_run_only(self):
         with TemporaryDirectory() as tmp:

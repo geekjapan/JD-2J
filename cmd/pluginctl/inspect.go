@@ -6,12 +6,40 @@ import (
 	"encoding/json"
 	"flag"
 	"io"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/geekjapan/JD-2J/internal/inspect"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
+
+// encoding/json silently replaces an unpaired UTF-16 escape in a URL with U+FFFD.
+func pairedSurrogates(raw []byte) bool {
+	high := false
+	for i := 0; i < len(raw); i++ {
+		var code uint64
+		if raw[i] == '\\' {
+			i++
+			if i < len(raw) && raw[i] == 'u' {
+				if len(raw)-i < 5 {
+					return false
+				}
+				var err error
+				code, err = strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+				if err != nil {
+					return false
+				}
+				i += 4
+			}
+		}
+		if high != (code >= 0xdc00 && code <= 0xdfff) {
+			return false
+		}
+		high = code >= 0xd800 && code <= 0xdbff
+	}
+	return !high
+}
 
 // The typed decoder accepts duplicate and case-folded names, including replay and url.
 func uniqueFields(dec *json.Decoder, depth int) bool {
@@ -50,7 +78,7 @@ func inspectLink(ctx context.Context, args []string, in io.Reader, out io.Writer
 		return api.Invalid
 	}
 	raw, err := io.ReadAll(io.LimitReader(in, api.MaxDocument+1))
-	if err != nil || len(raw) > api.MaxDocument || !utf8.Valid(raw) {
+	if err != nil || len(raw) > api.MaxDocument || !utf8.Valid(raw) || !pairedSurrogates(raw) {
 		return api.Invalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))

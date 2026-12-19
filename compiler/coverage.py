@@ -6,7 +6,9 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 from urllib.parse import urlsplit
 
 from compiler import batch, lab
@@ -243,6 +245,23 @@ def summarize(records, failures):
     )
 
 
+def private_input(cache, path, *, tree=False):
+    if path == cache or not path.is_relative_to(cache) or path.resolve() != path:
+        raise Rejected('private_inputs_required')
+    pending = [path]
+    while pending:
+        item = pending.pop()
+        info = item.lstat()
+        if info.st_mode & (0o077 if item == path else 0o022) or (
+            hasattr(os, 'geteuid') and info.st_uid != os.geteuid()
+        ):
+            raise Rejected('private_inputs_required')
+        if tree and stat.S_ISDIR(info.st_mode):
+            pending.extend(item.iterdir())
+        elif (tree and item == path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Rejected('private_inputs_required')
+
+
 def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings, destination):
     os.umask(0o077)
     cache = cache.resolve()
@@ -252,15 +271,15 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
         or destination.parent != cache
         or destination.exists()
         or destination.is_symlink()
-        or any(
-            p.is_symlink() or not p.resolve().is_relative_to(cache) or p.stat().st_mode & 0o077
-            for p in (inventory, ledger, edges, comparison, settings)
-        )
         or not inspector.is_absolute()
         or inspector.is_symlink()
+        or not inspector.is_file()
         or batch.digest(inspector) != digest
     ):
         raise Rejected('private_inputs_required')
+    for path in (inventory, ledger, edges, settings):
+        private_input(cache, path)
+    private_input(cache, comparison, tree=True)
     pins = batch.read(batch.DATA / 'plugins.json')
     hashes = pins['sha256']
     snap = batch.read(ROOT / 'upstream/manifests/snapshots.json')['trunk']
@@ -277,8 +296,7 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
     oracles = {}
     for rt in batch.RUNTIMES:
         folder = comparison.with_name(comparison.name + '-' + rt)
-        if folder.is_symlink() or folder.stat().st_mode & 0o077:
-            raise Rejected('private_inputs_required')
+        private_input(cache, folder, tree=True)
         batch.evaluate(rt, folder, records)
         oracles[rt] = batch.oracle(folder)
     if (
@@ -320,7 +338,7 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
     for name in (
         'cache',
         'inventory',
@@ -333,4 +351,17 @@ if __name__ == '__main__':
     ):
         parser.add_argument(name, type=Path)
     parser.add_argument('--digest', required=True)
-    print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
+    try:
+        print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
+    except Rejected as error:
+        sys.exit(error.reason)
+    except (
+        argparse.ArgumentError,
+        OSError,
+        LookupError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+    ):
+        sys.exit('invalid_coverage_input')
