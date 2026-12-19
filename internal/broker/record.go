@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -137,10 +138,14 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 				return nil, api.Invalid
 			}
 			var timeout net.Error
+			var op *net.OpError
 			switch {
+			case errors.Is(sample.Err, context.Canceled), errors.Is(sample.Err, network.ErrDenied):
+				return nil, api.Denied
 			case errors.Is(sample.Err, context.DeadlineExceeded) || errors.As(sample.Err, &timeout) && timeout.Timeout():
 				step.Failure = "timeout"
-			case errors.Is(sample.Err, network.ErrUnavailable):
+			case errors.Is(sample.Err, network.ErrUnavailable), errors.Is(sample.Err, io.EOF),
+				errors.Is(sample.Err, io.ErrUnexpectedEOF), errors.As(sample.Err, &op):
 				step.Failure = "connection"
 			default:
 				return nil, api.Unsupported

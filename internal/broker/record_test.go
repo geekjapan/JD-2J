@@ -198,6 +198,26 @@ func TestReplayBudget(t *testing.T) {
 	}
 }
 
+type childDeadline struct{ sequence }
+
+func (childDeadline) Invoke(ctx context.Context, _ api.Request, h api.Host) (api.Result, error) {
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	return api.Result{}, h.Sleep(short, 3000)
+}
+
+func TestCallerBudget(t *testing.T) {
+	p := childDeadline{}
+	r := api.Request{API: api.Version, Method: api.CrawlLinks, URL: fixtureOrigin + "/item/1"}
+	script := Replay{Clock: fixtureEpoch, Steps: []Exchange{{URL: r.URL, WaitMS: 3000, Code: 200}}}
+	if _, err := Execute(t.Context(), p, r, grant(p.Manifest())); err != api.Limit {
+		t.Fatal("live sleep outlived its caller", err)
+	}
+	if _, err := Inspect(t.Context(), p, r, observation.Input{}, script); err != api.Limit {
+		t.Fatal("virtual sleep outlived its caller", err)
+	}
+}
+
 func TestExpiredCaller(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
@@ -209,26 +229,44 @@ func TestExpiredCaller(t *testing.T) {
 }
 
 func TestTransportTimeout(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
+	testFault(t, "timeout", func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+}
+
+func TestTransportDisconnect(t *testing.T) {
+	testFault(t, "connection", func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conn.Close()
+	})
+}
+
+func testFault(t *testing.T, want string, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
 	defer server.Close()
 	client := server.Client()
-	client.Transport.(*http.Transport).ResponseHeaderTimeout = 60 * time.Millisecond
+	if want == "timeout" {
+		client.Transport.(*http.Transport).ResponseHeaderTimeout = 60 * time.Millisecond
+	} else {
+		client.Transport.(*http.Transport).ResponseHeaderTimeout = 5 * time.Second
+	}
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/item/a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res, cause := client.Transport.RoundTrip(req)
 	if cause == nil || res != nil || req.Context().Err() != nil {
-		t.Fatal("expected transport timeout")
+		t.Fatal("expected transport failure")
 	}
 	data, err := Record(server.URL, []Sample{{Request: req, Err: cause}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	script, err := OpenRecording(data)
-	if err != nil || script.Steps[0].Failure != "timeout" {
+	if err != nil || script.Steps[0].Failure != want {
 		t.Fatal(err)
 	}
 	m := sequence{}.Manifest()

@@ -43,6 +43,12 @@ func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFu
 	if caller.Err() != nil {
 		propagate()
 	}
+	if deadline, ok := caller.Deadline(); ok {
+		if outer, exists := ctx.Deadline(); !exists || deadline.Before(outer) {
+			limited, release := context.WithDeadline(ctx, deadline)
+			return limited, func() { stop(); release(); cancel(nil) }
+		}
+	}
 	return ctx, func() { stop(); cancel(nil) }
 }
 

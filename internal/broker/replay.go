@@ -71,6 +71,9 @@ func (h *playback) Sleep(ctx context.Context, ms int64) error {
 	if ms == 0 {
 		return nil
 	}
+	if limit, ok := ctx.Deadline(); ok && limit.Before(h.deadline) && time.Until(limit) <= time.Duration(ms)*time.Millisecond {
+		return api.Limit
+	}
 	i := len(h.events)
 	if i >= len(h.script.Steps) || ms < 0 || ms > h.script.Steps[i].WaitMS-h.waited {
 		h.mismatch = "requests"
