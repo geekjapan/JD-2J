@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jd-2j.invalid/schemas/dsl/1.1.json",
+  "$ref": "https://jd-2j.invalid/schemas/plugin-ir/1.1.json",
+  "properties": {
+    "manifest": {
+      "properties": {
+        "runtime": {"const": "dsl"}
+      }
+    }
+  }
+}

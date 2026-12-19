@@ -1,0 +1,112 @@
+package broker
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/geekjapan/JD-2J/internal/network"
+	"github.com/geekjapan/JD-2J/internal/observation"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+)
+
+// Exchange is a synthetic fixture. No request is dispatched to a remote endpoint.
+type Exchange struct {
+	URL       string `json:"url"`
+	Cookie    string `json:"cookie"`
+	SetCookie string `json:"set_cookie"`
+	Code      int    `json:"code"`
+	Location  string `json:"location"`
+}
+
+type Replay struct {
+	Clock int64      `json:"clock_ms"`
+	Steps []Exchange `json:"steps"`
+}
+
+type Observation struct {
+	observation.Report
+	Requests [][3]any `json:"requests"`
+	Cookie   bool     `json:"cookie"`
+}
+
+// Mismatch identifies a difference in a replay without exposing either request.
+type Mismatch string
+
+func (m Mismatch) Error() string { return "different_" + string(m) }
+
+type playback struct {
+	mismatch Mismatch
+	*host
+	script Replay
+	events [][3]any
+}
+
+func (h *playback) NowMS() int64 { return h.script.Clock }
+
+func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
+	i := len(h.events)
+	if i >= len(h.script.Steps) || req.Method != "GET" || req.URL.String() != h.script.Steps[i].URL {
+		h.mismatch = "requests"
+		return nil, network.ErrDenied
+	}
+	step := h.script.Steps[i]
+	if step.Code < 100 || step.Code > 599 {
+		return nil, network.ErrDenied
+	}
+	if req.Header.Get("Cookie") != step.Cookie {
+		h.mismatch = "cookie"
+		return nil, network.ErrDenied
+	}
+	h.events = append(h.events, [3]any{req.Method, req.URL.RequestURI(), step.Cookie != ""})
+	header := make(http.Header)
+	if step.SetCookie != "" {
+		header.Set("Set-Cookie", step.SetCookie)
+	}
+	if step.Location != "" {
+		header.Set("Location", step.Location)
+	}
+	return &http.Response{StatusCode: step.Code, Header: header, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+// Inspect grants only an isolated replay. Its transport has no network fallback.
+func Inspect(ctx context.Context, p api.Plugin, r api.Request, in observation.Input, script Replay) (Observation, error) {
+	var empty Observation
+	if p == nil || script.Clock <= 0 || len(script.Steps) > 64 {
+		return empty, api.Invalid
+	}
+	m := p.Manifest()
+	current := func() api.Grant {
+		return api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
+	}
+	base, c := newHost(m, current)
+	defer c.CloseIdleConnections()
+	h := &playback{host: base, script: script, events: make([][3]any, 0, len(script.Steps))}
+	h.transport = h
+	report, err := observation.Run(h.memory.Bind(ctx), p, r, h, current, in)
+	if h.mismatch != "" {
+		return empty, h.mismatch
+	}
+	if err != nil {
+		return empty, err
+	}
+	if len(h.events) != len(script.Steps) {
+		return empty, Mismatch("requests")
+	}
+	out := Observation{Report: report, Requests: h.events}
+	u, err := network.Parse(r.URL)
+	if err != nil {
+		return empty, api.Invalid
+	}
+	if jar := h.sessions[network.Origin(u)]; jar != nil {
+		for _, cookie := range jar.Cookies(u) {
+			for _, step := range script.Steps {
+				if cookie.String() == strings.SplitN(step.SetCookie, ";", 2)[0] {
+					out.Cookie = true
+				}
+			}
+		}
+	}
+	return out, nil
+}

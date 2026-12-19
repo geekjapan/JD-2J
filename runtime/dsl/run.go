@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/geekjapan/JD-2J/internal/filename"
+	"github.com/geekjapan/JD-2J/internal/observation"
 	"github.com/geekjapan/JD-2J/internal/quota"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	ir "github.com/geekjapan/JD-2J/pkg/pluginir"
@@ -21,6 +22,9 @@ func Load(data []byte) (api.Plugin, error) {
 	p, err := Parse(data)
 	if err != nil {
 		return nil, err
+	}
+	if p.Schema != ir.Version {
+		return nil, api.UnknownVersion
 	}
 	if p.Manifest.Runtime != "dsl" || len(p.Manifest.Dependencies) != 0 {
 		return nil, api.Unsupported
@@ -39,6 +43,20 @@ func Load(data []byte) (api.Plugin, error) {
 	return program{p}, nil
 }
 
+func LoadObservation(data []byte) (api.Plugin, error) {
+	p, err := Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	if p.Schema != ir.ObservationVersion {
+		return nil, api.UnknownVersion
+	}
+	if p.Manifest.Runtime != "dsl" {
+		return nil, api.Unsupported
+	}
+	return program{p}, nil
+}
+
 func (p program) Manifest() api.Manifest {
 	m := p.p.Manifest
 	m.Permissions.Origins = slices.Clone(m.Permissions.Origins)
@@ -48,8 +66,9 @@ func (p program) Manifest() api.Manifest {
 }
 
 type value struct {
-	s string
-	n int64
+	s       string
+	n       int64
+	missing bool
 }
 
 func boolean(b bool) value {
@@ -70,6 +89,7 @@ type execution struct {
 	location string
 	out      api.Result
 	done     bool
+	trace    *observation.State
 }
 
 func (p program) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Result, error) {
@@ -78,8 +98,18 @@ func (p program) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Res
 			continue
 		}
 		e := execution{ctx: ctx, host: h, input: r.URL, vars: map[string]value{}, steps: p.p.Manifest.Limits.Steps, memory: quota.For(ctx, p.p.Manifest.Limits.MemoryBytes), out: api.Result{API: api.Version}}
+		if p.p.Schema == ir.ObservationVersion {
+			e.trace = observation.Get(ctx)
+			if e.trace == nil {
+				return api.Result{}, api.Denied
+			}
+			e.out = e.trace.Start(r)
+		}
 		if err := e.block(fn.Body); err != nil {
 			return api.Result{}, err
+		}
+		if e.trace != nil {
+			return e.out, nil
 		}
 		if r.Method == api.PrepareDownload && e.out.Plan == nil || r.Method == api.FetchMetadata && e.out.Metadata == nil {
 			return api.Result{}, api.Invalid
@@ -137,7 +167,7 @@ func (e *execution) eval(n ir.Node) (value, error) {
 		e.vars[n.Name] = a[0]
 	case "var":
 		s = e.vars[n.Name].s
-		if n.Type != "string" {
+		if n.Type != "string" && n.Type != "optional" || e.vars[n.Name].missing {
 			return e.vars[n.Name], nil
 		}
 	case "text":
@@ -253,7 +283,17 @@ func (e *execution) eval(n ir.Node) (value, error) {
 	case "fail":
 		return zero, api.Fault(n.Name)
 	default:
-		return zero, api.Unsupported
+		if e.trace == nil {
+			return zero, api.Unsupported
+		}
+		v, err := e.observe(n.Op, a[0], a[1])
+		if err != nil {
+			return zero, err
+		}
+		if !e.memory.Charge(len(v.s)) {
+			return zero, api.Limit
+		}
+		return v, nil
 	}
 	if !e.memory.Charge(len(s)) {
 		return zero, api.Limit

@@ -14,6 +14,7 @@ import (
 )
 
 const Version = "1.0"
+const ObservationVersion = "1.1"
 
 type Program struct {
 	Schema    string       `json:"schema"`
@@ -79,8 +80,29 @@ var ops = map[string]signature{
 	"return":           {"void", nil, ""},
 }
 
+var observationOps = map[string]signature{
+	"property.text": {"optional", []string{"string"}, "metadata"},
+	"property.long": {"i64", []string{"string", "i64"}, "metadata"},
+	"previous.name": {"optional", nil, "metadata"},
+	"previous.size": {"i64", nil, "metadata"},
+	"is.null":       {"bool", []string{"optional"}, ""},
+	"required":      {"string", []string{"optional"}, ""},
+	"render":        {"string", []string{"optional"}, ""},
+	"widen":         {"i64", []string{"i32"}, ""},
+	"normalized":    {"string", nil, ""},
+	"normalize":     {"void", []string{"string"}, ""},
+	"exclusive":     {"void", nil, "session"},
+	"follow":        {"void", []string{"bool"}, "session"},
+	"visit":         {"void", []string{"string"}, "session"},
+	"redirect":      {"optional", nil, "http"},
+	"candidate":     {"void", []string{"string"}, "metadata"},
+	"available":     {"void", nil, "metadata"},
+	"not.found":     {"void", nil, ""},
+	"temporary":     {"void", []string{"i64"}, ""},
+}
+
 func (p Program) Validate() error {
-	if p.Schema != Version {
+	if p.Schema != Version && p.Schema != ObservationVersion {
 		return api.UnknownVersion
 	}
 	if err := p.Manifest.Validate(); err != nil {
@@ -89,7 +111,17 @@ func (p Program) Validate() error {
 	if len(p.Functions) != len(p.Manifest.Methods) {
 		return api.Invalid
 	}
-	v := validator{features: p.Manifest.Permissions.Features}
+	v := validator{features: p.Manifest.Permissions.Features, observation: p.Schema == ObservationVersion}
+	if v.observation {
+		for _, f := range v.features {
+			if !slices.Contains([]string{"metadata", "links", "session", "http"}, f) {
+				return api.Denied
+			}
+		}
+		if len(p.Manifest.Methods) != 1 || len(p.Manifest.Dependencies) != 0 || !slices.Contains([]api.Method{api.NormalizeURL, api.FetchMetadata, api.CrawlLinks, api.CheckAvailability}, p.Manifest.Methods[0]) {
+			return api.Unsupported
+		}
+	}
 	for i, f := range p.Functions {
 		if f.Method != p.Manifest.Methods[i] || len(f.Body) == 0 {
 			return api.Invalid
@@ -102,8 +134,9 @@ func (p Program) Validate() error {
 }
 
 type validator struct {
-	features []string
-	nodes    int
+	features    []string
+	observation bool
+	nodes       int
 }
 
 func (v *validator) block(body []Node, env map[string]string, depth int) error {
@@ -112,7 +145,7 @@ func (v *validator) block(body []Node, env map[string]string, depth int) error {
 		if err := v.node(n, env, depth, true); err != nil {
 			return err
 		}
-		if (n.Op == "return" || n.Op == "fail") && i != len(body)-1 {
+		if (n.Op == "return" || n.Op == "fail" || n.Op == "not.found" || n.Op == "temporary") && i != len(body)-1 {
 			return &Diagnostic{body[i+1].At, api.Invalid}
 		}
 	}
@@ -197,6 +230,9 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 		}
 	default:
 		sig, ok := ops[n.Op]
+		if !ok && v.observation {
+			sig, ok = observationOps[n.Op]
+		}
 		if !ok {
 			return &Diagnostic{n.At, api.Unsupported}
 		}
@@ -208,7 +244,7 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 				return bad
 			}
 		}
-		if sig.feature != "" && !slices.Contains(v.features, sig.feature) || n.Op == "http.session.get" && !slices.Contains(v.features, "http") {
+		if sig.feature != "" && !slices.Contains(v.features, sig.feature) || (n.Op == "http.session.get" || n.Op == "visit") && !slices.Contains(v.features, "http") {
 			return &Diagnostic{n.At, api.Denied}
 		}
 		switch n.Op {

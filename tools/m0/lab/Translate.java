@@ -1,6 +1,5 @@
 import com.sun.source.tree.*;
 import com.sun.source.util.*;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +12,8 @@ import javax.lang.model.util.Types;
 import javax.tools.*;
 
 public final class Translate {
+    private final boolean typed = Boolean.getBoolean("jd2j.typed");
+    private final SortedSet<String> dependencies = new TreeSet<>();
     private final Trees trees;
     private final Types types;
     private final CompilationUnitTree unit;
@@ -41,14 +42,20 @@ public final class Translate {
         return unit.getLineMap().getLineNumber(offset) + ":" + unit.getLineMap().getColumnNumber(offset);
     }
 
-    private IllegalArgumentException reject(Tree tree, String reason) {
-        return new IllegalArgumentException(reason + " at " + position(tree));
+    private static final class Rejection extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        Rejection(String reason) { super(reason); }
+    }
+
+    private Rejection reject(Tree tree, String reason) {
+        return new Rejection(reason + " at " + position(tree));
     }
 
     private String operation(TreePath path) {
         Tree tree = path.getLeaf();
         if (!(trees.getElement(path) instanceof ExecutableElement e)) throw reject(tree, "unresolved dependency");
         String signature = e.getEnclosingElement() + "." + e.getSimpleName() + types.erasure(e.asType());
+        if (typed) dependencies.add(signature);
         return switch (signature) {
             case "jd.plugins.DownloadLink.getDownloadURL()java.lang.String" -> "url";
             case "jd.plugins.DownloadLink.setUrlDownload(java.lang.String)void" -> "normalize";
@@ -78,7 +85,7 @@ public final class Translate {
                 if (signature.matches("java\\.lang\\.String\\.(replaceAll|replaceFirst|matches|split)\\(.*")
                         || signature.startsWith("java.util.regex."))
                     throw reject(tree, "semantic mismatch: regex");
-                throw reject(tree, "unsupported API " + signature);
+                throw reject(tree, "unsupported API");
             }
         };
     }
@@ -93,7 +100,7 @@ public final class Translate {
         switch (tree) {
             case BlockTree block -> block.getStatements().forEach(s -> node.add(lower(path, s)));
             case VariableTree v -> {
-                if (v.getInitializer() == null) throw reject(tree, "uninitialized local");
+                if (v.getInitializer() == null) throw reject(tree, "unsupported syntax: uninitialized local");
                 node.add(v.getName().toString());
                 node.add(lower(path, v.getInitializer()));
             }
@@ -211,18 +218,55 @@ public final class Translate {
             for (String name : names) {
                 var matches = type.getMembers().stream().filter(t -> t instanceof MethodTree m
                         && m.getName().contentEquals(name)).toList();
-                if (matches.size() != 1) throw reject(type, "missing or ambiguous method " + name);
+                if (matches.size() != 1) throw reject(type, "unsupported method selection");
                 var method = (MethodTree)matches.getFirst();
-                if (method.getBody() == null) throw reject(method, "no method body");
+                if (method.getBody() == null) throw reject(method, "unsupported syntax: no method body");
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
-                output.add(List.of(name, params, lower(TreePath.getPath(unit, method), method.getBody())));
+                var path = TreePath.getPath(unit, method);
+                dependencies.clear();
+                Object body = lower(path, method.getBody());
+                if (typed) {
+                    var executable = (ExecutableElement) trees.getElement(path);
+                    if (executable.getModifiers().contains(Modifier.SYNCHRONIZED) || executable.isVarArgs()
+                            || !executable.getTypeParameters().isEmpty())
+                        throw reject(method, "unsupported method modifiers");
+                    output.add(List.of(name, params, body, position(method), types.erasure(executable.asType()).toString(),
+                            new ArrayList<>(dependencies)));
+                } else {
+                    output.add(List.of(name, params, body));
+                }
             }
         }
         if (output.isEmpty()) throw new IllegalArgumentException("missing owner");
         return output;
     }
 
-    public static void main(String[] args) throws Exception {
+    private static void check(DiagnosticCollector<JavaFileObject> diagnostics, boolean parsing) {
+        for (var d : diagnostics.getDiagnostics()) {
+            if (d.getKind() != Diagnostic.Kind.ERROR) continue;
+            String code = d.getCode();
+            boolean missing = code.startsWith("compiler.err.cant.resolve") || code.equals("compiler.err.doesnt.exist")
+                    || code.equals("compiler.err.cant.access") || code.equals("compiler.err.class.file.not.found");
+            String reason = parsing ? "unsupported syntax" : (missing ? "unresolved input" : "semantic mismatch");
+            if (d.getLineNumber() > 0 && d.getColumnNumber() > 0)
+                reason += " at " + d.getLineNumber() + ":" + d.getColumnNumber();
+            throw new Rejection(reason);
+        }
+    }
+
+    public static void main(String[] args) {
+        try {
+            translate(args);
+        } catch (Rejection failure) {
+            System.err.println("JD2J_REJECT " + failure.getMessage());
+            System.exit(2);
+        } catch (Exception failure) {
+            System.err.println("manual review");
+            System.exit(1);
+        }
+    }
+
+    private static void translate(String[] args) throws Exception {
         Path file = Path.of(args[0]);
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
@@ -231,12 +275,13 @@ public final class Translate {
                     List.of("-proc:none", "-implicit:none", "-classpath", args[1]), null,
                     manager.getJavaFileObjectsFromPaths(List.of(file)));
             var unit = task.parse().iterator().next();
+            check(diagnostics, true);
             task.analyze();
-            for (var d : diagnostics.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR)
-                throw new IOException("unresolved input " + d.getCode() + " at " + d.getLineNumber() + ":" + d.getColumnNumber());
+            check(diagnostics, false);
             var methods = new Translate(task, unit).methods(args[3], Arrays.asList(args).subList(4, args.length));
             String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
-            System.out.println(json(List.of("m0.1", args[2], args[3], digest, methods)));
+            String format = Boolean.getBoolean("jd2j.typed") ? "typed/1" : "m0.1";
+            System.out.println(json(List.of(format, args[2], args[3], digest, methods)));
         }
     }
 }

@@ -14,9 +14,10 @@ def main():
         ['java', '-version'],
         ['go', 'version'],
         [sys.executable, '--version'],
-        [sys.executable, '-m', 'compileall', '-q', 'tools', 'tests', 'scripts'],
+        [sys.executable, '-m', 'compileall', '-q', 'tools', 'tests', 'scripts', 'compiler'],
         [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests/m0', '-v'],
         [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests/legacy', '-v'],
+        [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests/compiler', '-v'],
         [sys.executable, 'scripts/test/legacy.py'],
     ):
         subprocess.run(call, check=True)

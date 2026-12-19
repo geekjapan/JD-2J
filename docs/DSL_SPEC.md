@@ -56,3 +56,21 @@ HTTP は `http`、セッションは追加で `session`、リンクは `links`�
 要求は許可された GET のみ。Broker の追従を使うホスト操作では、リダイレクトを含む各要求と各応答本文を合算し、各接続先・権限を再検査する。[Go の Transport](https://pkg.go.dev/net/http#Transport) が内部で再送すると要求数の確認と再認可を通過しないため、再認可を伴う Broker とプラグイン計画の転送では要求ごとに新規の HTTP/1.1 接続を使う。各要求の遅延は増え得る。利用者が直接登録した一般転送の設定は維持する。追従は8回まで。HTTPS から HTTP への遷移を拒否する。セッション付きの場合だけ呼出しとオリジン（スキーム・ホスト・明示ポート）ごとの Cookie Jar を使う。送信ヘッダーを引き継がず、プラグインには生の Cookie を返さない。Cookie の有効期間は標準 Jar の実時計に従う。時刻に依存する差分試験には合成 Host を使う。
 
 [HTML トークナイザー](https://pkg.go.dev/golang.org/x/net@v0.65.0/html) に x/net v0.65.0 を追加し、その依存に合わせて x/sys を v0.51.0 に更新した。両方の固定版の LICENSE で BSD-3-Clause の表示を確認した。[ADR 0004](adr/0004-contracts.md) と同じく、配布時に実際の構成に応じた表示を付ける。
+
+## 1.1　オフラインの観測
+
+[1.1 の形式](../schemas/dsl/1.1.json) は [観測用 IR](PLUGIN_IR.md) に従う。実行には `LoadObservation` と専用の [入力・観測状態](../internal/observation/state.go) が必要になる。通常のダウンロードには接続しない。追加の型 `optional` は文字列、または値の欠落を表す。1.0 の構文解析、命令、実行 API は保持する。
+
+| 追加命令 | 動作 |
+|---|---|
+| property.text、property.long | 明示された名前の合成属性を取得。文字列の欠落は optional、整数の欠落は第2引数の i64 既定値 |
+| previous.name、previous.size | 現在のメタデータを読む。名称は optional、サイズは i64 で未設定時は −1 |
+| is.null、required、render | 欠落判定、必須文字列への変換、Java の文字列結合用の変換。欠落時の required は未対応、render は文字列 null |
+| widen | 符号付き i32 を i64 に拡張 |
+| normalized、normalize | 現在の正規化対象 URL の取得と設定 |
+| exclusive、follow | 新規セッションの排他設定を記録し、追従フラグを設定。初期状態は試験データで決める |
+| visit、redirect | 合成応答のセッション付き GET と Location 取得。visit は呼出し中1度まで。欠落と空の Location は未設定とみなす |
+| candidate、available | 転送不可の HTTPS 候補と、利用可能という観測結果を記録 |
+| not.found、temporary | 不在、または再試行までの非負 i64 ミリ秒を記録して終了。実行器の障害と区別し、自動で再試行しない |
+
+[差分試験](COMPILER.md) の比較対象は選定した入力と観測できる機能に限る。認証、課金、任意のネットワークやファイルを観測用入口から利用することはできない。

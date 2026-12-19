@@ -54,6 +54,13 @@ public final class Bridge {
             var field = plugin.getClass().getDeclaredField("dllink");
             field.setAccessible(true);
             result.put("normalized", link.getPluginPatternMatcher());
+            if (Boolean.getBoolean("jd2j.observations")) {
+                var metadata = new HashMap<String, Object>();
+                metadata.put("name", link.getFinalFileName());
+                long size = link.getVerifiedFileSize();
+                metadata.put("size", size == -1 ? null : size);
+                result.put("metadata", metadata);
+            }
             result.put("plan", field.get(plugin) == null ? null : Map.of(
                     "url", field.get(plugin), "filename", link.getFinalFileName(),
                     "size", link.getVerifiedFileSize(), "transfer_allowed", false));

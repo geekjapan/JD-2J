@@ -13,11 +13,23 @@ FIELDS = {
 }
 
 
-def complete(name, row):
+def complete(name, row, *, metadata=False):
+    if not isinstance(row, dict):
+        return False
     fields = FIELDS[CASES[name]['job']] | {'requests', 'error', 'retry_ms'}
-    if name in ('metadata', 'existing'):
-        fields.add('available')
-    if not isinstance(row, dict) or row.keys() != fields or not isinstance(row['requests'], list):
+    if 'plan' in fields:
+        if 'available' in row:
+            fields.add('available')
+        if metadata:
+            fields.add('metadata')
+            data = row.get('metadata')
+            if not isinstance(data, dict) or data.keys() != {'name', 'size'}:
+                return False
+            if data['name'] is not None and not isinstance(data['name'], str):
+                return False
+            if data['size'] is not None and type(data['size']) is not int:
+                return False
+    if row.keys() != fields or not isinstance(row['requests'], list):
         return False
     if row['error'] not in (None, 'not-found', 'temporary'):
         return False
@@ -42,22 +54,20 @@ def complete(name, row):
             or type(event[2]) is not bool
         ):
             return False
-    if name == 'missing':
-        return row['plan'] is None
-    if 'plan' in row:
+    if row.get('plan') is not None:
         plan = row['plan']
         return (
             isinstance(plan, dict)
             and plan.keys() == {'url', 'filename', 'size', 'transfer_allowed'}
             and isinstance(plan['url'], str)
-            and isinstance(plan['filename'], str)
-            and type(plan['size']) is int
+            and (plan['filename'] is None or isinstance(plan['filename'], str))
+            and (plan['size'] is None or type(plan['size']) is int)
             and plan['transfer_allowed'] is False
         )
     return True
 
 
-def compare(left, right):
+def compare(left, right, *, metadata=False):
     failures = {}
     if (left.keys() | right.keys()) - CASES.keys():
         failures['extra'] = ['unsupported']
@@ -66,10 +76,10 @@ def compare(left, right):
             failures[name] = ['not-run']
             continue
         a, b = left[name], right[name]
-        if not complete(name, a) or not complete(name, b):
+        if not complete(name, a, metadata=metadata) or not complete(name, b, metadata=metadata):
             failures[name] = ['unsupported']
             continue
-        different = sorted(k for k in a if json.dumps(a[k], sort_keys=True) != json.dumps(b[k], sort_keys=True))
+        different = sorted(k for k in a.keys() | b.keys() if k not in a or k not in b or a[k] != b[k])
         if different:
             failures[name] = different
     return failures
