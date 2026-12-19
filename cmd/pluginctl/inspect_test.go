@@ -1,0 +1,43 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+)
+
+func TestInspectionCLI(t *testing.T) {
+	const query = `{"url":"https://source.example/in","method":"check_availability","replay":{"steps":[{"url":"https://source.example/in","code":200}],"clock_ms":1}}`
+	var out bytes.Buffer
+	call := func(input string, args ...string) error {
+		t.Helper()
+		out.Reset()
+		return run(t.Context(), append([]string{"inspect"}, args...), strings.NewReader(input), &out)
+	}
+	if err := call(query + "\n"); err != nil || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"status":"ok"`) {
+		t.Fatal(err, out.String())
+	}
+	for _, bad := range []string{
+		"", query + query, "{" + `"secret":1,` + query[1:],
+		"{" + `"url":"https://other.example",` + query[1:],
+		strings.Replace(query, `"code":200`, `"code":200,"code":500`, 1),
+		strings.Replace(query, `"replay"`, `"REPLAY"`, 1),
+		strings.Replace(query, `"steps"`, `"ſteps"`, 1),
+		query + strings.Repeat(" ", api.MaxDocument),
+		"\xff" + query,
+	} {
+		if err := call(bad); !errors.Is(err, api.Invalid) || out.Len() != 0 {
+			t.Fatal("invalid JSON allowed", err)
+		}
+	}
+	if err := call(query, "-live", "https://source.example"); !errors.Is(err, api.Denied) || out.Len() != 0 {
+		t.Fatal("ambiguous network mode", err)
+	}
+	if err := call(query, "-runtime", "legacy"); !errors.Is(err, api.Unsupported) || out.Len() != 0 {
+		t.Fatal("runtime fallback", err)
+	}
+}

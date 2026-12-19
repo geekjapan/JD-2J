@@ -41,7 +41,11 @@ func Compile(data []byte) ([]byte, error) {
 		return nil, api.Unsupported
 	}
 	p.Manifest.Runtime = "wasm"
-	module, err := emit(p)
+	raw, err := p.Canonical()
+	if err != nil {
+		return nil, err
+	}
+	module, err := emit(p, raw)
 	return module.Code, err
 }
 
@@ -59,14 +63,15 @@ func Verify(data []byte) (Module, error) {
 	if !bytes.HasPrefix(custom, []byte(sectionName)) {
 		return Module{}, api.UnknownVersion
 	}
-	p, err := ir.Parse(custom[len(sectionName):])
+	raw := custom[len(sectionName):]
+	p, err := ir.Parse(raw)
 	if err != nil {
 		return Module{}, err
 	}
 	if p.Manifest.Runtime != "wasm" {
 		return Module{}, api.Unsupported
 	}
-	generated, err := emit(p)
+	generated, err := emit(p, raw)
 	if err != nil {
 		return Module{}, err
 	}
@@ -96,12 +101,8 @@ func (b *code) constant(v int64) {
 	}
 }
 
-func emit(p ir.Program) (Module, error) {
+func emit(p ir.Program, raw []byte) (Module, error) {
 	if err := machine.Supported(p); err != nil {
-		return Module{}, err
-	}
-	raw, err := p.Canonical()
-	if err != nil {
 		return Module{}, err
 	}
 	m := Module{Schema: p.Schema, Manifest: p.Manifest}

@@ -1,0 +1,279 @@
+"""Rebuild the private M10 ledger and compare packaged inspectors to the pinned Java observations."""
+
+import argparse
+from collections import Counter, defaultdict
+import json
+import os
+from pathlib import Path
+import subprocess
+from urllib.parse import urlsplit
+
+from compiler import batch, lab
+from compiler.driver import ROOT
+from compiler.lower import ROUTES, Rejected
+from tools.m0.report import CALL, component, rows
+
+
+def check(case, base):
+    job = case['job']
+    url = lab.fixture_url(case)
+    uri = urlsplit(url)
+    request = dict(method=ROUTES[job][1], url=url, replay=lab.exchanges(case))
+    if job in ('host', 'crawl'):
+        origins, _ = lab.inputs(job)
+        origins.remove(f'{uri.scheme}://{uri.netloc}')
+        choices = [o for o in origins if o.startswith(('https' if job == 'crawl' else uri.scheme) + '://')]
+        if len(choices) != 1:
+            raise Rejected('ambiguous_output_origin')
+        request['output_origin'] = choices[0]
+    if job == 'host':
+        request['file'] = dict(
+            base=base,
+            group=case['spaceid'],
+            object=case['fileid'] or '',
+            version=case['versionid'],
+            name=case['directname'],
+            size=case['directsize'],
+            previous_name=case.get('filename', ''),
+            previous_size=case.get('size'),
+        )
+    return request
+
+
+def execute(binary, runtime, request):
+    proc = subprocess.run(
+        [binary, 'inspect', '-runtime', runtime],
+        env={'PATH': '', 'JAVA_HOME': ''},
+        input=json.dumps(request).encode(),
+        capture_output=True,
+        timeout=15,
+    )
+    if proc.returncode:
+        fault = 'runtime_' + proc.stderr.strip().decode('ascii', errors='ignore')
+        if proc.returncode != 1 or fault not in lab.FAULTS:
+            raise Rejected('execution_failed')
+        return dict(fault=fault)
+    result = json.loads(proc.stdout)
+    if result.pop('transfer_allowed') is not False or result.pop('replay') is not True:
+        raise Rejected('unsafe_result')
+    return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
+
+
+def selected_calls(comparison, records):
+    chosen = {}
+    for owner, (job, _) in lab.ENTRIES.items():
+        selections = []
+        for runtime in batch.RUNTIMES:
+            if not records[owner]['variants'][runtime]['artifact']:
+                continue
+            folder = comparison.with_name(comparison.name + '-' + runtime)
+            source = records[owner]['source']
+            typed = batch.read(folder / Path(*owner.split('.')[-2:]).with_suffix('.typed'))
+            methods = batch.read(folder / 'converted' / job / 'analysis.json')['methods']
+            if (
+                typed[:4] != ['typed/1', 'r' + str(source['revision']), owner, source['sha256']]
+                or [dict(name=m[0], at=m[3], signature=m[4], dependencies=m[5]) for m in typed[4]] != methods
+                or [m['name'] for m in methods] != records[owner]['scope']['methods']
+            ):
+                raise Rejected('dependency_mismatch')
+            selections.append({d for m in methods for d in m['dependencies'] if '(' in d})
+        if len(selections) == 2 and selections[0] != selections[1]:
+            raise Rejected('dependency_mismatch')
+        chosen[owner] = selections[0] if selections else set()
+    return chosen
+
+
+def references(records, edges, selected):
+    uses = defaultdict(set)
+    for edge in edges:
+        owner = edge['source']
+        if owner in records and edge['kind'] in CALL:
+            uses[owner].add(edge['target'] + '#' + edge['method'])
+    for owner, row in records.items():
+        row['api_surface'] = sorted(uses[owner])
+        covered = selected.get(owner, set())
+        if not covered <= {s.replace('#', '.', 1) for s in uses[owner]}:
+            raise Rejected('dependency_mismatch')
+        row['scoped_references'] = sorted(s for s in uses[owner] if s.replace('#', '.', 1) in covered)
+
+
+def classify(row, attempts):
+    scope = row['scope']
+    unsupported, errors, differences, missing = [], [], [], []
+    if scope:
+        for runtime in batch.RUNTIMES:
+            expected = scope['cases']
+            variant = row['variants'][runtime]
+            if not expected or len(set(expected)) != len(expected) or set(variant['cases']) != set(expected):
+                raise Rejected('comparison_mismatch')
+            for name in expected:
+                trial = variant['cases'][name]
+                diff = trial['differences']
+                if trial['status'] != lab.case_status(diff):
+                    raise Rejected('comparison_mismatch')
+                for source, problems in (
+                    ('translated', diff),
+                    ('packaged', attempts[runtime].get(name, [])),
+                ):
+                    if not problems:
+                        continue
+                    mark = [source, runtime, name, problems]
+                    if problems == ['not-run']:
+                        missing.append(mark)
+                    elif problems in (['unsupported'], ['runtime_unsupported']):
+                        unsupported.append(mark)
+                    elif any(p.startswith('runtime_') for p in problems):
+                        errors.append(mark)
+                    else:
+                        differences.append(mark)
+    status = 'unmeasured'
+    if scope:
+        status = 'partial'
+        if missing:
+            status = 'not-run'
+        if errors:
+            status = 'error'
+        if unsupported:
+            status = 'unsupported'
+        if differences:
+            status = 'different'
+    return dict(
+        status=status,
+        full_class='unmeasured',
+        java_required='unmeasured',
+        redistribution=row['redistribution'],
+        gaps=row['gaps'],
+        api_families=sorted({component(s.split('#')[0]) for s in row['api_surface']}),
+        unsupported=unsupported,
+        execution_errors=errors,
+        semantic_differences=differences,
+        not_run=missing,
+    )
+
+
+def summarize(records, failures):
+    counts, levels, signals, gaps, families, kinds = (Counter() for _ in range(6))
+    surface, scoped = set(), set()
+    for row in records.values():
+        surface.update(row['api_surface'])
+        scoped.update(row['scoped_references'])
+        evidence = row['coverage'] = classify(row, failures)
+        counts[evidence['status']] += 1
+        kinds[row['kind']] += 1
+        levels[row['level']] += 1
+        signals.update(set(row['signals']))
+        gaps.update(set(row['gaps']))
+        families.update(evidence['api_families'])
+    return dict(
+        candidates=len(records),
+        kinds=kinds,
+        levels=levels,
+        features=counts,
+        api_classes=families,
+        signatures=dict(total=len(surface), in_selected_methods=len(scoped), outside=len(surface - scoped)),
+        classes_with_other_calls=sum(bool(set(r['api_surface']) - scoped) for r in records.values()),
+        risk_signals=signals,
+        test_gaps=gaps,
+        full_class_unmeasured=sum(r['coverage']['full_class'] == 'unmeasured' for r in records.values()),
+        java_required_unmeasured=sum(
+            r['coverage']['java_required'] == 'unmeasured' for r in records.values()
+        ),
+        held=sum(r['redistribution'] == 'HOLD' for r in records.values()),
+        unsupported=sum(bool(r['coverage']['unsupported']) for r in records.values()),
+        execution_errors=sum(bool(r['coverage']['execution_errors']) for r in records.values()),
+        not_run=sum(bool(r['coverage']['not_run']) for r in records.values()),
+        semantic_differences=sum(bool(r['coverage']['semantic_differences']) for r in records.values()),
+    )
+
+
+def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings, destination):
+    os.umask(0o077)
+    cache = cache.resolve()
+    if (
+        cache.is_relative_to(ROOT)
+        or cache.stat().st_mode & 0o077
+        or destination.parent != cache
+        or destination.exists()
+        or destination.is_symlink()
+        or any(
+            p.is_symlink() or not p.resolve().is_relative_to(cache) or p.stat().st_mode & 0o077
+            for p in (inventory, ledger, edges, comparison, settings)
+        )
+        or not inspector.is_absolute()
+        or inspector.is_symlink()
+        or batch.digest(inspector) != digest
+    ):
+        raise Rejected('private_inputs_required')
+    pins = batch.read(batch.DATA / 'plugins.json')
+    hashes = pins['sha256']
+    snap = batch.read(ROOT / 'upstream/manifests/snapshots.json')['trunk']
+    records = batch.inventory(
+        batch.checked_rows(inventory, hashes['inventory.jsonl']),
+        batch.checked_rows(ledger, hashes['rights.jsonl']),
+        snap,
+        pins['candidates'],
+    )
+    if batch.digest(edges) != hashes['edges.tsv']:
+        raise Rejected('snapshot_mismatch')
+    opts = batch.read(settings)
+    base = opts['base']
+    failures, observations = {}, {}
+    for rt in batch.RUNTIMES:
+        folder = comparison.with_name(comparison.name + '-' + rt)
+        if folder.is_symlink() or folder.stat().st_mode & 0o077:
+            raise Rejected('private_inputs_required')
+        batch.evaluate(rt, folder, records)
+        oracle = batch.oracle(folder)
+        observed = {key: execute(inspector, rt, check(case, base)) for key, case in lab.replay.CASES.items()}
+        observations[rt] = observed
+        failures[rt] = lab.differences(oracle, observed)
+    if (
+        batch.read(settings) != opts
+        or batch.digest(inspector) != digest
+        or batch.read(comparison / 'index.json')
+        != dict(
+            schema='1.0',
+            snapshot=snap,
+            inputs={k: hashes[k] for k in ('inventory.jsonl', 'rights.jsonl')},
+            records=records,
+        )
+    ):
+        raise Rejected('comparison_mismatch')
+    references(records, rows(edges), selected_calls(comparison, records))
+    if batch.digest(edges) != hashes['edges.tsv']:
+        raise Rejected('snapshot_mismatch')
+    summary = summarize(records, failures)
+    data = dict(
+        schema='1.0',
+        snapshot=snap,
+        inspector=digest,
+        settings=batch.digest(settings),
+        edges=hashes['edges.tsv'],
+        records=records,
+        observed=observations,
+        failures=failures,
+        summary=summary,
+    )
+    with destination.open('x', encoding='utf-8', newline='\n') as out:
+        json.dump(data, out, sort_keys=True, indent=2)
+        out.write('\n')
+    if summary['features']['partial'] != len(lab.ENTRIES) or any(failures.values()):
+        raise Rejected('incomplete_native_coverage')
+    return summary
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in (
+        'cache',
+        'inventory',
+        'ledger',
+        'edges',
+        'comparison',
+        'inspector',
+        'settings',
+        'destination',
+    ):
+        parser.add_argument(name, type=Path)
+    parser.add_argument('--digest', required=True)
+    print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))

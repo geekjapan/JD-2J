@@ -18,6 +18,8 @@ type program struct{ image backend.Module }
 
 func Load(data []byte) (api.Plugin, error)            { return load(data, ir.Version) }
 func LoadObservation(data []byte) (api.Plugin, error) { return load(data, ir.ObservationVersion) }
+func LoadInspection(data []byte) (api.Plugin, error)  { return load(data, ir.InspectionVersion) }
+
 func load(data []byte, schema string) (api.Plugin, error) {
 	m, err := backend.Verify(data)
 	if err != nil {
@@ -38,7 +40,7 @@ func (p program) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Res
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(m.Limits.Millis)*time.Millisecond)
 	defer cancel()
-	return machine.Run(ctx, m, p.image.Schema == ir.ObservationVersion, r, h, func(state *machine.State) error {
+	return machine.Run(ctx, m, p.image.Schema, r, h, func(state *machine.State) error {
 		calls := invocation{state: state, ops: p.image.Calls}
 		return calls.run(ctx, p.image.Code, m.Limits.MemoryBytes, string(r.Method))
 	})

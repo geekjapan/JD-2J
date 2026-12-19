@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -56,6 +58,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		flags.BoolVar(&batch, "batch", false, "run one queue snapshot per run line on stdin")
 	}
 	var opt download.Options
+	var certificate string
 	access := action == "get" || action == "run"
 	var size int64
 	if action == "get" || action == "add" {
@@ -72,6 +75,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		flags.Int64Var(&opt.BytesPerSecond, "rate", 0, "aggregate bytes/second, 0 means unlimited")
 		flags.DurationVar(&opt.Timeout, "timeout", 24*time.Hour, "deadline per job")
 		flags.StringVar(&opt.FixtureOrigin, "fixture-origin", "", "restrict to this literal loopback test origin")
+		flags.StringVar(&certificate, "fixture-cert", "", "base64 DER certificate for an HTTPS loopback fixture only")
 	}
 	bad := errors.New("invalid command or options, use jd2j help")
 	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
@@ -80,6 +84,23 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return nil
 	} else if err != nil {
 		return bad
+	}
+	if certificate != "" {
+		origin, err := network.Parse(opt.FixtureOrigin)
+		policy := network.Policy{FixtureOrigin: opt.FixtureOrigin}
+		if err != nil || origin.Scheme != "https" || policy.Check(origin) != nil || len(certificate) > 16384 {
+			return bad
+		}
+		der, err := base64.StdEncoding.Strict().DecodeString(certificate)
+		if err != nil {
+			return bad
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil || cert.VerifyHostname(origin.Hostname()) != nil {
+			return bad
+		}
+		opt.FixtureRoots = x509.NewCertPool()
+		opt.FixtureRoots.AddCert(cert)
 	}
 	switch action {
 	case "get", "add":

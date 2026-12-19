@@ -49,3 +49,16 @@ python3 -m compiler.repair "$D/batch-01/index.json" "$CLASS" dsl --approved-head
 Draft の公開権限がある場合だけ `--submit-authorized` を追加する。GitHub CLI が固定リポジトリの `repair/` に続く先頭12桁のブランチを検査する。GitHub の [適用中のルール](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) と [更新・削除の制限](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets) を照合する。リポジトリで更新と削除を両方とも禁止し、例外のない単一の有効なルールセットを確認できない場合、送信前に停止する。管理者は作成からレビューの終了まで保護を維持する。コマンド自体には保護の変更機能はない。完全なコミット ID が合えば作成する。作成後にもコミットと Draft 状態を照合する。API エラーやブランチ変更があれば、自動で再送せず GitHub 上の Draft とその履歴を確認する。
 
 通常の CI では PR 作成先をメモリ上の受信関数に置換し、自作の Java・DSL・WASM と合成した承認例で検査する。外部サイト、第三者のコード、実リリースを使わない。
+
+## 配布用バイナリと固定観測を比較する
+
+[検査コマンド](NATIVE.md) と変換成果物を別々に評価する。上記 `batch-01` の実験後、同じ環境の所有者専用領域で次を実行する。`EDGES` は M0 の型付き辺 `edges.tsv`、`INSPECTOR` は検証済み ZIP から取り出した `pluginctl` の絶対パス、`DIGEST` は検証した実行ファイルの SHA-256。`settings.json` には `base` だけを置く。固定 Hoster の比較で使う候補の HTTPS 基底 URL を非公開の試験条件から指定する。結果に含まれる個別の候補、依存や通信記録は公開しない。
+
+```sh
+python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" \
+  "$INSPECTOR" "$D/settings.json" "$D/native-01.json" --digest "$DIGEST"
+```
+
+[集計器](../compiler/coverage.py) は固定した権利・候補・型付き辺・Java の観測値と生成物を照合する。環境を空の PATH と JAVA_HOME に絞り、同じ合成応答で配布用の両方式を起動する。候補ごとの `api_surface` は静的な直接呼出し、生成、メソッド参照の宣言型と署名の集合。`scoped_references` は比較対象メソッド中の参照に限る。選択範囲に現れる署名の全用法を検証したことにはならない。
+
+各候補は `coverage` に比較範囲、実行エラー、未対応、意味差、未実行、試験不足と権利判断を保持する。`partial` は対象機能の全ケースが変換・配布両方の DSL と WASM で一致したときだけ付く。比較ケースのない候補は `unmeasured` とする。対象ケースを実行できなかった場合の `not_run` とは分けて集計する。合格・保留のいずれもクラス全体の Java 必須性を断定しない。入力や証跡が一致しない場合は確定せず、比較での失敗は結果を記録して非ゼロで終了する。

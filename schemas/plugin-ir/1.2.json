@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jd-2j.invalid/schemas/plugin-ir/1.2.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "manifest",
+    "functions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "1.2"
+    },
+    "manifest": {
+      "$ref": "https://jd-2j.invalid/schemas/plugin-manifest/1.0.json",
+      "properties": {
+        "methods": {
+          "maxItems": 1,
+          "items": {
+            "$ref": "#/$defs/method"
+          }
+        },
+        "dependencies": false,
+        "permissions": {
+          "properties": {
+            "features": {
+              "items": {
+                "enum": [
+                  "metadata",
+                  "links",
+                  "http",
+                  "session"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "functions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "method",
+          "body"
+        ],
+        "properties": {
+          "method": {
+            "$ref": "#/$defs/method"
+          },
+          "body": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/node"
+            },
+            "minItems": 1,
+            "maxItems": 4096
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 1
+    }
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "op",
+        "type"
+      ],
+      "properties": {
+        "at": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "line",
+            "column"
+          ],
+          "properties": {
+            "line": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1073741824
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1073741824
+            }
+          }
+        },
+        "op": {
+          "enum": [
+            "text",
+            "bool",
+            "i32",
+            "i64",
+            "input",
+            "concat",
+            "replace",
+            "resolve",
+            "or",
+            "http.get",
+            "http.session.get",
+            "http.status",
+            "http.location",
+            "regex",
+            "html.attr",
+            "json.string",
+            "link",
+            "filename",
+            "size",
+            "return",
+            "let",
+            "set",
+            "var",
+            "if",
+            "repeat",
+            "fail",
+            "eq",
+            "multiply",
+            "normalize",
+            "http.session.follow",
+            "not.found",
+            "temporary"
+          ]
+        },
+        "type": {
+          "enum": [
+            "string",
+            "bool",
+            "i32",
+            "i64",
+            "void"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "body": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 1,
+          "maxItems": 4096
+        },
+        "else": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 1,
+          "maxItems": 4096
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        }
+      }
+    },
+    "method": {
+      "enum": [
+        "crawl_links",
+        "fetch_metadata",
+        "check_availability"
+      ]
+    }
+  }
+}

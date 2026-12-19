@@ -19,6 +19,15 @@ func Parse(data []byte) (pluginir.Program, error) {
 	if len(data) > api.MaxDocument || !utf8.Valid(data) {
 		return empty, api.Invalid
 	}
+	// Small JSON programs fit the YAML node budget. Accept only the canonical IR shape.
+	if len(data) > 0 && len(data) <= 65536 && data[0] == '{' && bytes.IndexFunc(data, unsafeYAML) < 0 {
+		var compact bytes.Buffer
+		if json.Compact(&compact, data) == nil {
+			if p, err := pluginir.Parse(compact.Bytes()); err == nil {
+				return p, nil
+			}
+		}
+	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
 	if dec.Decode(&doc) != nil || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode || dec.Decode(&yaml.Node{}) != io.EOF {
@@ -96,6 +105,10 @@ func plain(n *yaml.Node, depth int, count *int) bool {
 	return true
 }
 
+func unsafeYAML(r rune) bool {
+	return r >= 0x7f && r <= 0x9f || r == 0xfffe || r == 0xffff || r == 0xfeff
+}
+
 func Encode(p pluginir.Program) ([]byte, error) {
 	b, err := p.Canonical()
 	if err != nil {
@@ -105,7 +118,7 @@ func Encode(p pluginir.Program) ([]byte, error) {
 	var out bytes.Buffer
 	for len(b) != 0 {
 		r, n := utf8.DecodeRune(b)
-		if r >= 0x7f && r <= 0x9f || r == 0xfffe || r == 0xffff || r == 0xfeff {
+		if unsafeYAML(r) {
 			fmt.Fprintf(&out, "\\u%04x", r)
 		} else {
 			out.Write(b[:n])

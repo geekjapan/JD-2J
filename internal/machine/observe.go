@@ -42,8 +42,6 @@ func (e *State) observe(op string, x, y Value) (Value, error) {
 		}
 	case "normalized":
 		v.S = e.out.URL
-	case "normalize":
-		e.out.URL = x.S
 	case "exclusive":
 		if state.Response.Status != 0 {
 			return v, api.Unsupported
@@ -68,16 +66,6 @@ func (e *State) observe(op string, x, y Value) (Value, error) {
 		return v, state.Candidate(x.S)
 	case "available":
 		state.Report.Available = true
-	case "not.found":
-		e.out.Status = "not-found"
-		e.Done = true
-	case "temporary":
-		if x.N < 0 {
-			return v, api.Invalid
-		}
-		e.out.Status = "temporary"
-		e.out.RetryAfterMS = x.N
-		e.Done = true
 	default:
 		return v, api.Unsupported
 	}

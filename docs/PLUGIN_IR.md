@@ -37,3 +37,9 @@
 [スキーマ](../schemas/plugin-ir/1.1.json) は Manifest 1.0 と同じ出所・権利情報を保持する。[DSL 1.1](DSL_SPEC.md) に対応する。通常の1.0実行器では1.1を、観測用入口では1.0を拒否する。観測用の操作は依存なしの単一の normalize_url、fetch_metadata、crawl_links、check_availability のいずれか。権限は metadata、links、http、session の部分集合。実行するための許可はプログラムの宣言と別に決める。
 
 [変換器](COMPILER.md) は出所への照合を済ませた型付きの木を入力に、条件式の順序、変数の有効範囲、呼出し先、終了点を保持する。正規 JSON と DSL を保存し、畳み込んだ命令の元位置も別に記録する。代入を認めるフィールドと対象メソッド、例外の種類を限定する。1.1 の観測結果は本体への転送指示として受け付けない。
+
+## 1.2　ネイティブ検査
+
+[スキーマ](../schemas/plugin-ir/1.2.json) は依存なしの単一操作を定義する。Hoster は `fetch_metadata` か `check_availability`、Crawler は `crawl_links` に限定する。スキーマは形を定め、[検証器](../pkg/pluginir/program.go) が種別、操作と権限の組合せ、命令の型と資源枠を確認する。API と Manifest は1.0を維持する。
+
+1.0 の命令から転送・待機を除き、セッション付きの追従、正規化結果と状態の返却を加える。`metadata` はメタデータ取得だけ、`links` はリンク抽出だけに付与できる。1.1 の私有状態、候補 URL を設定する観測命令、外部プラグインのロードには対応しない。[検査用の生成元](../internal/inspect/inspect.go) はプログラム内で組み立てるため位置を1行1列に固定し、生成元ファイル全体のハッシュを記録する。

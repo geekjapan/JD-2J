@@ -106,6 +106,17 @@ def lower(cache, folder, owner, rights, exe, runtime):
     return report
 
 
+def exchanges(case):
+    steps = []
+    raw = fixture_url(case)
+    u = urlsplit(raw)
+    for entry in replay.exchanges(case):
+        step = entry.copy()
+        step['url'] = f'{u.scheme}://{u.netloc}' + step.pop('path')
+        steps.append(step)
+    return dict(steps=steps, clock_ms=replay.CLOCK * 1000)
+
+
 def packet(case, dsl):
     job = case['job']
     method = json.loads(dsl)['manifest']['methods'][0]
@@ -116,17 +127,10 @@ def packet(case, dsl):
         text={k: case[k] for k in replay.HOST_KEYS[:4] if case.get(k) is not None},
         numbers={'directsize': case['directsize']} if job == 'host' else {},
     )
-    steps = []
-    raw = fixture_url(case)
-    u = urlsplit(raw)
-    for entry in replay.exchanges(case):
-        step = entry.copy()
-        step['url'] = f'{u.scheme}://{u.netloc}' + step.pop('path')
-        steps.append(step)
     return dict(
-        request=dict(api='1.0', method=method, url=raw),
+        request=dict(api='1.0', method=method, url=fixture_url(case)),
         input=data,
-        replay=dict(steps=steps, clock_ms=replay.CLOCK * 1000),
+        replay=exchanges(case),
         dsl=b64encode(dsl).decode(),
     )
 
@@ -274,15 +278,18 @@ def failure(folder):
     return {}
 
 
+def case_status(diff):
+    if diff in (['unsupported'], ['not-run']):
+        return diff[0]
+    return 'different' if diff else 'equal'
+
+
 def record(folder, reports, rejected, failures, negative, runtime):
     methods = [m for r in reports for m in r['methods']]
     counts = dict(equal=0, different=0, unsupported=0, **{'not-run': 0})
     outcomes = {}
     for name in replay.CASES:
-        diff = failures.get(name)
-        state = 'different' if diff else 'equal'
-        if diff in (['unsupported'], ['not-run']):
-            state = diff[0]
+        state = case_status(failures.get(name))
         counts[state] += 1
         outcomes[name] = state
     summary = dict(

@@ -281,12 +281,7 @@ class Runner:
         print('native-metrics ' + json.dumps(result, separators=(',', ':')), flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('binary', type=Path)
-    parser.add_argument('--bench', action='store_true')
-    args = parser.parse_args()
-    binary = args.binary.resolve(strict=True)
+def verify_native(binary):
     symbols = subprocess.check_output(['go', 'tool', 'nm', str(binary)], text=True)
     require(re.search(r'\bmain\.main$', symbols, re.M), 'missing symbols')
     require(
@@ -299,6 +294,21 @@ def main():
     )
     meta = subprocess.check_output(['go', 'version', '-m', str(binary)], text=True)
     require('CGO_ENABLED=0' in meta, 'CGO in native binary')
+    require(
+        '/runtime/legacy.' not in symbols and '/bridge/jdownloader.' not in symbols, 'legacy bridge linked'
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--bench', action='store_true')
+    args = parser.parse_args()
+    exercise(args.binary.resolve(strict=True), args.bench)
+
+
+def exercise(binary, bench=False):
+    verify_native(binary)
     with (
         tempfile.TemporaryDirectory() as work,
         http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin) as server,
@@ -317,7 +327,7 @@ def main():
             pause.mkdir(mode=0o700)
             driver.pause(pause)
             driver.cancel(pause)
-            if args.bench:
+            if bench:
                 driver.bench(root)
         finally:
             server.shutdown()

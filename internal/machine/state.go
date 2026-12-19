@@ -60,6 +60,10 @@ func Supported(p ir.Program) error {
 	for _, method := range p.Manifest.Methods {
 		switch method {
 		case api.PrepareDownload, api.FetchMetadata:
+		case api.CheckAvailability:
+			if p.Schema != ir.InspectionVersion {
+				return api.Unsupported
+			}
 		case api.CrawlLinks:
 			if p.Manifest.Kind != "crawler" {
 				return api.Denied
@@ -71,9 +75,15 @@ func Supported(p ir.Program) error {
 	return nil
 }
 
-func Run(ctx context.Context, m api.Manifest, observing bool, r api.Request, h api.Host, run func(*State) error) (api.Result, error) {
+func Run(ctx context.Context, m api.Manifest, schema string, r api.Request, h api.Host, run func(*State) error) (api.Result, error) {
 	e := State{ctx: ctx, host: h, input: r.URL, steps: m.Limits.Steps, memory: quota.For(ctx, m.Limits.MemoryBytes), out: api.Result{API: api.Version}}
-	if observing {
+	if schema == ir.InspectionVersion {
+		e.out.Status = "ok"
+		if r.Method == api.FetchMetadata {
+			e.out.Metadata = &api.Metadata{}
+		}
+	}
+	if schema == ir.ObservationVersion {
 		e.trace = observation.Get(ctx)
 		if e.trace == nil {
 			return api.Result{}, api.Denied
@@ -161,8 +171,8 @@ func (e *State) Apply(n ir.Node, a [3]Value) (Value, error) {
 			return zero, api.Invalid
 		}
 		s = u.String()
-	case "http.get", "http.session.get":
-		res, err := e.host.Fetch(e.ctx, api.Fetch{URL: x, Method: "GET", Session: n.Op == "http.session.get"})
+	case "http.get", "http.session.get", "http.session.follow":
+		res, err := e.host.Fetch(e.ctx, api.Fetch{URL: x, Method: "GET", Session: n.Op != "http.get", Follow: n.Op == "http.session.follow"})
 		if err != nil {
 			return zero, err
 		}
@@ -209,6 +219,24 @@ func (e *State) Apply(n ir.Node, a [3]Value) (Value, error) {
 			}
 			e.out.Metadata.Size = &size
 		}
+	case "normalize":
+		if x == "" && e.trace == nil {
+			return zero, api.Invalid
+		}
+		e.out.URL = x
+	case "temporary", "not.found":
+		e.out.Status = "not-found"
+		if n.Op == "temporary" {
+			if a[0].N < 0 {
+				return zero, api.Invalid
+			}
+			e.out.Status = "temporary"
+			e.out.RetryAfterMS = a[0].N
+		}
+		if e.trace == nil {
+			e.out.Links = nil
+		}
+		e.Done = true
 	case "download":
 		if e.out.Plan != nil {
 			return zero, api.Invalid

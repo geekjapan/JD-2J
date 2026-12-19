@@ -1,4 +1,4 @@
-// Command pluginctl installs and runs a signed offline crawler without a JVM.
+// Command pluginctl inspects links and manages signed offline crawlers without a JVM.
 package main
 
 import (
@@ -21,6 +21,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	if len(args) == 0 {
 		return api.Invalid
 	}
+	if args[0] == "inspect" {
+		return inspectLink(ctx, args[1:], in, out)
+	}
 	flags := flag.NewFlagSet("pluginctl", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("dir", ".", "existing private queue directory")
@@ -32,6 +35,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	flags.StringVar(&policy.Origin, "origin", "", "allowed link origin")
 	flags.IntVar(&policy.Cohort, "cohort", 99, "installation rollout group from 0 to 99")
 	if args[0] == "help" || args[0] == "--help" {
+		fmt.Fprintln(out, "pluginctl inspect [-runtime dsl|wasm] [-live ORIGIN] < check.json")
 		fmt.Fprintln(out, "pluginctl install [options] | pluginctl crawl [options] URL | pluginctl stage [options] NEW_DIRECTORY | pluginctl verify -key HEX ARCHIVE | pluginctl verify-review -key HEX")
 		flags.SetOutput(out)
 		flags.PrintDefaults()

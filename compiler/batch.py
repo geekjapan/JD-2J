@@ -187,9 +187,7 @@ def evaluate(runtime, folder, records):
         states = {}
         for name in row['scope']['cases']:
             diff = errors.get(name)
-            state = 'different' if diff else 'equal'
-            if diff in (['not-run'], ['unsupported']):
-                state = diff[0]
+            state = lab.case_status(diff)
             if state != summary['outcomes'][name] or (not artifact and state in ('equal', 'different')):
                 raise Rejected('invalid_case_status')
             if name in attempts or state in ('equal', 'different'):

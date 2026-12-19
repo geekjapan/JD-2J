@@ -11,12 +11,16 @@ import (
 type program struct{ p ir.Program }
 
 // Load keeps the validated program private. Invoke it through the Core broker or sdk.Execute.
-func Load(data []byte) (api.Plugin, error) {
+func Load(data []byte) (api.Plugin, error)            { return load(data, ir.Version) }
+func LoadObservation(data []byte) (api.Plugin, error) { return load(data, ir.ObservationVersion) }
+func LoadInspection(data []byte) (api.Plugin, error)  { return load(data, ir.InspectionVersion) }
+
+func load(data []byte, schema string) (api.Plugin, error) {
 	p, err := Parse(data)
 	if err != nil {
 		return nil, err
 	}
-	if p.Schema != ir.Version {
+	if p.Schema != schema {
 		return nil, api.UnknownVersion
 	}
 	if p.Manifest.Runtime != "dsl" {
@@ -24,20 +28,6 @@ func Load(data []byte) (api.Plugin, error) {
 	}
 	if err := machine.Supported(p); err != nil {
 		return nil, err
-	}
-	return program{p}, nil
-}
-
-func LoadObservation(data []byte) (api.Plugin, error) {
-	p, err := Parse(data)
-	if err != nil {
-		return nil, err
-	}
-	if p.Schema != ir.ObservationVersion {
-		return nil, api.UnknownVersion
-	}
-	if p.Manifest.Runtime != "dsl" {
-		return nil, api.Unsupported
 	}
 	return program{p}, nil
 }
@@ -54,7 +44,7 @@ func (p program) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Res
 		if fn.Method != r.Method {
 			continue
 		}
-		return machine.Run(ctx, p.p.Manifest, p.p.Schema == ir.ObservationVersion, r, h, func(state *machine.State) error {
+		return machine.Run(ctx, p.p.Manifest, p.p.Schema, r, h, func(state *machine.State) error {
 			e := execution{state, map[string]machine.Value{}}
 			return e.block(fn.Body)
 		})
