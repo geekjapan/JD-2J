@@ -1,0 +1,190 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path"
+	"time"
+
+	"github.com/geekjapan/JD-2J/internal/download"
+	"github.com/geekjapan/JD-2J/internal/network"
+)
+
+const usage = `jd2j <command> [options] [argument]
+
+  get URL      enqueue and transfer
+  add URL      enqueue only
+  run [ID]     download a job or a snapshot of all queued jobs
+  run -watch   keep accepting new jobs until interrupted
+  run -batch   drain one snapshot per "run" line on stdin, then report elapsed time
+  list         list jobs without URLs
+  status ID    read one job
+  pause ID     request a pause
+  resume ID    requeue a paused or failed job
+  cancel ID    stop a job
+
+Use -dir for an existing private download directory. For resume, run the
+worker again with the same directory. Status is returned as JSON.`
+
+func run(ctx context.Context, args []string, w io.Writer) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Fprintln(w, usage)
+		return nil
+	}
+	action := args[0]
+	flags := flag.NewFlagSet(action, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	dir := flags.String("dir", ".", "private download directory")
+	var spec download.Spec
+	var watch, batch bool
+	if action == "run" {
+		flags.BoolVar(&watch, "watch", false, "watch for queued jobs until interrupted")
+		flags.BoolVar(&batch, "batch", false, "run one queue snapshot per run line on stdin")
+	}
+	var opt download.Options
+	access := action == "get" || action == "run"
+	var size int64
+	if action == "get" || action == "add" {
+		flags.StringVar(&spec.Name, "name", "", "output file name")
+		flags.StringVar(&spec.SHA256, "sha256", "", "expected SHA-256, hex")
+		flags.Int64Var(&size, "size", -1, "expected number of bytes")
+		flags.IntVar(&spec.Priority, "priority", 0, "priority from -10 to 10")
+		flags.IntVar(&spec.Parts, "parts", 1, "parallel ranges per job (1-16)")
+	}
+	if access {
+		flags.IntVar(&opt.Jobs, "jobs", 2, "parallel jobs (1-32)")
+		flags.IntVar(&opt.Connections, "connections", 4, "total simultaneous requests (1-32)")
+		flags.IntVar(&opt.Retries, "retries", 2, "maximum retries per job")
+		flags.Int64Var(&opt.BytesPerSecond, "rate", 0, "aggregate bytes/second, 0 means unlimited")
+		flags.DurationVar(&opt.Timeout, "timeout", 24*time.Hour, "deadline per job")
+		flags.StringVar(&opt.FixtureOrigin, "fixture-origin", "", "restrict to this literal loopback test origin")
+	}
+	bad := errors.New("invalid command or options, use jd2j help")
+	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
+		flags.SetOutput(w)
+		flags.PrintDefaults()
+		return nil
+	} else if err != nil {
+		return bad
+	}
+	switch action {
+	case "get", "add":
+		if flags.NArg() != 1 || size < -1 {
+			return bad
+		}
+		spec.URL = flags.Arg(0)
+		u, err := network.Parse(spec.URL)
+		if err != nil {
+			return err
+		}
+		if spec.Name == "" {
+			spec.Name = path.Base(u.Path)
+		}
+		if size >= 0 {
+			spec.Size = &size
+		}
+		if err = spec.Validate(); err != nil {
+			return err
+		}
+	case "run":
+		if flags.NArg() > 1 || (watch || batch) && flags.NArg() != 0 || watch && batch {
+			return bad
+		}
+	case "list":
+		if flags.NArg() != 0 {
+			return bad
+		}
+	case "status", "pause", "resume", "cancel":
+		if flags.NArg() != 1 || flags.Arg(0) == "" {
+			return bad
+		}
+	default:
+		return bad
+	}
+	db, err := download.Open(*dir, opt)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	emit := func(v any, err error) error {
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(w).Encode(v)
+	}
+	id := flags.Arg(0)
+	switch action {
+	case "get", "add":
+		job, err := db.Add(spec)
+		if err != nil {
+			return err
+		}
+		if action == "add" {
+			return emit(job, nil)
+		}
+		id = job.ID
+	case "list":
+		return emit(db.List())
+	case "status":
+		return emit(db.Get(id))
+	case "pause", "cancel", "resume":
+		return emit(db.Control(id, action))
+	}
+	ready := func() error { return emit(map[string]string{"state": "ready"}, nil) }
+	if batch {
+		stop := context.AfterFunc(ctx, func() { os.Stdin.Close() })
+		defer stop()
+		return batches(ctx, db, os.Stdin, w, ready)
+	}
+	if watch {
+		err = db.Watch(ctx, ready)
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	}
+	err = db.Run(ctx, id)
+	var output error
+	if id == "" {
+		output = emit(db.List())
+	} else {
+		output = emit(db.Get(id))
+	}
+	return errors.Join(err, output)
+}
+
+func batches(ctx context.Context, db *download.Engine, r io.Reader, w io.Writer, ready func() error) error {
+	if err := ready(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		if scanner.Text() != "run" {
+			return errors.New("expected run")
+		}
+		start := time.Now()
+		if err := db.Run(ctx, ""); err != nil {
+			return err
+		}
+		if err := json.NewEncoder(w).Encode(map[string]int64{"elapsed_ns": time.Since(start).Nanoseconds()}); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "jd2j:", err)
+		os.Exit(1)
+	}
+}

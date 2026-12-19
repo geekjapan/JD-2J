@@ -1,0 +1,552 @@
+package download
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"github.com/geekjapan/JD-2J/internal/network"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var payload = bytes.Repeat([]byte("0123456789abcdef"), (3<<20)/16+17)
+
+func hash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+func private(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+func serveRange(w http.ResponseWriter, r *http.Request, data []byte, tag string) {
+	w.Header().Set("ETag", tag)
+	http.ServeContent(w, r, "file.bin", time.Time{}, bytes.NewReader(data))
+}
+func openTest(t *testing.T, dir string, srv *httptest.Server, opt Options) *Engine {
+	t.Helper()
+	opt.FixtureOrigin = srv.URL
+	e, err := Open(dir, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	return e
+}
+func add(t *testing.T, e *Engine, s Spec) Job {
+	t.Helper()
+	j, err := e.Add(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+func state(t *testing.T, e *Engine, id, want string) Job {
+	t.Helper()
+	j, err := e.Get(id)
+	if err != nil || j.State != want {
+		t.Fatalf("want %s, got %+v (%v)", want, j, err)
+	}
+	return j
+}
+func assertFile(t *testing.T, dir, name string, data []byte) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || !bytes.Equal(b, data) {
+		t.Fatalf("wrong file %s (%d bytes), %v", name, len(b), err)
+	}
+}
+func absent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected output or inaccessible: %v", err)
+	}
+}
+
+func TestDownload(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		t.Run(fmt.Sprint(tls), func(t *testing.T) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					t.Error("not GET")
+				}
+				if r.URL.Path == "/first" {
+					http.Redirect(w, r, "/next", 302)
+					return
+				}
+				_, _ = w.Write([]byte("ok"))
+			})
+			start := httptest.NewServer
+			if tls {
+				start = httptest.NewTLSServer
+			}
+			srv := start(handler)
+			defer srv.Close()
+			dir := private(t)
+			e := openTest(t, dir, srv, Options{})
+			if tls {
+				j := add(t, e, Spec{URL: srv.URL + "/first", Name: "untrusted"})
+				if e.Run(t.Context(), j.ID) == nil {
+					t.Fatal("bad certificate trusted")
+				}
+				absent(t, filepath.Join(dir, "untrusted"))
+				roots := x509.NewCertPool()
+				roots.AddCert(srv.Certificate())
+				e.client = network.Client(network.Policy{FixtureOrigin: srv.URL, FixtureRoots: roots})
+			}
+			size := int64(2)
+			j := add(t, e, Spec{URL: srv.URL + "/first", Name: "確認.txt", Size: &size, SHA256: hash([]byte("ok"))})
+			if err := e.Run(t.Context(), j.ID); err != nil {
+				t.Fatal(err)
+			}
+			assertFile(t, dir, j.Name, []byte("ok"))
+			state(t, e, j.ID, "complete")
+			if _, err := e.Add(Spec{URL: srv.URL, Name: j.Name}); !errors.Is(err, ErrCollision) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestInvalidResponses(t *testing.T) {
+	for _, mode := range []string{"short", "hash", "size", "error", "encoding", "bad range", "duplicate", "extra", "partial whole"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch mode {
+				case "short":
+					w.Header().Set("Content-Length", "80")
+				case "error":
+					w.WriteHeader(403)
+				case "encoding":
+					w.Header().Set("Content-Encoding", "gzip")
+				case "partial whole":
+					w.Header().Set("Content-Range", "bytes 0-1/4")
+				case "bad range", "duplicate", "extra":
+					w.Header().Set("ETag", `"stable"`)
+					cr := "bytes 0-1/2"
+					if mode == "bad range" {
+						cr = "bytes 1-2/3"
+					}
+					w.Header().Set("Content-Range", cr)
+					if mode == "duplicate" {
+						w.Header().Add("Content-Range", cr)
+					}
+					w.WriteHeader(206)
+					if mode == "extra" {
+						w.(http.Flusher).Flush()
+						_, _ = w.Write([]byte("!"))
+					}
+				}
+				_, _ = w.Write([]byte("ab"))
+			}))
+			defer srv.Close()
+			dir := private(t)
+			e := openTest(t, dir, srv, Options{})
+			spec := Spec{URL: srv.URL + "/path?key=secret", Name: "bad"}
+			if mode == "hash" {
+				spec.SHA256 = hash([]byte("other"))
+			}
+			if mode == "size" {
+				s := int64(3)
+				spec.Size = &s
+			}
+			j := add(t, e, spec)
+			if e.Run(t.Context(), j.ID) == nil {
+				t.Fatal("invalid response accepted")
+			}
+			if strings.Contains(state(t, e, j.ID, "failed").Failure, "secret") {
+				t.Fatal("url leaked")
+			}
+			absent(t, filepath.Join(dir, spec.Name))
+		})
+	}
+}
+
+func TestFileBoundaries(t *testing.T) {
+	for _, s := range []string{"", "../escape", "a/b", `a\b`, ".", "..", ".jd2j", "name:stream", "LPT1.xls", "COM²", "NUL.abc", "ends.", " aux", "a\x00b", "x\u202ey", "CON.txt"} {
+		if validName(s) {
+			t.Errorf("accepted %q", s)
+		}
+	}
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer srv.Close()
+	s := openTest(t, dir, srv, Options{})
+	target := filepath.Join(dir, "existing")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"link", "dangling"} {
+		dst := target
+		if name == "dangling" {
+			dst += ".missing"
+		}
+		if err := os.Symlink(dst, filepath.Join(dir, name)); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Log("symbolic links unavailable, checking hard link")
+				if err = os.Link(target, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Fatal(err)
+			}
+		}
+		if err := s.free(name); !errors.Is(err, ErrCollision) {
+			t.Fatalf("link allowed: %v", err)
+		}
+	}
+	j := add(t, s, Spec{URL: srv.URL, Name: "output"})
+	if err := os.Link(target, filepath.Join(dir, stageName(j.ID))); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(s.Run(t.Context(), j.ID), ErrName) {
+		t.Fatal("linked stage opened for writing")
+	}
+	assertFile(t, dir, "existing", []byte("old"))
+}
+
+func TestPublicationRace(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "output"})
+	e.fault = func(point string) error {
+		if point == "before-link" {
+			return os.WriteFile(filepath.Join(dir, j.Name), []byte("ok"), 0600)
+		}
+		return nil
+	}
+	if !errors.Is(e.Run(t.Context(), j.ID), ErrCollision) {
+		t.Fatal("different inode accepted")
+	}
+	state(t, e, j.ID, "failed")
+	if _, err := e.Control(j.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	absent(t, filepath.Join(dir, stageName(j.ID)))
+	assertFile(t, dir, j.Name, []byte("ok"))
+}
+
+func TestRestartAtCommitBoundaries(t *testing.T) {
+	if point := os.Getenv("JD2J_TEST_CRASH_POINT"); point != "" {
+		e, err := Open(os.Getenv("JD2J_TEST_DIR"), Options{FixtureOrigin: os.Getenv("JD2J_TEST_ORIGIN")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.fault = func(p string) error {
+			if p == point {
+				os.Exit(75)
+			}
+			return nil
+		}
+		t.Fatalf("crash point not reached: %v", e.Run(t.Context(), ""))
+	}
+	for _, point := range []string{"after-invalidate", "after-reset", "after-write", "after-sync", "after-checkpoint", "before-link", "after-pin", "after-link", "after-complete"} {
+		t.Run(point, func(t *testing.T) {
+			var count atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); serveRange(w, r, payload, `"a"`) }))
+			defer srv.Close()
+			dir := private(t)
+			e := openTest(t, dir, srv, Options{})
+			j := add(t, e, Spec{URL: srv.URL, Name: "out", SHA256: hash(payload)})
+			if err := os.WriteFile(filepath.Join(dir, stageName(j.ID)), bytes.Repeat([]byte{0xff}, len(payload)+17), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRestartAtCommitBoundaries$")
+			cmd.Env = append(os.Environ(), "JD2J_TEST_DIR="+dir, "JD2J_TEST_ORIGIN="+srv.URL, "JD2J_TEST_CRASH_POINT="+point)
+			out, err := cmd.CombinedOutput()
+			var ex *exec.ExitError
+			if !errors.As(err, &ex) || ex.ExitCode() != 75 {
+				t.Fatalf("%s: %s %v", point, out, err)
+			}
+			e = openTest(t, dir, srv, Options{})
+			before := count.Load()
+			broken := point == "after-write" || point == "after-sync" || point == "after-invalidate" || point == "after-reset"
+			if broken && state(t, e, j.ID, "running").Received != 0 {
+				t.Fatal("checkpoint ahead of bytes")
+			}
+			if point == "after-checkpoint" {
+				if state(t, e, j.ID, "running").Received != blockSize {
+					t.Fatal("missing durable block")
+				}
+				f, err := os.OpenFile(filepath.Join(dir, stageName(j.ID)), os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.Write([]byte("bad"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.Close()
+			}
+			for range 2 {
+				if err := e.Run(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !broken && point != "after-checkpoint" && count.Load() != before {
+				t.Fatal("unnecessary download after crash")
+			}
+			assertFile(t, dir, j.Name, payload)
+			if state(t, e, j.ID, "complete").SHA256 != hash(payload) {
+				t.Fatal("wrong hash")
+			}
+			absent(t, filepath.Join(dir, stageName(j.ID)))
+		})
+	}
+}
+
+func TestStorageFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, payload, `"one"`) }))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "output"})
+	e.fault = func(p string) error {
+		if p == "after-write" {
+			return ErrDisk
+		}
+		return nil
+	}
+	if !errors.Is(e.Run(t.Context(), j.ID), ErrDisk) {
+		t.Fatal("storage failure not propagated")
+	}
+	if state(t, e, j.ID, "failed").Received != 0 {
+		t.Fatal("checkpoint ahead of storage")
+	}
+	absent(t, filepath.Join(dir, j.Name))
+	e.fault = nil
+	if _, err := e.Control(j.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Run(t.Context(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dir, j.Name, payload)
+}
+
+func TestResumeResponses(t *testing.T) {
+	for _, mode := range []string{"206", "200", "416", "etag", "wrong range", "weak"} {
+		t.Run(mode, func(t *testing.T) {
+			var ranges, full atomic.Int32
+			replacement := bytes.Repeat([]byte{'b'}, len(payload))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") == "" {
+					full.Add(1)
+					serveRange(w, r, replacement, `"other"`)
+					return
+				}
+				if r.Header.Get("If-Range") == "" {
+					tag := `"start"`
+					if mode == "weak" {
+						tag = `W/"a"`
+					}
+					serveRange(w, r, payload, tag)
+					return
+				}
+				if r.Header.Get("If-Range") != `"start"` {
+					t.Error("wrong validator")
+				}
+				if r.Header.Get("Range") == "bytes=0-1048575" {
+					t.Error("repeated first range")
+				}
+				ranges.Add(1)
+				switch mode {
+				case "200":
+					w.WriteHeader(200)
+				case "416":
+					w.WriteHeader(416)
+				case "etag":
+					w.Header().Set("ETag", `"new"`)
+					w.WriteHeader(206)
+				case "wrong range":
+					w.Header().Set("ETag", `"start"`)
+					w.Header().Set("Content-Range", "bytes 0-0/1")
+					w.WriteHeader(206)
+				default:
+					serveRange(w, r, payload, `"start"`)
+				}
+			}))
+			defer srv.Close()
+			dir := private(t)
+			e := openTest(t, dir, srv, Options{})
+			j := add(t, e, Spec{URL: srv.URL, Name: "out", Parts: 3})
+			err := e.Run(t.Context(), j.ID)
+			if mode == "wrong range" {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatal(err)
+				}
+				absent(t, filepath.Join(dir, j.Name))
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "206" {
+				assertFile(t, dir, j.Name, payload)
+				if ranges.Load() != 3 || full.Load() != 0 {
+					t.Fatal("unexpected range plan")
+				}
+			} else {
+				assertFile(t, dir, j.Name, replacement)
+				if full.Load() != 1 {
+					t.Fatal("wrong generation")
+				}
+			}
+		})
+	}
+}
+
+func TestControlsAndLock(t *testing.T) {
+	gate := make(chan struct{})
+	var once sync.Once
+	var resumed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-Range") != "" && !resumed.Load() {
+			once.Do(func() { close(gate) })
+			<-r.Context().Done()
+			return
+		}
+		serveRange(w, r, payload, `"one"`)
+	}))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{})
+	ctrl := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "out", Parts: 2})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- e.Run(ctx, j.ID) }()
+	select {
+	case <-gate:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if !errors.Is(ctrl.Run(ctx, j.ID), ErrBusy) {
+		t.Fatal("duplicate worker")
+	}
+	if _, err := ctrl.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if state(t, ctrl, j.ID, "paused").Received != blockSize {
+		t.Fatal("wrong pause")
+	}
+	absent(t, filepath.Join(dir, j.Name))
+	resumed.Store(true)
+	if _, err := ctrl.Control(j.ID, "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Run(ctx, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dir, j.Name, payload)
+	k := add(t, e, Spec{URL: srv.URL, Name: "cancelled"})
+	if _, err := ctrl.Control(k.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Run(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	state(t, ctrl, k.ID, "cancelled")
+	absent(t, filepath.Join(dir, k.Name))
+}
+
+func TestQueuePriorityAndRetry(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	var tries atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		order = append(order, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path == "/high" {
+			switch tries.Add(1) {
+			case 1:
+				w.WriteHeader(429)
+				return
+			case 2:
+				w.WriteHeader(503)
+				return
+			case 3:
+				w.Header().Set("Content-Length", "16")
+				_, _ = io.WriteString(w, "short")
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	dir := private(t)
+	e := openTest(t, dir, srv, Options{Jobs: 1, Retries: 3})
+	add(t, e, Spec{URL: srv.URL + "/low", Name: "low", Priority: -1})
+	high := add(t, e, Spec{URL: srv.URL + "/high", Name: "high", Priority: 1})
+	if err := e.Run(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if state(t, e, high.ID, "complete").Retries != 3 {
+		t.Fatal("wrong retry count")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(order, ",") != "/high,/high,/high,/high,/low" {
+		t.Fatal(order)
+	}
+}
+
+func TestParallelLimitAndRate(t *testing.T) {
+	var active, peak atomic.Int32
+	ready := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		if n == 2 {
+			once.Do(func() { close(ready) })
+		}
+		select {
+		case <-ready:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 4096))
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{Jobs: 4, Connections: 2, BytesPerSecond: 65536})
+	for i := range 4 {
+		add(t, e, Spec{URL: srv.URL, Name: "data" + strconv.Itoa(i)})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := e.Run(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if peak.Load() != 2 || time.Since(start) < 230*time.Millisecond {
+		t.Fatal("incorrect concurrency or aggregate rate")
+	}
+}

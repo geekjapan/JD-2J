@@ -15,6 +15,9 @@ __pycache__/
 /upstream/mirror.git/
 /tools/m0/stack/stack
 /tools/m0/stack/stack.exe
+.jd2j/
+/jd2j
+/jd2j.exe
 /upstream/metadata/*.tsv
 /upstream/metadata/*.jsonl
 /upstream/metadata/*.xml
