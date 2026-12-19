@@ -46,6 +46,8 @@ def validate(node, depth=0, scope=None):
     if kind in LITERALS:
         if len(args) != 1 or (result_type, type(args[0])) != LITERALS[kind]:
             raise ValueError('bad literal')
+        if kind == 'STRING_LITERAL':
+            args[0].encode('utf-8')
         if result_type in ('int', 'long'):
             limit = 1 << (31 if result_type == 'int' else 63)
             if not -limit <= args[0] < limit:
@@ -86,12 +88,11 @@ def validate(node, depth=0, scope=None):
         validate(child, depth + 1, scope)
     if kind == 'VARIABLE':
         scope.add(args[0])
-    if (
-        kind == 'METHOD_INVOCATION'
-        and args[0] == 'replace'
-        and (args[2][0] != 'STRING_LITERAL' or not args[2][3])
-    ):
-        raise ValueError('unsupported replace needle')
+    if kind == 'METHOD_INVOCATION' and args[0] == 'replace':
+        if args[1] is None or args[1][2] != 'java.lang.String' or result_type != 'java.lang.String':
+            raise ValueError('invalid replace target')
+        if args[2][0] != 'STRING_LITERAL' or not args[2][3] or args[3][0] != 'STRING_LITERAL':
+            raise ValueError('unsupported replacement')
     if kind == 'IF' and args[0][2] != 'boolean':
         raise ValueError('invalid condition')
     if kind == 'CONDITIONAL_OR' and {result_type, args[0][2], args[1][2]} != {'boolean'}:

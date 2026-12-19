@@ -8,6 +8,7 @@ translate() {
   for file in "/work/$target.json" "/out/$target.json"; do
     java -cp /work/classes Translate "/inputs/trunk/src/jd/plugins/$target.java" "$CLASSPATH" \
       r54386 "jd.plugins.$(echo "$target" | tr / .)" "$@" > "$file"
+    test -s "$file"
   done
   cmp "/work/$target.json" "/out/$target.json"
 }

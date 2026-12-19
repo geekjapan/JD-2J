@@ -107,16 +107,24 @@ public final class Translate {
             case ReturnTree r -> node.add(lower(path, r.getExpression()));
             case ThrowTree t -> node.add(lower(path, t.getExpression()));
             case AssignmentTree a -> {
-                if (!a.getVariable().toString().equals("dllink")) throw reject(tree, "unsupported assignment");
+                var target = trees.getElement(new TreePath(path, a.getVariable()));
+                if (!(parent.getLeaf() instanceof ExpressionStatementTree)
+                        || !(a.getVariable() instanceof IdentifierTree)
+                        || target == null || target.getKind() != ElementKind.FIELD
+                        || !target.getEnclosingElement().toString().equals("jd.plugins.hoster.HightailCom")
+                        || !target.getSimpleName().contentEquals("dllink")
+                        || !target.asType().toString().equals("java.lang.String"))
+                    throw reject(tree, "unsupported assignment");
                 node.add(lower(path, a.getExpression()));
             }
             case BinaryTree b -> {
                 var lhs = trees.getTypeMirror(new TreePath(path, b.getLeftOperand()));
                 var rhs = trees.getTypeMirror(new TreePath(path, b.getRightOperand()));
                 boolean nullTest = lhs.getKind() == TypeKind.NULL || rhs.getKind() == TypeKind.NULL;
+                var comparable = Set.of(TypeKind.INT, TypeKind.LONG, TypeKind.BOOLEAN);
                 if (tree.getKind() == Tree.Kind.EQUAL_TO && !nullTest
-                        && !(lhs.getKind().isPrimitive() && rhs.getKind().isPrimitive()))
-                    throw reject(tree, "semantic mismatch: reference equality");
+                        && !(comparable.contains(lhs.getKind()) && comparable.contains(rhs.getKind())))
+                    throw reject(tree, "semantic mismatch: equality");
                 if (tree.getKind() == Tree.Kind.PLUS && !(lhs.toString().equals("java.lang.String")
                         && rhs.toString().equals("java.lang.String")))
                     throw reject(tree, "semantic mismatch: string concatenation");
@@ -140,6 +148,9 @@ public final class Translate {
                 if (op.equals("replace") && (!(call.getArguments().getFirst() instanceof LiteralTree literal)
                         || !(literal.getValue() instanceof String text) || text.isEmpty()))
                     throw reject(tree, "semantic mismatch: replace needle");
+                if (op.equals("replace") && (!(call.getArguments().getLast() instanceof LiteralTree replacement)
+                        || !(replacement.getValue() instanceof String)))
+                    throw reject(tree, "semantic mismatch: replacement");
                 node.add(op);
                 if (call.getMethodSelect() instanceof MemberSelectTree sel)
                     node.add(lower(new TreePath(path, sel), sel.getExpression()));
@@ -148,8 +159,11 @@ public final class Translate {
             }
             case IdentifierTree id -> {
                 var symbol = trees.getElement(path);
+                boolean browser = symbol.getKind() == ElementKind.FIELD && id.getName().contentEquals("br")
+                        && symbol.getEnclosingElement().toString().equals("jd.plugins.Plugin")
+                        && symbol.asType().toString().equals("jd.http.Browser");
                 if (!Set.of(ElementKind.PARAMETER, ElementKind.LOCAL_VARIABLE).contains(symbol.getKind())
-                        && !Set.of("this", "super", "br").contains(id.getName().toString()))
+                        && !browser && !Set.of("this", "super").contains(id.getName().toString()))
                     throw reject(tree, "unsupported field");
                 node.add(id.getName().toString());
             }
@@ -163,6 +177,8 @@ public final class Translate {
                 });
             }
             case LiteralTree literal -> {
+                if (literal.getValue() instanceof String text && !StandardCharsets.UTF_8.newEncoder().canEncode(text))
+                    throw reject(tree, "semantic mismatch: unpaired surrogate");
                 if (!Set.of(Tree.Kind.STRING_LITERAL, Tree.Kind.NULL_LITERAL, Tree.Kind.BOOLEAN_LITERAL,
                         Tree.Kind.INT_LITERAL, Tree.Kind.LONG_LITERAL).contains(tree.getKind()))
                     throw reject(tree, "unsupported literal");
