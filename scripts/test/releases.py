@@ -1,0 +1,357 @@
+"""Exercise real local archive bytes and an isolated, synthetic three-platform release rehearsal."""
+
+from base64 import b64decode, b64encode
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+import tempfile
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from interface import channel, eventually, measure, processes, terminate
+from tools.distribution import (
+    EXE,
+    PROGRAMS,
+    ROOT,
+    PLATFORM,
+    NOTICE,
+    build,
+    draft,
+    encoded,
+    package,
+    inspect_binaries,
+    write_zip,
+    DESKTOP_TAGS,
+    BASE,
+    verify_records,
+)
+from tools.m0.mirror import files
+from tools.m0.release_gate import verify
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def signatures(messages):
+    data = b''.join(b64encode(m) + b'\n' for m in messages)
+    output = subprocess.check_output(
+        ['go', 'run', '-tags', 'signing_fixture', './tests/signing'], cwd=ROOT, input=data, timeout=120
+    ).splitlines()
+    return output[0].decode(), [b64decode(s, validate=True) for s in output[1:]]
+
+
+def sign(receipts):
+    public, values = signatures([b'JD-2J archive v1\n' + p.read_bytes() for p in receipts])
+    for path, sig in zip(receipts, values, strict=True):
+        path.with_name(path.name + '.sig').write_bytes(sig)
+    return public
+
+
+def rehearsal(folder, verifier):
+    folder.mkdir()
+    source = folder.parent / 'sample'
+    source.mkdir()
+    for name in ('go.mod', 'go.sum'):
+        shutil.copyfile(ROOT / name, source / name)
+    for path in PROGRAMS.values():
+        package_dir = source / path
+        package_dir.mkdir(parents=True)
+        (package_dir / 'main.go').write_text(
+            'package main\nimport _ "golang.org/x/net/html/atom"\nimport _ "github.com/dustin/go-humanize"\nfunc main() {}\n',
+            encoding='utf-8',
+        )
+    # Isolate fixture history and identity from the user's Git configuration.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    clean.update(
+        GIT_CONFIG_NOSYSTEM='1',
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_AUTHOR_NAME='Fixture',
+        GIT_COMMITTER_NAME='Fixture',
+        GIT_AUTHOR_EMAIL='noreply@github.com',
+        GIT_COMMITTER_EMAIL='noreply@github.com',
+        GIT_AUTHOR_DATE='2000-01-01T00:00:00Z',
+        GIT_COMMITTER_DATE='2000-01-01T00:00:00Z',
+    )
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=source, env=clean, text=True, timeout=15).strip()
+
+    git('init', '--quiet', '--template=')
+    git('add', '--', 'go.mod', 'go.sum', 'cmd', 'frontend')
+    git('commit', '--quiet', '-m', 'Inert cross-build fixtures')
+    head = git('rev-parse', 'HEAD')
+    # Cross-built, inert fixtures exercise real executable headers without publishing the application.
+    samples_by_os = {}
+    for platform in ('darwin', 'linux', 'windows'):
+        binaries = {}
+        suffix = '.exe' if platform == 'windows' else ''
+        for key, path in PROGRAMS.items():
+            exe = folder.parent / (platform + '-' + key + suffix)
+            desktop = key == 'desktop'
+            tags = DESKTOP_TAGS + (',gtk3' if platform == 'linux' else '')
+            env = dict(
+                clean, GOOS=platform, GOARCH='amd64', CGO_ENABLED='1' if desktop and not suffix else '0'
+            )
+            subprocess.run(
+                [*BASE, *(['-tags', tags] if desktop else []), '-o', exe, './' + path],
+                cwd=source,
+                env=env,
+                check=True,
+                timeout=240,
+            )
+            binaries[key] = exe
+        data, arch = inspect_binaries(binaries, head, platform)
+        require(arch == 'amd64', 'wrong architecture')
+        samples_by_os[platform] = data
+
+    def alternative(name):
+        exe = folder.parent / name
+        subprocess.run(
+            [*BASE, '-o', exe, './cmd/jd2j'],
+            cwd=source,
+            env=dict(clean, GOOS='darwin', GOARCH='amd64', CGO_ENABLED='0'),
+            check=True,
+            timeout=240,
+        )
+        return exe.read_bytes()
+
+    with (source / 'cmd/jd2j/main.go').open('a', encoding='utf-8') as output:
+        output.write('\n')
+    dirty = alternative('uncommitted')
+    git('commit', '-am', 'Other revision', '--quiet')
+    different = alternative('other-revision')
+
+    def samples(other, notice='JD-2J contributors. Synthetic data only.', omit=None):
+        checks = []
+        for platform, mock in samples_by_os.items():
+            item = folder / f'jd2j-{platform}-amd64.zip'
+            bom = json.loads(mock['sbom.json'])
+            proof = json.loads(mock['provenance.json'])
+            meta = proof['predicate']['buildDefinition']
+            if platform == 'windows':
+                meta['resolvedDependencies'][0]['digest']['gitCommit'] = other
+            if omit in ('framework', 'library'):
+                rows = bom['components']
+                rows.remove(next(c for c in rows if c['type'] == omit))
+                if omit == 'library':
+                    require(any(c['type'] == omit for c in rows), 'expected two linked modules')
+            elif omit == 'runDetails':
+                del proof['predicate'][omit]
+            elif omit == 'buildType':
+                del meta[omit]
+            entries = mock | {
+                'NOTICE.txt': notice.encode(),
+                'sbom.json': encoded(bom),
+                'provenance.json': encoded(proof),
+            }
+            if platform == 'darwin' and omit in ('platform', 'program', 'commit', 'dirty'):
+                entries['jd2j'] = {
+                    'platform': samples_by_os['linux']['jd2j'],
+                    'program': b'not a Go binary',
+                    'commit': different,
+                    'dirty': dirty,
+                }[omit]
+                digest = sha256(entries['jd2j']).hexdigest()
+                next(c for c in bom['components'] if c['name'] == 'jd2j')['hashes'][0]['content'] = digest
+                next(c for c in proof['subject'] if c['name'] == 'jd2j')['digest']['sha256'] = digest
+                entries.update({'sbom.json': encoded(bom), 'provenance.json': encoded(proof)})
+            write_zip(item, entries, mode='w')
+            receipt = item.with_name(item.name + '.sha256')
+            receipt.write_bytes((sha256(item.read_bytes()).hexdigest() + '  ' + item.name + '\n').encode())
+            checks.append(receipt)
+        return sign(checks)
+
+    def review(key, license_id='MIT'):
+        # Only inert synthetic files are approved here.
+        rows = {
+            name: dict(sha256=digest, review_commit=head, license=license_id, decision='ALLOW')
+            for name, digest in files(folder).items()
+        }
+        raw = encoded(dict(tag='v0.0.0', head=head, key=key, files=rows))
+        reviewer, sigs = signatures([b'JD-2J review v1\n' + raw])
+        return reviewer, sigs[0] + raw
+
+    def simulate(key, record, tag='v0.0.0'):
+        reviewer, signed = record
+        return draft(folder, signed, tag, head, verifier=verifier, public=key, reviewer=reviewer)
+
+    def rejects(*args):
+        try:
+            simulate(*args)
+        except (ValueError, subprocess.CalledProcessError):
+            return
+        raise RuntimeError('bad candidate accepted')
+
+    mixed = samples('0' * 40)
+    rejects(mixed, review(mixed))
+    restricted = samples(head, NOTICE)
+    rejects(restricted, review(restricted))
+    for field in [
+        'framework',
+        'library',
+        'runDetails',
+        'buildType',
+        'platform',
+        'program',
+        'commit',
+        'dirty',
+    ]:
+        incomplete = samples(head, omit=field)
+        rejects(incomplete, review(incomplete))
+    key = samples(head)
+    for unresolved in ('UNKNOWN', ' noassertion ', 'None', None, '', 'unreviewed'):
+        rejects(key, review(key, unresolved))
+    record = review(key)
+    cmd = simulate(key, record)
+    rejects(key, record, 'v0.0.1')
+    rejects(key, (record[0], bytes(64) + record[1][64:]))
+    rejects(key, (key, record[1]))
+    require(
+        cmd[:4] == ['gh', 'release', 'create', 'v0.0.0']
+        and '--draft' in cmd
+        and '--verify-tag' in cmd
+        and {Path(p).name for p in cmd[-9:]} == set(files(folder)),
+        'invalid draft command',
+    )
+    flags = subprocess.check_output(
+        ['gh', 'release', 'create', '--help'], text=True, encoding='utf-8', timeout=15
+    )
+    require(all(x in flags for x in cmd if x.startswith('--')), 'unsupported release flag')
+    (folder / 'jd2j-darwin-amd64.zip.sha256.sig').write_bytes(bytes(64))
+    rejects(key, review(key))
+
+
+def unpack(root, archive, head):
+    folder = root / 'extracted'
+    folder.mkdir(mode=0o700)
+    executables = {Path(p).name + EXE for p in PROGRAMS.values()}
+    with ZipFile(archive) as z:
+        require(
+            sorted(z.namelist()) == sorted(executables | {'sbom.json', 'provenance.json', 'NOTICE.txt'}),
+            'unknown archive member',
+        )
+        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
+        provenance = json.loads(z.read('provenance.json'))
+        predicate = provenance['predicate']['buildDefinition']
+        require(predicate['resolvedDependencies'][0]['digest']['gitCommit'] == head, 'wrong source commit')
+        require(b'No redistribution approval' in z.read('NOTICE.txt'), 'missing notice')
+        sbom = json.loads(z.read('sbom.json'))
+        hashes = {
+            row['name']: row['hashes'][0]['content']
+            for row in sbom['components']
+            if row['type'] == 'application'
+        }
+        require(
+            hashes.keys() == executables
+            and hashes == {s['name']: s['digest']['sha256'] for s in provenance['subject']},
+            'missing subjects',
+        )
+        for name in sorted(executables):
+            content = z.read(name)
+            require(
+                sha256(content).hexdigest() == hashes[name]
+                and z.getinfo(name).external_attr >> 16 == 0o100755,
+                'archive changed',
+            )
+            path = folder / name
+            path.write_bytes(content)
+            path.chmod(0o700)
+    for name in ['jd2j', 'pluginctl']:
+        subprocess.run(
+            [folder / (name + EXE), 'help'],
+            cwd=folder,
+            env=dict(os.environ, PATH='', JAVA_HOME=''),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            timeout=15,
+        )
+    profile = root / 'smoke'
+    profile.mkdir(mode=0o700)
+    env = dict(
+        os.environ,
+        WEBVIEW2_USER_DATA_FOLDER=str(profile / 'webview'),
+        XDG_DATA_HOME=str(profile / 'data'),
+        XDG_CACHE_HOME=str(profile / 'cache'),
+    )
+    before = processes()
+    with channel([folder / ('daemon' + EXE), '-dir', profile], folder, env) as daemon:
+        endpoint = daemon.line()
+        require(endpoint.startswith('http://127.0.0.1:'), 'daemon did not start')
+        window = subprocess.Popen([folder / ('desktop' + EXE), endpoint], cwd=folder, env=env)
+        try:
+
+            def running():
+                require(window.poll() is None and daemon.proc.poll() is None, 'packaged process stopped')
+                try:
+                    return measure(before, daemon.proc.pid, window.pid)['helper_count'] > 0
+                except RuntimeError:
+                    return False
+
+            eventually(running, 'packaged WebView did not launch', 45)
+        finally:
+            terminate(window)
+        daemon.send('stop')
+        require(daemon.proc.wait(20) == 0, 'shutdown failed')
+    return len(sbom['components'])
+
+
+def test(root):
+    os.chdir(ROOT)
+    os.environ.update(CGO_ENABLED='0', GOWORK='off')
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+
+    def candidate(label):
+        binaries = root / label
+        binaries.mkdir(mode=0o700)
+        programs = build(binaries)
+        archive, receipt = package(programs, root / (label + '-out'), head)
+        return programs['pluginctl'], archive, receipt
+
+    verifier, archive, receipt = candidate('original')
+    _, _, second = candidate('repeat')
+    require(receipt.read_bytes() == second.read_bytes(), 'different archive hashes')
+    public = sign([receipt])
+    cmd = [verifier, 'verify', '-key', public, archive]
+    subprocess.run(cmd, check=True, timeout=30)
+    approvals = json.loads((ROOT / 'upstream/manifests/redistribution.json').read_bytes())
+    try:
+        verify(archive.parent, approvals)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError('unreviewed distribution allowed')
+    components = unpack(root, archive, head)
+    size = archive.stat().st_size
+    with archive.open('ab') as output:
+        output.write(b'x')
+    require(subprocess.run(cmd, timeout=30, capture_output=True).returncode == 1, 'tampering accepted')
+    rehearsal(root / 'rehearsal', verifier)
+    print(
+        'release-dry-run '
+        + json.dumps(
+            dict(
+                name=archive.name,
+                commit=head,
+                bytes=size,
+                components=components,
+                sha256=receipt.read_text().split()[0],
+                binaries=len(PROGRAMS),
+                repeat=True,
+                denied=True,
+                uploaded=0,
+            ),
+            separators=(',', ':'),
+        )
+    )
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        test(Path(tmp))

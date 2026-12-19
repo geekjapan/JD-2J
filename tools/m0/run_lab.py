@@ -40,7 +40,7 @@ def check_runtime(cache, approved_digest):
     return build
 
 
-def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME):
+def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -100,6 +100,27 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME):
     else:
         build = check_runtime(cache, approved_runtime)
         command.extend(['--mount', f'type=bind,src={build},dst=/build,readonly'])
+    if job in ('impact','crawler'):
+        if candidate is None:
+            candidate = (
+                cache / 'full/trunk',
+                json.loads((ROOT / 'upstream/manifests/snapshots.json').read_bytes())['trunk']['sha256'],
+            )
+        source, expected = candidate
+        if (
+            source.resolve() != source
+            or source.is_relative_to(ROOT)
+            or any(c in str(source) for c in ',\n\r"')
+            or tree_digest(files(source)) != expected
+        ):
+            raise ValueError('unverified analysis input')
+        command.extend(['--mount', f'type=bind,src={source},dst=/analysis,readonly'])
+    if job == 'crawler':
+        owner, revision = mapper
+        if (not re.fullmatch(r'jd\.plugins\.decrypter\.[A-Za-z_][A-Za-z_0-9]{0,200}',owner)
+                or type(revision) is not int or not 1 <= revision <= 999999999):
+            raise ValueError('invalid crawler entry')
+        command.extend(['-e', 'MAPPER=' + owner, '-e', f'REVISION=r{revision}'])
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
         command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])
@@ -133,10 +154,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cache', type=Path)
     parser.add_argument(
-        'job', choices=['build', 'registry', 'analyze', 'baseline', 'bridge', 'translate', 'diff']
+        'job', choices=['build', 'registry', 'analyze', 'baseline', 'bridge', 'translate', 'diff', 'impact']
     )
     parser.add_argument('output', type=Path)
     parser.add_argument('--image-id', default=IMAGE, help='explicitly reviewed local image ID')
-    parser.add_argument('--runtime-sha256', default=RUNTIME, help='separately reviewed full runtime tree hash')
+    parser.add_argument(
+        '--runtime-sha256', default=RUNTIME, help='separately reviewed full runtime tree hash'
+    )
     args = parser.parse_args()
     launch(args.cache.resolve(), args.job, args.output.resolve(), args.image_id, args.runtime_sha256)

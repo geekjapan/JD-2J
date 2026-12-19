@@ -1,4 +1,4 @@
-"""Lower the bounded, resolved tree emitted by Translate.java into observation IR."""
+"""Lower the bounded, resolved tree emitted by Translate.java into observation IR or a reviewed single-link crawler."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -54,7 +54,8 @@ class Bound:
 
 
 class Lower:
-    def __init__(self):
+    def __init__(self, single_link=False):
+        self.single_link = single_link
         self.locals = 0
         self.branches = []
         self.created_list = False
@@ -222,7 +223,8 @@ class Lower:
                 self.receiver(a[0], env, 'list', src)
                 return [emit(src, 'return')]
             if self.method_name == 'normalize':
-                return [emit(src, 'normalize', 'void', self.text(a[0], env)), emit(src, 'return')]
+                op = 'link' if self.single_link else 'normalize'
+                return [emit(src, op, 'void', self.text(a[0], env)), emit(src, 'return')]
             require(
                 self.method_name == 'requestFileInformation' and a[0][0] == 'MEMBER_SELECT' and a[0][3] == 'TRUE',
                 src,
@@ -252,7 +254,7 @@ class Lower:
         raise Rejected('unsupported_syntax', pos)
 
 
-def translate(typed, source, provenance, origins, pattern, plugin_id):
+def translate(typed, source, provenance, origins, pattern, plugin_id, *, single_link=False):
     if len(typed) > 1 << 20 or len(source) > 2 << 20:
         raise Rejected('limit')
     version, revision, owner, digest, methods = json.loads(typed)
@@ -268,7 +270,11 @@ def translate(typed, source, provenance, origins, pattern, plugin_id):
     if [m[0] for m in methods] != names:
         raise Rejected('unsupported_entry')
     kind, method, features = ROUTES[job]
-    lower = Lower()
+    if single_link:
+        if job != 'normalize':
+            raise Rejected('unsupported_entry')
+        kind, method, features = 'crawler', 'crawl_links', ['links']
+    lower = Lower(single_link)
     body = []
     for entry in methods:
         body.extend(lower.method(entry))
@@ -295,4 +301,5 @@ def translate(typed, source, provenance, origins, pattern, plugin_id):
         methods=[dict(name=m[0], at=m[3], signature=m[4], dependencies=m[5]) for m in methods],
         branches=lower.branches,
     )
-    return dict(schema='1.1', manifest=manifest, functions=[dict(method=method, body=body)]), report
+    schema = '1.0' if single_link else '1.1'
+    return dict(schema=schema, manifest=manifest, functions=[dict(method=method, body=body)]), report

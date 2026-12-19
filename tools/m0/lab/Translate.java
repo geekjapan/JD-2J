@@ -190,6 +190,14 @@ public final class Translate {
                 if (!(qualifier instanceof TypeElement) || e == null || !e.getModifiers().contains(Modifier.STATIC)
                         || !qualifier.equals(e.getEnclosingElement()))
                     throw reject(field, "unsupported constant qualifier");
+                if (typed && System.getProperty("jd2j.sources") != null && e instanceof VariableElement constant
+                        && constant.getConstantValue() instanceof String value
+                        && trees.getPath(constant) != null) {
+                    if (!StandardCharsets.UTF_8.newEncoder().canEncode(value))
+                        throw reject(field, "semantic mismatch: unpaired surrogate");
+                    dependencies.add(e.getEnclosingElement() + "." + e.getSimpleName());
+                    return List.of("STRING_LITERAL", position(tree), "java.lang.String", value);
+                }
                 node.add(switch (e.getEnclosingElement() + "." + e.getSimpleName()) {
                     case "jd.plugins.LinkStatus.ERROR_TEMPORARILY_UNAVAILABLE" -> "temporary";
                     case "jd.plugins.LinkStatus.ERROR_FILE_NOT_FOUND" -> "not-found";
@@ -271,8 +279,11 @@ public final class Translate {
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8)) {
+            var options = new ArrayList<>(List.of("-proc:none", "-implicit:none", "-classpath", args[1]));
+            String sources = System.getProperty("jd2j.sources");
+            if (sources != null) options.addAll(List.of("-sourcepath", sources, "-Xprefer:source"));
             var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
-                    List.of("-proc:none", "-implicit:none", "-classpath", args[1]), null,
+                    options, null,
                     manager.getJavaFileObjectsFromPaths(List.of(file)));
             var unit = task.parse().iterator().next();
             check(diagnostics, true);

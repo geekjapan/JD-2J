@@ -8,6 +8,14 @@ from pathlib import Path
 from tools.m0.mirror import files
 
 
+def known_license(value):
+    return (
+        isinstance(value, str)
+        and '\0' not in value
+        and value.strip().upper() not in ('', 'NOASSERTION', 'NONE', 'UNKNOWN')
+    )
+
+
 def verify(directory, approvals):
     content = files(directory)
     if content.keys() != approvals.keys():
@@ -18,8 +26,7 @@ def verify(directory, approvals):
             raise ValueError('unapproved package content')
         if (
             not re.fullmatch(r'[0-9a-f]{40}', row.get('review_commit', ''))
-            or not isinstance(row.get('license'), str)
-            or row['license'].strip() in ('', 'NOASSERTION', 'NONE')
+            or not known_license(row.get('license'))
         ):
             raise ValueError('missing review evidence')
 
