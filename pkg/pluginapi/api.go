@@ -214,6 +214,13 @@ type Plan struct {
 	Retries        int               `json:"retries"`
 }
 
+func DirectPlan(raw, name string, nowMS int64) *Plan {
+	return &Plan{
+		API: Version, URL: raw, Method: "GET", Name: name,
+		Connections: 1, ExpiresMS: nowMS + 60000, Retryable: true, Retries: 1,
+	}
+}
+
 type Request struct {
 	API         string `json:"api"`
 	Method      Method `json:"method"`

@@ -83,3 +83,18 @@ func TestPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestExactPattern(t *testing.T) {
+	const origin = "https://files.example"
+	m := examples.Hoster{Origin: origin}.Manifest()
+	m.Pattern = "\\Q" + origin + "\\E/(a|alpha)"
+	g := api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
+	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/alpha"}
+	if err := g.Request(m, r); err != nil {
+		t.Fatal(err)
+	}
+	r.URL += "z"
+	if err := g.Request(m, r); err != api.Denied {
+		t.Fatal(err)
+	}
+}

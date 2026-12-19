@@ -34,10 +34,8 @@ func (c Crawler) Manifest() api.Manifest {
 }
 
 func resolve(r api.Request, h api.Host) api.Result {
-	return api.Result{API: api.Version, Plan: &api.Plan{
-		API: api.Version, Method: "GET", URL: strings.Replace(r.URL, "/item/", "/file/", 1), Name: "example.bin",
-		Connections: 1, ExpiresMS: h.NowMS() + 60000, Retryable: true, Retries: 1,
-	}}
+	url := strings.Replace(r.URL, "/item/", "/file/", 1)
+	return api.Result{API: api.Version, Plan: api.DirectPlan(url, "example.bin", h.NowMS())}
 }
 func (Hoster) Invoke(_ context.Context, r api.Request, h api.Host) (api.Result, error) {
 	return resolve(r, h), nil

@@ -135,13 +135,17 @@ func TestLostReceipt(t *testing.T) {
 }
 
 func TestPlanReauthorization(t *testing.T) {
-	for _, phase := range []string{"restart", "redirect", "retry", "revoked"} {
+	for _, phase := range []string{"restart", "redirect", "retry", "revoked", "query-redirect"} {
 		t.Run(phase, func(t *testing.T) {
 			var revoked atomic.Bool
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) > 1 {
 					t.Error("revoked authority reused")
+				}
+				if phase == "query-redirect" {
+					http.Redirect(w, r, "/file/b?unsafe=1", 302)
+					return
 				}
 				revoked.Store(true)
 				if phase == "retry" {

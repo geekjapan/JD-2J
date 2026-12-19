@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
@@ -45,7 +47,9 @@ func (p Permissions) Validate() error {
 
 func (p Permissions) Allows(raw, feature string) bool {
 	u, err := network.Parse(raw)
-	return err == nil && slices.Contains(p.Origins, network.Origin(u)) && (feature == "" || slices.Contains(p.Features, feature))
+	return err == nil && utf8.ValidString(raw) && strings.IndexFunc(raw, unicode.IsSpace) < 0 &&
+		(feature != "download" || strings.HasPrefix(raw, u.Scheme+"://") && !strings.ContainsAny(raw, "?#")) &&
+		slices.Contains(p.Origins, network.Origin(u)) && (feature == "" || slices.Contains(p.Features, feature))
 }
 
 func (p Permissions) subset(of Permissions) bool {
@@ -93,12 +97,11 @@ func (g Grant) Request(m Manifest, r Request) error {
 	if !m.Permissions.Allows(r.URL, "") {
 		return Denied
 	}
-	re, err := regexp.Compile(m.Pattern)
+	re, err := regexp.Compile(`\A(?:` + m.Pattern + `)\z`)
 	if err != nil {
 		return Invalid
 	}
-	match := re.FindStringIndex(r.URL)
-	if len(match) != 2 || match[0] != 0 || match[1] != len(r.URL) {
+	if !re.MatchString(r.URL) {
 		return Denied
 	}
 	if (r.AccountRef != "" || r.Method == Authenticate || r.Method == RefreshSession) && (!slices.Contains(m.Permissions.Features, "authenticate") || !Identifier(r.AccountRef) || r.OperationID == "") {
@@ -114,7 +117,7 @@ func (g Grant) Plan(m Manifest, p Plan, now time.Time) error {
 	if err := g.Check(m); err != nil {
 		return err
 	}
-	if p.ExpiresMS <= now.UnixMilli() {
+	if p.ExpiresMS < 1 || p.ExpiresMS <= now.UnixMilli() {
 		return Expired
 	}
 	if p.Retries < 0 || p.Retries > 10 || !p.Retryable {
@@ -123,7 +126,7 @@ func (g Grant) Plan(m Manifest, p Plan, now time.Time) error {
 	if !m.Permissions.Allows(p.URL, "download") {
 		return Denied
 	}
-	if strings.ContainsAny(p.URL, "?#") || len(p.Headers) > 0 || p.SessionRef != "" || p.BodyRef != "" {
+	if len(p.Headers) > 0 || p.SessionRef != "" || p.BodyRef != "" {
 		return Denied
 	}
 	if p.Method != "GET" || len(p.Postprocess) > 0 {

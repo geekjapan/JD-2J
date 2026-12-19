@@ -27,10 +27,20 @@ func Begin(save func(string) error) (string, error) {
 }
 
 type scoped struct {
+	invocation         context.Context
 	host               api.Host
 	grant              func() api.Grant
 	m                  api.Manifest
 	requests, received atomic.Int64
+}
+
+func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(h.invocation)
+	stop := context.AfterFunc(caller, cancel)
+	if caller.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
 }
 
 func (h *scoped) NowMS() int64 { return h.host.NowMS() }
@@ -40,6 +50,11 @@ func (h *scoped) Sleep(ctx context.Context, millis int64) error {
 	}
 	if millis < 0 || millis > int64(h.m.Limits.Millis) {
 		return api.Limit
+	}
+	ctx, done := h.bind(ctx)
+	defer done()
+	if ctx.Err() != nil {
+		return api.Public(ctx.Err())
 	}
 	return api.Public(h.host.Sleep(ctx, millis))
 }
@@ -52,6 +67,8 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 	if r.Method != "GET" || len(r.Body) > 0 {
 		return api.Response{}, api.Unsupported
 	}
+	ctx, done := h.bind(ctx)
+	defer done()
 	if ctx.Err() != nil {
 		return api.Response{}, api.Public(ctx.Err())
 	}
@@ -61,6 +78,9 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 	out, err := h.host.Fetch(ctx, r)
 	if err != nil {
 		return api.Response{}, api.Public(err)
+	}
+	if ctx.Err() != nil {
+		return api.Response{}, api.Public(ctx.Err())
 	}
 	if h.grant().Check(h.m) != nil {
 		return api.Response{}, api.Denied
@@ -88,7 +108,7 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(m.Limits.Millis)*time.Millisecond)
 	defer cancel()
-	out, err := p.Invoke(ctx, r, &scoped{host: host, grant: current, m: m})
+	out, err := p.Invoke(ctx, r, &scoped{invocation: ctx, host: host, grant: current, m: m})
 	if err != nil {
 		return empty, api.Public(err)
 	}

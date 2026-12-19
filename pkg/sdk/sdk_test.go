@@ -77,3 +77,47 @@ func TestDeniedResultsAreEmpty(t *testing.T) {
 		t.Fatal("ticket released without persistence")
 	}
 }
+
+type retained struct {
+	examples.Hoster
+	host api.Host
+}
+
+func (p *retained) Manifest() api.Manifest {
+	m := p.Hoster.Manifest()
+	m.Permissions.Features = []string{"http", "sleep"}
+	return m
+}
+
+func (p *retained) Invoke(_ context.Context, r api.Request, h api.Host) (api.Result, error) {
+	p.host = h
+	return api.Result{API: api.Version}, h.Sleep(context.Background(), 1)
+}
+
+type clock struct {
+	fixture
+	calls int
+}
+
+func (c *clock) Sleep(ctx context.Context, _ int64) error {
+	c.calls++
+	if _, ok := ctx.Deadline(); !ok {
+		return api.Invalid
+	}
+	return ctx.Err()
+}
+
+func TestHostLifetime(t *testing.T) {
+	p := &retained{Hoster: examples.Hoster{Origin: origin}}
+	r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
+	c := &clock{}
+	if _, err := sdk.Execute(t.Context(), p, r, c, grant(p.Manifest())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.host.Fetch(context.Background(), api.Fetch{Method: "GET", URL: r.URL}); err != api.Cancelled {
+		t.Fatal(err)
+	}
+	if err := p.host.Sleep(context.Background(), 1); err != api.Cancelled || c.calls != 1 {
+		t.Fatal(err, c.calls)
+	}
+}

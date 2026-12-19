@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bufbuild/protocompile"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
@@ -131,12 +132,18 @@ func TestRejectText(t *testing.T) {
 
 func TestSchemas(t *testing.T) {
 	p := sample(t)
+	m := p.Manifest
+	g := api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
+	plan := api.DirectPlan("https://files.example/item/@name", "sample.bin", 1000)
+	if err := g.Plan(m, *plan, time.UnixMilli(1000)); err != nil {
+		t.Fatal(err)
+	}
 	fixtures := map[string]any{
 		"permissions":     p.Manifest.Permissions,
 		"plugin-manifest": p.Manifest,
 		"plugin-ir":       p,
 		"dsl":             p,
-		"download-plan":   api.Plan{API: api.Version, Method: "GET", URL: "https://files.example/item/a", Name: "a", Connections: 1, ExpiresMS: 1, Retryable: true},
+		"download-plan":   plan,
 	}
 	compiler := schema.NewCompiler()
 	urls := map[string]string{}
@@ -171,6 +178,16 @@ func TestSchemas(t *testing.T) {
 			t.Error("unknown field accepted", name)
 		}
 		delete(changed, "unreviewed")
+		if name == "download-plan" {
+			for _, invalid := range []string{"https://user@files.example/item/a", "https://files.example/file with space", "https://files.example/file?x"} {
+				bad := *plan
+				bad.URL = invalid
+				changed["url"] = invalid
+				if compiled.Validate(changed) == nil || g.Plan(m, bad, time.UnixMilli(1000)) == nil {
+					t.Error("URL outside plan contract")
+				}
+			}
+		}
 		if name == "plugin-ir" || name == "dsl" {
 			changed["functions"].([]any)[0].(map[string]any)["body"].([]any)[0].(map[string]any)["op"] = "external"
 			if compiled.Validate(changed) == nil {
@@ -262,4 +279,33 @@ func FuzzContracts(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestUnicodeText(t *testing.T) {
+	for _, text := range []string{"a\u0085b", "\u0085", "\u0000\u007f\u0085", "\u2028中\u2029", "a\r\nb\r", "y\u00a0e\u0301", "true", "234", "2026-12-19", strings.Repeat("レ", 21845) + "a"} {
+		p := sample(t)
+		p.Functions[0].Body[0].Args[1].Text = text
+		b, err := dsl.Encode(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := dsl.Parse(b)
+		if err != nil || !reflect.DeepEqual(p, q) {
+			t.Errorf("changed %d bytes starting with %U (%v)", len(text), []rune(text)[0], err)
+		}
+	}
+}
+
+func TestDefaultPlan(t *testing.T) {
+	p := sample(t)
+	n := p.Functions[0].Body[0]
+	if n.Op != "download" || len(n.Args) != 2 || n.Args[0].Op != "input" || n.Args[1].Op != "text" {
+		t.Fatal(n)
+	}
+	const raw = "https://files.example/item/one"
+	got := api.DirectPlan(raw, n.Args[1].Text, 1735689600000)
+	want := &api.Plan{API: "1.0", URL: raw, Name: "sample.bin", Method: "GET", ExpiresMS: 1735689660000, Connections: 1, Retryable: true, Retries: 1}
+	if !reflect.DeepEqual(want, got) {
+		t.Fatal(got)
+	}
 }

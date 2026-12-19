@@ -4,6 +4,7 @@ package dsl
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strconv"
 	"unicode/utf8"
@@ -100,13 +101,26 @@ func Encode(p pluginir.Program) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var v map[string]any
-	if yaml.Unmarshal(b, &v) != nil {
+	// JSON flow style preserves integers. YAML treats raw C1 characters as breaks or errors.
+	var out bytes.Buffer
+	for len(b) != 0 {
+		r, n := utf8.DecodeRune(b)
+		if r >= 0x7f && r <= 0x9f || r == 0xfffe || r == 0xffff || r == 0xfeff {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(b[:n])
+		}
+		if out.Len() > api.MaxDocument {
+			return nil, api.Limit
+		}
+		b = b[n:]
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, out.Bytes(), "", "  "); err != nil {
 		return nil, api.Invalid
 	}
-	data, err := yaml.Marshal(v)
-	if err != nil || len(data) > api.MaxDocument {
-		return nil, api.Limit
+	if pretty.Len() <= api.MaxDocument {
+		return pretty.Bytes(), nil
 	}
-	return data, nil
+	return out.Bytes(), nil
 }

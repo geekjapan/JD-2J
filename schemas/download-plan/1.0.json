@@ -22,7 +22,7 @@
     },
     "url": {
       "type": "string",
-      "pattern": "^https?://[^@?#\\s]+$",
+      "pattern": "^https?://[^/?#@\\s]+(?:/[^?#\\s]*)?$",
       "maxLength": 8192
     },
     "method": {
