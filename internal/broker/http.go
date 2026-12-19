@@ -89,7 +89,7 @@ func (h *host) Fetch(ctx context.Context, f api.Fetch) (api.Response, error) {
 			return empty, api.Denied
 		}
 		h.limits.Requests--
-		res, err := h.get(ctx, u, f.Session)
+		res, err := h.get(ctx, u, f)
 		if err == api.Limit {
 			h.limits.Requests = 0
 		}
@@ -110,14 +110,14 @@ func (h *host) Fetch(ctx context.Context, f api.Fetch) (api.Response, error) {
 	}
 }
 
-func (h *host) get(ctx context.Context, u *url.URL, session bool) (api.Response, error) {
+func (h *host) get(ctx context.Context, u *url.URL, f api.Fetch) (api.Response, error) {
 	var empty api.Response
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return empty, api.Denied
 	}
 	var jar *cookiejar.Jar
-	if session {
+	if f.Session {
 		key := network.Origin(u)
 		jar = h.sessions[key]
 		if jar == nil {
@@ -144,23 +144,26 @@ func (h *host) get(ctx context.Context, u *url.URL, session bool) (api.Response,
 			}
 		}
 	}
-	n := min(h.memory.Left(), h.limits.ResponseBytes)
-	if n < 0 || res.ContentLength > int64(n) {
-		return empty, api.Limit
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, int64(n)+1))
-	h.limits.ResponseBytes -= len(body)
-	if !h.memory.Charge(len(body)) || len(body) > n {
-		return empty, api.Limit
-	}
-	if err != nil {
-		return empty, api.Unavailable
+	var body []byte
+	if !f.SkipBody {
+		n := min(h.memory.Left(), h.limits.ResponseBytes)
+		if n < 0 || res.ContentLength > int64(n) {
+			return empty, api.Limit
+		}
+		body, err = io.ReadAll(io.LimitReader(res.Body, int64(n)+1))
+		h.limits.ResponseBytes -= len(body)
+		if !h.memory.Charge(len(body)) || len(body) > n {
+			return empty, api.Limit
+		}
+		if err != nil {
+			return empty, api.Unavailable
+		}
 	}
 	loc := res.Header.Get("Location")
 	if len(loc) > 8192 || !utf8.ValidString(loc) || len(res.Header.Values("Location")) > 1 {
 		return empty, api.Invalid
 	}
-	if session {
+	if f.Session {
 		jar.SetCookies(u, res.Cookies())
 	}
 	return api.Response{Status: res.StatusCode, Body: body, Location: loc}, nil

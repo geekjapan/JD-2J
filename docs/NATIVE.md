@@ -65,7 +65,7 @@ pluginctl inspect -runtime wasm < check.json
 
 - 標準入力は1 MiB 以下の UTF-8 JSON 1件。未知の項目、重複キー、キーの大文字表記を拒否する。入力の `url` は HTTP/HTTPS で、認証情報、クエリ、フラグメントを含めない。オリジンは小文字のスキームとホスト、必要ならポートを含め、末尾の `/` を省く。
 - `fetch_metadata` は同じスキームの `output_origin` にホストを置換する。`previous_name` と `previous_size` があればそれぞれ優先する。サイズはバイト単位。`base` は HTTPS、残る3要素は区切りやエスケープ不要の識別子。識別子の欠落は `not-found`、危険な要素や不正なファイル名はエラーになる。`exclusive`、`follow`、`available` は入力情報に基づくセッション方針・後続処理の可否で、転送の許可を与えない。
-- `crawl_links` は追従せず、302 の絶対 URL を入力元か指定した `output_origin` に限って返す。200、404、302 の Location 欠落は `not-found`。`check_availability` は同一オリジンで最大4要求、200 は `ok`、429 は上記の一時エラー。その他の最終応答は `unsupported` として停止する。
+- `crawl_links` は追従せず、302 の絶対 URL を入力元か指定した `output_origin` に限って返す。200、404、302 の Location 欠落は `not-found`。`check_availability` は同一オリジンで最大4要求、200 は `ok` で `available` が真、429 は上記の一時エラーで偽。その他の最終応答は `unsupported` として停止する。
 - `replay` を指定すると [Broker](COMPATIBILITY.md) が合成応答の順序と Cookie を確認する。`requests` と `cookie` は再生時だけ読む。`replay: false` の場合、通信履歴や Cookie の観測値は提供しない。出力は転送先やパスを含み得るため公開ログに流さない。
 - 結果のある検査は終了コード0。`result.status` で成否を区別する。入力不正、権限不足、再生の不一致、未対応や上限超過は非ゼロで終了する。別ランタイムへの再試行は行わない。
 

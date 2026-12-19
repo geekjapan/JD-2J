@@ -127,8 +127,7 @@ func (c Check) program(input *url.URL) (ir.Program, string, error) {
 	}
 	var body []ir.Node
 	var candidate string
-	get := node("let", "void", node("http.session.get", "string", node("input", "string")))
-	get.Name = "page"
+	get := node("http.session.inspect", "void", node("input", "string"))
 	missing := node("not.found", "void")
 	unsupported := node("fail", "void")
 	unsupported.Name = "unsupported"
@@ -155,7 +154,7 @@ func (c Check) program(input *url.URL) (ir.Program, string, error) {
 			return ir.Program{}, "", api.Invalid
 		}
 		m.Limits.Requests = 4
-		get.Args[0].Op = "http.session.follow"
+		get.Op = "http.session.follow"
 		ok := when(status(200), node("return", "void"))
 		ok.Else = []ir.Node{unsupported}
 		body = []ir.Node{get, when(status(429), node("temporary", "void", literal("i64", "3600000"))), ok}
@@ -221,9 +220,9 @@ func Run(ctx context.Context, c Check, runtime, liveOrigin string) (Report, erro
 		return Report{}, api.Denied
 	}
 	out.Follow = c.Method == api.CheckAvailability
+	out.Available = c.Method != api.CrawlLinks && out.Result.Status == "ok"
 	if c.Method == api.FetchMetadata {
 		out.Exclusive = true
-		out.Available = out.Result.Status == "ok"
 		if out.Available {
 			out.Follow = true
 			out.Candidate = candidate

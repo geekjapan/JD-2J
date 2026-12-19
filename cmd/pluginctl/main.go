@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 
+	"github.com/geekjapan/JD-2J/internal/broker"
 	"github.com/geekjapan/JD-2J/internal/download"
 	"github.com/geekjapan/JD-2J/internal/update"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
@@ -111,12 +112,20 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	return json.NewEncoder(out).Encode([]string{link})
 }
 
+func publicError(err error) error {
+	switch err {
+	case broker.Mismatch("cookie"), broker.Mismatch("requests"):
+		return err
+	}
+	return api.Public(err)
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	err := run(ctx, os.Args[1:], os.Stdin, os.Stdout)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, api.Public(err))
+		fmt.Fprintln(os.Stderr, publicError(err))
 		os.Exit(1)
 	}
 }

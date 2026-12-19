@@ -29,6 +29,7 @@ class Coverage(unittest.TestCase):
             dict(source=key, target='jd.http.Browser', kind='call', method=method)
             for key in records
             for method in ('fetch()void', 'fetch()void', 'fetch(int)void')
+            if key != 'local.Other' or method == 'fetch()void'
         ]
         with self.assertRaisesRegex(Rejected, 'dependency_mismatch'):
             coverage.references(records, refs, {host: {'jd.http.Other.fetch()void'}})
@@ -108,14 +109,80 @@ class Coverage(unittest.TestCase):
                 self.assertEqual(req['file']['object'] == '', name == 'missing')
         with patch('compiler.coverage.subprocess.run') as call:
             call.return_value = subprocess.CompletedProcess([], 0, b'{"transfer_allowed":true,"replay":true}')
-            with self.assertRaisesRegex(Rejected, 'unsafe_result'):
-                coverage.execute('inspector', 'dsl', req)
+            self.assertEqual(coverage.execute('inspector', 'dsl', req), {'fault': 'runtime_unsafe_result'})
             self.assertEqual(call.call_args.kwargs['env']['PATH'], '')
             call.return_value = subprocess.CompletedProcess([], 1, b'', b'unsupported\n')
             self.assertEqual(coverage.execute('inspector', 'dsl', req), {'fault': 'runtime_unsupported'})
             call.return_value = subprocess.CompletedProcess([], 2, b'', b'crash')
-            with self.assertRaisesRegex(Rejected, 'execution_failed'):
-                coverage.execute('inspector', 'wasm', req)
+            self.assertEqual(coverage.execute('inspector', 'wasm', req), {'fault': 'runtime_exit'})
+
+    def test_case_failures_are_preserved(self):
+        oracle = {}
+        for name, case in lab.replay.CASES.items():
+            row = oracle[name] = dict(requests=[], error=None, retry_ms=None)
+            if case['job'] == 'host':
+                row.update(
+                    normalized='https://files.example/a',
+                    metadata=dict(name='a', size=1),
+                    follow=True,
+                    exclusive=True,
+                    plan=None,
+                )
+            else:
+                row['cookie'] = True
+                if case['job'] == 'crawl':
+                    row.update(links=[], follow=False)
+        ok = dict(
+            result=dict(api='1.0', status='ok'),
+            requests=[],
+            cookie=True,
+            follow=True,
+            exclusive=False,
+            available=False,
+            transfer_allowed=False,
+            replay=True,
+        )
+        proc = subprocess.CompletedProcess
+        attempts = [
+            OSError('sentinel'),
+            subprocess.TimeoutExpired('sentinel', 15),
+            proc([], 2, b'', b'sentinel'),
+            proc([], 1, b'', b'different_requests\n'),
+            proc([], 1, b'', b'different_cookie\n'),
+            proc([], 0, b'not JSON'),
+            proc([], 0, b'null'),
+            proc([], 0, json.dumps(ok).encode()),
+            proc([], 0, json.dumps(dict(ok, transfer_allowed=True)).encode()),
+        ]
+        with patch('compiler.coverage.subprocess.run', side_effect=attempts) as run:
+            observed, failures = coverage.compare(
+                'inspector', 'https://files.example/b', dict.fromkeys(batch.RUNTIMES, oracle)
+            )
+        self.assertEqual(run.call_count, 9)
+        self.assertNotIn('sentinel', json.dumps(observed))
+        self.assertEqual(observed['dsl']['after-redirect'], oracle['after-redirect'])
+        self.assertEqual(
+            failures['dsl'],
+            {
+                'metadata': ['not-started'],
+                'existing': ['runtime_timeout'],
+                'missing': ['runtime_exit'],
+                'redirect': ['requests'],
+                'missing-location': ['cookie'],
+                'not-found': ['runtime_invalid_output'],
+                'rate-limit': ['runtime_invalid_output'],
+            },
+        )
+        self.assertEqual(
+            failures['wasm'], dict.fromkeys(oracle, ['not-run']) | {'metadata': ['runtime_unsafe_result']}
+        )
+        records = examples()
+        coverage.references(records, [], {})
+        stats = coverage.summarize(records, failures)
+        self.assertEqual(stats['execution_errors'], 3)
+        self.assertEqual(stats['not_run'], 3)
+        self.assertEqual(stats['semantic_differences'], 1)
+        self.assertEqual(stats['features']['partial'], 0)
 
     def test_private_run_only(self):
         with TemporaryDirectory() as tmp:

@@ -2,6 +2,7 @@ package inspect
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/geekjapan/JD-2J/internal/network"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	ir "github.com/geekjapan/JD-2J/pkg/pluginir"
+	"github.com/geekjapan/JD-2J/pkg/sdk"
 	"github.com/geekjapan/JD-2J/runtime/dsl"
 	"github.com/geekjapan/JD-2J/runtime/wasm"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
@@ -73,6 +75,47 @@ func TestInspectionBoundaries(t *testing.T) {
 		c.File.Name = "file.bin"
 		*c.File.Size = -1
 		deny(c, "", api.Invalid)
+	}
+}
+
+type binaryPage struct {
+	api.Host
+	status int
+}
+
+func (page binaryPage) Fetch(_ context.Context, f api.Fetch) (api.Response, error) {
+	if !f.SkipBody || !f.Session || f.Follow != (page.status != 302) {
+		return api.Response{}, api.Denied
+	}
+	return api.Response{Status: page.status, Body: []byte{255}, Location: base + "/file"}, nil
+}
+
+func TestInspectionIgnoresBinaryBody(t *testing.T) {
+	for _, runtime := range []string{"dsl", "wasm"} {
+		for code, want := range map[int]string{200: "ok", 302: "ok", 429: "temporary"} {
+			method := api.CheckAvailability
+			if code == 302 {
+				method = api.CrawlLinks
+			}
+			c := sample(method, code)
+			u, _ := network.Parse(c.URL)
+			program, _, err := c.program(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := load(program, runtime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := p.Manifest()
+			req := api.Request{API: api.Version, Method: method, URL: c.URL}
+			out, err := sdk.Execute(t.Context(), p, req, binaryPage{status: code}, func() api.Grant {
+				return api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
+			})
+			if err != nil || out.Status != want || code == 302 && len(out.Links) != 1 {
+				t.Fatal(runtime, code, out, err)
+			}
+		}
 	}
 }
 

@@ -126,6 +126,7 @@
             "eq",
             "multiply",
             "normalize",
+            "http.session.inspect",
             "http.session.follow",
             "not.found",
             "temporary"

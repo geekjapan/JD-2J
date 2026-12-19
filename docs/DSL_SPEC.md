@@ -77,11 +77,11 @@ HTTP は `http`、セッションは追加で `session`、リンクは `links`�
 
 ## 1.2　ネイティブ検査
 
-[LoadInspection](../runtime/dsl/run.go) は [検査用の形式](../schemas/dsl/1.2.json) だけを読む。1.1 の専用入力は不要。[検査コマンド](NATIVE.md) は1回に10秒、256ステップ、課金対象のメモリ8 MiB、応答1 MiB まで。HTTP 要求の上限はメタデータ取得0、リンク抽出1、応答状態の検査4。OS のプロセス全体のメモリ上限は別に扱う。
+[LoadInspection](../runtime/dsl/run.go) は [検査用の形式](../schemas/dsl/1.2.json) だけを読む。1.1 の専用入力は不要。[検査コマンド](NATIVE.md) は1回に10秒、256ステップ、計測対象のメモリ8 MiB、応答本文の読込みは1 MiB まで。HTTP 要求の上限はメタデータ取得0、リンク抽出1、応答状態の検査4。OS のプロセス全体のメモリ上限は別に扱う。
 
 | 命令 | 型と効果 |
 |---|---|
-| `http.session.follow` | 文字列の URL から GET。`http` と `session` が必要。各転送先を再検査し、最終本文を文字列で返す。途中の要求も上限に含める |
+| `http.session.inspect`、`http.session.follow` | 文字列の URL から GET。`http` と `session` が必要。本文を読まず、状態と Location だけを保持。戻り値なし。後者は各転送先を再検査し、途中の要求も上限に含める |
 | `normalize` | 空でない文字列を結果 URL に設定。`metadata` が必要 |
 | `not.found` | 引数なし。リンクを消去し `not-found` で終了 |
 | `temporary` | 非負の i64 を待機ミリ秒数として返し、リンクを消去して `temporary` で終了 |

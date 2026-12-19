@@ -253,11 +253,12 @@ type Plugin interface {
 }
 
 type Fetch struct {
-	Method  string `json:"method"`
-	URL     string `json:"url"`
-	Body    []byte `json:"body,omitempty"`
-	Follow  bool   `json:"follow"`
-	Session bool   `json:"session"`
+	Method   string `json:"method"`
+	URL      string `json:"url"`
+	Body     []byte `json:"body,omitempty"`
+	Follow   bool   `json:"follow"`
+	Session  bool   `json:"session"`
+	SkipBody bool   `json:"skip_body,omitempty"`
 }
 
 type Response struct {

@@ -202,6 +202,11 @@ FAULTS = {
     'runtime_intent_conflict',
     'runtime_unknown_operation',
     'runtime_needs_reconciliation',
+    'runtime_timeout',
+    'runtime_exit',
+    'runtime_invalid_output',
+    'runtime_unsafe_result',
+    'not-started',
 }
 
 

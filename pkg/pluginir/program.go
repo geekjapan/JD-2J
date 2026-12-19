@@ -250,8 +250,8 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 		}
 		if !ok && v.schema == InspectionVersion {
 			switch n.Op {
-			case "http.session.follow":
-				sig, ok = ops["http.session.get"]
+			case "http.session.inspect", "http.session.follow":
+				sig, ok = signature{"void", []string{"string"}, "session"}, true
 			case "temporary", "not.found":
 				sig, ok = observationOps[n.Op]
 			case "normalize":
@@ -269,7 +269,7 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 				return bad
 			}
 		}
-		fetch := n.Op == "http.session.get" || n.Op == "http.session.follow" || n.Op == "visit"
+		fetch := slices.Contains([]string{"http.session.get", "http.session.inspect", "http.session.follow", "visit"}, n.Op)
 		if sig.feature != "" && !slices.Contains(v.features, sig.feature) || fetch && !slices.Contains(v.features, "http") {
 			return &Diagnostic{n.At, api.Denied}
 		}

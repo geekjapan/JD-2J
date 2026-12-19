@@ -171,19 +171,24 @@ func (e *State) Apply(n ir.Node, a [3]Value) (Value, error) {
 			return zero, api.Invalid
 		}
 		s = u.String()
-	case "http.get", "http.session.get", "http.session.follow":
-		res, err := e.host.Fetch(e.ctx, api.Fetch{URL: x, Method: "GET", Session: n.Op != "http.get", Follow: n.Op == "http.session.follow"})
+	case "http.get", "http.session.get", "http.session.inspect", "http.session.follow":
+		skip := n.Op == "http.session.inspect" || n.Op == "http.session.follow"
+		res, err := e.host.Fetch(e.ctx, api.Fetch{
+			URL: x, Method: "GET", Session: n.Op != "http.get", Follow: n.Op == "http.session.follow", SkipBody: skip,
+		})
 		if err != nil {
 			return zero, err
 		}
 		if !e.memory.Charge(len(res.Location)) || len(res.Body) > e.memory.Left() {
 			return zero, api.Limit
 		}
-		if res.Status < 100 || res.Status > 599 || !utf8.Valid(res.Body) || !utf8.ValidString(res.Location) {
+		if res.Status < 100 || res.Status > 599 || !utf8.ValidString(res.Location) || !skip && !utf8.Valid(res.Body) {
 			return zero, api.Invalid
 		}
 		e.status, e.location = res.Status, res.Location
-		s = string(res.Body)
+		if !skip {
+			s = string(res.Body)
+		}
 	case "http.status", "http.location":
 		if e.status == 0 {
 			return zero, api.Invalid

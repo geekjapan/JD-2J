@@ -41,22 +41,52 @@ def check(case, base):
 
 
 def execute(binary, runtime, request):
-    proc = subprocess.run(
-        [binary, 'inspect', '-runtime', runtime],
-        env={'PATH': '', 'JAVA_HOME': ''},
-        input=json.dumps(request).encode(),
-        capture_output=True,
-        timeout=15,
-    )
+    try:
+        proc = subprocess.run(
+            [binary, 'inspect', '-runtime', runtime],
+            env={'PATH': '', 'JAVA_HOME': ''},
+            input=json.dumps(request).encode(),
+            capture_output=True,
+            timeout=15,
+        )
+    except OSError:
+        return dict(fault='not-started')
+    except subprocess.TimeoutExpired:
+        return dict(fault='runtime_timeout')
     if proc.returncode:
-        fault = 'runtime_' + proc.stderr.strip().decode('ascii', errors='ignore')
-        if proc.returncode != 1 or fault not in lab.FAULTS:
-            raise Rejected('execution_failed')
+        code = proc.stderr.strip().decode('ascii', errors='replace')
+        fault = code if code in ('different_cookie', 'different_requests') else 'runtime_' + code
+        if proc.returncode != 1 or proc.stdout or fault not in lab.FAULTS:
+            return dict(fault='runtime_exit')
         return dict(fault=fault)
-    result = json.loads(proc.stdout)
-    if result.pop('transfer_allowed') is not False or result.pop('replay') is not True:
-        raise Rejected('unsafe_result')
-    return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
+    try:
+        result = json.loads(proc.stdout)
+        if not isinstance(result, dict):
+            return dict(fault='runtime_invalid_output')
+        if result.pop('transfer_allowed') is not False or result.pop('replay') is not True:
+            return dict(fault='runtime_unsafe_result')
+        if isinstance(result.get('result'), dict) and 'plan' in result['result']:
+            return dict(fault='runtime_unsafe_result')
+        return lab.convert(next(k for k, route in ROUTES.items() if route[1] == request['method']), result)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return dict(fault='runtime_invalid_output')
+
+
+def compare(inspector, base, oracles):
+    observations, failures = {}, {}
+    stopped = False
+    for rt in batch.RUNTIMES:
+        observed = observations[rt] = {}
+        for name, case in lab.replay.CASES.items():
+            if stopped:
+                break
+            result = execute(inspector, rt, check(case, base))
+            if 'fault' not in result and not lab.differential.complete(name, result, metadata=True):
+                result = dict(fault='runtime_invalid_output')
+            observed[name] = result
+            stopped = result.get('fault') == 'runtime_unsafe_result'
+        failures[rt] = lab.differences(oracles[rt], observed)
+    return observations, failures
 
 
 def selected_calls(comparison, records):
@@ -118,7 +148,7 @@ def classify(row, attempts):
                     if not problems:
                         continue
                     mark = [source, runtime, name, problems]
-                    if problems == ['not-run']:
+                    if problems in (['not-run'], ['not-started']):
                         missing.append(mark)
                     elif problems in (['unsupported'], ['runtime_unsupported']):
                         unsupported.append(mark)
@@ -171,7 +201,9 @@ def summarize(records, failures):
         features=counts,
         api_classes=families,
         signatures=dict(total=len(surface), in_selected_methods=len(scoped), outside=len(surface - scoped)),
-        classes_with_other_calls=sum(bool(set(r['api_surface']) - scoped) for r in records.values()),
+        classes_with_other_calls=sum(
+            bool(set(r['api_surface']).difference(r['scoped_references'])) for r in records.values()
+        ),
         risk_signals=signals,
         test_gaps=gaps,
         full_class_unmeasured=sum(r['coverage']['full_class'] == 'unmeasured' for r in records.values()),
@@ -215,18 +247,15 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
     )
     if batch.digest(edges) != hashes['edges.tsv']:
         raise Rejected('snapshot_mismatch')
+    settings_hash = batch.digest(settings)
     opts = batch.read(settings)
-    base = opts['base']
-    failures, observations = {}, {}
+    oracles = {}
     for rt in batch.RUNTIMES:
         folder = comparison.with_name(comparison.name + '-' + rt)
         if folder.is_symlink() or folder.stat().st_mode & 0o077:
             raise Rejected('private_inputs_required')
         batch.evaluate(rt, folder, records)
-        oracle = batch.oracle(folder)
-        observed = {key: execute(inspector, rt, check(case, base)) for key, case in lab.replay.CASES.items()}
-        observations[rt] = observed
-        failures[rt] = lab.differences(oracle, observed)
+        oracles[rt] = batch.oracle(folder)
     if (
         batch.read(settings) != opts
         or batch.digest(inspector) != digest
@@ -242,12 +271,15 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
     references(records, rows(edges), selected_calls(comparison, records))
     if batch.digest(edges) != hashes['edges.tsv']:
         raise Rejected('snapshot_mismatch')
+    observations, failures = compare(inspector, opts['base'], oracles)
+    if batch.digest(inspector) != digest or batch.digest(settings) != settings_hash:
+        raise Rejected('comparison_mismatch')
     summary = summarize(records, failures)
     data = dict(
         schema='1.0',
         snapshot=snap,
         inspector=digest,
-        settings=batch.digest(settings),
+        settings=settings_hash,
         edges=hashes['edges.tsv'],
         records=records,
         observed=observations,

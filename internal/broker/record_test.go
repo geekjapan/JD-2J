@@ -360,13 +360,13 @@ func testFault(t *testing.T, want string, handler http.HandlerFunc) {
 	live, c := newHost(m, func() api.Grant { return api.Grant{} })
 	defer c.CloseIdleConnections()
 	live.transport = client.Transport
-	if _, err := live.get(t.Context(), req.URL, false); err != api.Unavailable {
+	if _, err := live.get(t.Context(), req.URL, api.Fetch{}); err != api.Unavailable {
 		t.Fatal("live", err)
 	}
 	p := &playback{host: live, script: script}
 	live.transport = p
 	target, _ := network.Parse(script.Steps[0].URL)
-	if _, err := live.get(t.Context(), target, false); err != api.Unavailable || len(p.events) != 1 {
+	if _, err := live.get(t.Context(), target, api.Fetch{}); err != api.Unavailable || len(p.events) != 1 {
 		t.Fatal("replay", err)
 	}
 }
@@ -406,12 +406,12 @@ func TestCaptureHTTP(t *testing.T) {
 		defer c.CloseIdleConnections()
 		h.memory = quota.New(budget)
 		h.transport = client.Transport
-		_, liveErr := h.get(t.Context(), req.URL, false)
+		_, liveErr := h.get(t.Context(), req.URL, api.Fetch{})
 		left := h.memory.Left()
 		h.memory = quota.New(budget)
 		h.transport = &playback{host: h, script: record}
 		u, _ := network.Parse(record.Steps[0].URL)
-		_, replayErr := h.get(t.Context(), u, false)
+		_, replayErr := h.get(t.Context(), u, api.Fetch{})
 		if liveErr != replayErr || (budget < n) != (replayErr == api.Limit) || left != h.memory.Left() {
 			t.Fatal("header accounting mismatch", budget, liveErr, replayErr)
 		}

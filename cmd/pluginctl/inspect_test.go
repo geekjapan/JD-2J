@@ -21,6 +21,15 @@ func TestInspectionCLI(t *testing.T) {
 	if err := call(query + "\n"); err != nil || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"status":"ok"`) {
 		t.Fatal(err, out.String())
 	}
+	for key, reason := range map[string]string{"cookie": "different_cookie", "url": "different_requests"} {
+		wrong := strings.Replace(query, `"code":200`, `"code":200,"cookie":"session=private"`, 1)
+		if key == "url" {
+			wrong = strings.Replace(query, `/in","code"`, `/other","code"`, 1)
+		}
+		if err := publicError(call(wrong)); err == nil || err.Error() != reason || out.Len() != 0 {
+			t.Fatal("lost mismatch category")
+		}
+	}
 	for _, bad := range []string{
 		"", query + query, "{" + `"secret":1,` + query[1:],
 		"{" + `"url":"https://other.example",` + query[1:],

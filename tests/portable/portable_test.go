@@ -51,8 +51,12 @@ func command(t *testing.T, name string, input any, success bool, args ...string)
 		t.Fatalf("%s success=%v err=%v", name, success, err)
 	}
 	if !success {
-		if e, ok := err.(*exec.ExitError); !ok || e.ExitCode() != 1 {
+		e, ok := err.(*exec.ExitError)
+		if !ok || e.ExitCode() != 1 {
 			t.Fatalf("unexpected process failure: %v", err)
+		}
+		if len(data) == 0 {
+			return e.Stderr
 		}
 	}
 	return data
@@ -266,14 +270,24 @@ func TestPortableInspection(t *testing.T) {
 			}
 			r := run(c, status, `[["GET","/input",false],["GET","/end",true]]`)
 			wait := r["result"].(object)["retry_after_ms"]
-			if r["follow"] != true || r["cookie"] != true || code == 429 && wait != float64(3600000) || code == 200 && wait != nil {
+			if r["follow"] != true || r["cookie"] != true || r["available"] != (code == 200) || code == 429 && wait != float64(3600000) || code == 200 && wait != nil {
 				t.Fatal("wrong retry or cookie")
 			}
 		}
 		if calls != 8 {
 			t.Fatal("case count")
 		}
-		t.Logf("portable-inspect runtime=%s cases=%d/8 transfer=0", rt, calls)
+		for _, mismatch := range []string{"cookie", "requests"} {
+			step := object{"url": in, "code": 200, "cookie": token}
+			if mismatch == "requests" {
+				step["url"] = origin + "/other"
+			}
+			reason := command(t, "pluginctl", check("check_availability", step), false, "inspect", "-runtime", rt)
+			if string(bytes.TrimSpace(reason)) != "different_"+mismatch {
+				t.Fatal("replay mismatch was not reported safely")
+			}
+		}
+		t.Logf("portable-inspect runtime=%s cases=%d/8 transfer=0 mismatch=2/2", rt, calls)
 	}
 	for _, mode := range []string{"dsl", "wasm", "legacy"} {
 		command(t, "pluginctl", object{"url": in, "method": "check_availability"}, false, "inspect", "-runtime", mode)
