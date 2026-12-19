@@ -114,15 +114,17 @@ func Open(dir string, opt Options) (*Engine, error) {
 		}
 	}()
 	dbPath := filepath.Join(privateDir, "queue.db")
-	f, createErr := s.root.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if createErr == nil {
-		if f.Close() != nil {
+	for _, file := range []string{"queue.db", "control.lock", "worker.lock"} {
+		f, createErr := s.root.OpenFile(filepath.Join(privateDir, file), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if createErr == nil {
+			if f.Close() != nil {
+				return nil, ErrDisk
+			}
+		} else if !errors.Is(createErr, fs.ErrExist) {
 			return nil, ErrDisk
 		}
-	} else if !errors.Is(createErr, fs.ErrExist) {
-		return nil, ErrDisk
 	}
-	for _, name := range []string{"queue.db", "queue.db-journal", "queue.db-wal", "queue.db-shm", "worker.lock"} {
+	for _, name := range []string{"queue.db", "queue.db-journal", "queue.db-wal", "queue.db-shm", "worker.lock", "control.lock"} {
 		if err = s.checkPrivate(name); err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
@@ -218,7 +220,7 @@ func scan(row interface{ Scan(...any) error }) (Job, error) {
 		return Job{}, ErrState
 	}
 	if err != nil {
-		return Job{}, ErrDisk
+		return Job{}, storageFault("read job", err)
 	}
 	return j, nil
 }
@@ -245,6 +247,9 @@ func (e *Engine) List() ([]Job, error) {
 }
 
 func (e *Engine) change(query string, args ...any) error {
+	if err := e.yieldControl(context.Background()); err != nil {
+		return err
+	}
 	r, err := e.db.Exec(query, args...)
 	if err != nil {
 		return ErrDisk
@@ -253,6 +258,14 @@ func (e *Engine) change(query string, args ...any) error {
 		return ErrState
 	}
 	return nil
+}
+
+func storageFault(stage string, err error) error {
+	var cause *sqlite.Error
+	if errors.As(err, &cause) {
+		return fmt.Errorf("%s (sqlite %d): %w", stage, cause.Code(), ErrDisk)
+	}
+	return fmt.Errorf("%s: %w", stage, ErrDisk)
 }
 
 // Retry only acquiring the writer lock. Never replay a statement or a commit.
@@ -265,7 +278,7 @@ func (e *Engine) beginWrite() (*sql.Tx, error) {
 		}
 		var cause *sqlite.Error
 		if !errors.As(err, &cause) || cause.Code()&255 != sqlite3.SQLITE_BUSY || time.Now().After(end) {
-			return nil, ErrDisk
+			return nil, storageFault("begin", err)
 		}
 		time.Sleep(delay)
 	}
@@ -283,6 +296,11 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	default:
 		return Job{}, ErrState
 	}
+	request, err := e.controlLock(context.Background())
+	if err != nil {
+		return Job{}, err
+	}
+	defer request.Close()
 	tx, err := e.beginWrite()
 	if err != nil {
 		return Job{}, err
@@ -290,7 +308,7 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	defer tx.Rollback()
 	r, err := tx.Exec("UPDATE jobs "+expr, id)
 	if err != nil {
-		return Job{}, ErrDisk
+		return Job{}, storageFault("control", err)
 	}
 	if n, err := r.RowsAffected(); err != nil || n != 1 {
 		return Job{}, ErrState
@@ -299,8 +317,8 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	if tx.Commit() != nil {
-		return Job{}, ErrDisk
+	if err = tx.Commit(); err != nil {
+		return Job{}, storageFault("commit", err)
 	}
 	if j.State == "cancelled" {
 		err = e.discard(id)
@@ -308,9 +326,44 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	return j, err
 }
 
-func (e *Engine) lock() (*os.File, error) {
-	path := filepath.Join(privateDir, "worker.lock")
-	f, err := e.root.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+// A pending control holds this signal while waiting for SQLite. Workers pass
+// through it before the next write, never holding it during an I/O operation.
+func (e *Engine) controlLock(ctx context.Context) (*os.File, error) {
+	end := time.Now().Add(6 * time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		f, err := e.lock("control.lock")
+		if !errors.Is(err, ErrBusy) {
+			return f, err
+		}
+		if time.Now().After(end) {
+			return nil, storageFault("control wait", err)
+		}
+		if err = delay(ctx, 10*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (e *Engine) yieldControl(ctx context.Context) error {
+	f, err := e.controlLock(ctx)
+	if err != nil {
+		return err
+	}
+	if f.Close() != nil {
+		return ErrDisk
+	}
+	return ctx.Err()
+}
+
+func (e *Engine) lock(name string) (*os.File, error) {
+	if err := e.checkPrivate(name); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(privateDir, name)
+	f, err := e.root.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, ErrDisk
 	}
@@ -320,6 +373,9 @@ func (e *Engine) lock() (*os.File, error) {
 	}
 	if err = lockFile(f); err != nil {
 		f.Close()
+		if err != ErrBusy {
+			return nil, ErrDisk
+		}
 		return nil, err
 	}
 	return f, nil
@@ -387,7 +443,7 @@ func (e *Engine) pending(id string) ([]string, error) {
 
 // Run drains a finite priority-ordered snapshot so new arrivals cannot starve earlier jobs.
 func (e *Engine) Run(ctx context.Context, id string) error {
-	lock, err := e.lock()
+	lock, err := e.lock("worker.lock")
 	if err != nil {
 		return err
 	}
@@ -400,7 +456,7 @@ func (e *Engine) Run(ctx context.Context, id string) error {
 
 // Watch accepts new queue entries between snapshots and holds the sole writer lock.
 func (e *Engine) Watch(ctx context.Context, ready func() error) error {
-	lock, err := e.lock()
+	lock, err := e.lock("worker.lock")
 	if err != nil {
 		return err
 	}

@@ -202,6 +202,9 @@ func (t *transfer) reset(rep representation) error {
 	if t.size != nil && rep.Total >= 0 && *t.size != rep.Total {
 		return ErrIntegrity
 	}
+	if err := t.yieldControl(context.Background()); err != nil {
+		return err
+	}
 	tx, err := t.beginWrite()
 	if err != nil {
 		return ErrDisk
@@ -340,8 +343,8 @@ func (t *transfer) save(ctx context.Context, off int64, b []byte) error {
 	if err = t.point("after-sync"); err != nil {
 		return err
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err = t.yieldControl(ctx); err != nil {
+		return err
 	}
 	if _, err = t.db.Exec("INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", t.job.ID, off, off+int64(n), fingerprint(string(b))); err != nil {
 		return ErrDisk

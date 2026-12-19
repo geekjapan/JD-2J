@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -335,7 +336,7 @@ func TestJournalLinks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "other"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range []string{"queue.db-journal", "queue.db-wal", "queue.db-shm"} {
+	for _, file := range []string{"queue.db-journal", "queue.db-wal", "queue.db-shm", "control.lock"} {
 		if err := e.checkPrivate(file); err != nil {
 			t.Fatal(err)
 		}
@@ -399,6 +400,43 @@ func TestConcurrentOpenAndControl(t *testing.T) {
 	state(t, e, j.ID, "queued")
 }
 
+func TestControlSignal(t *testing.T) {
+	if dir := os.Getenv("JD2J_TEST_CONTROL_DIR"); dir != "" {
+		e, err := Open(dir, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if err = e.yieldControl(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("worker ignored another process", err)
+		}
+		return
+	}
+	dir := private(t)
+	e, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	lock, err := e.controlLock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestControlSignal$")
+	cmd.Env = append(os.Environ(), "JD2J_TEST_CONTROL_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	if release := lock.Close(); release != nil || err != nil {
+		t.Fatal(release, err, string(out))
+	}
+	if err = e.yieldControl(ctx); err != nil {
+		t.Fatal("signal retained", err)
+	}
+}
+
 func TestControlBusy(t *testing.T) {
 	dir := private(t)
 	srv := httptest.NewServer(http.NotFoundHandler())
@@ -414,9 +452,31 @@ func TestControlBusy(t *testing.T) {
 	}
 	release := make(chan error, 1)
 	go func() {
-		time.Sleep(100 * time.Millisecond)
+		wait, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		var observed error
+		for wait.Err() == nil {
+			f, err := first.lock("control.lock")
+			if errors.Is(err, ErrBusy) {
+				ctx, end := context.WithTimeout(wait, 100*time.Millisecond)
+				observed = first.yieldControl(ctx)
+				end()
+				break
+			}
+			if err != nil {
+				observed = err
+				break
+			}
+			f.Close()
+			time.Sleep(time.Millisecond)
+		}
+		if !errors.Is(observed, context.DeadlineExceeded) {
+			observed = fmt.Errorf("no worker handoff: %v", observed)
+		} else {
+			observed = nil
+		}
 		_, err := first.db.Exec("ROLLBACK")
-		release <- err
+		release <- errors.Join(observed, err)
 	}()
 	paused, err := other.Control(j.ID, "pause")
 	if rollback := <-release; rollback != nil {
