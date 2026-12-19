@@ -3,6 +3,7 @@ import os
 import re
 import tempfile
 import unittest
+from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from tools.m0.acquire import acquire
 from tools.m0.measurements import checked_trials, summarize
 from tools.m0.mirror import files, tree_digest, versions
-from tools.m0.report import report
+from tools.m0.report import impact, report
 from tools.m0.rights import new_ledger
 from tools.m0.run_lab import check_sources
 
@@ -91,16 +92,17 @@ class Evidence(unittest.TestCase):
                 versions(root, 'trunk', pin)
 
     def test_benchmark_evidence(self):
-        data = json.loads((DATA / 'baseline.json').read_bytes())
-        self.assertEqual(set(summarize(data)), {'cold', 'warm'})
-        self.assertEqual([len(x) for x in data.values()], [5, 5])
-        self.assertTrue(
-            all(
-                len(row) == 8 and all(type(v) in (int, float) and v > 0 for v in row.values())
-                for trials in data.values()
-                for row in trials
-            )
-        )
+        metrics = set('start_ms rss_MB pss_MB single_s parallel_s single_MiBs parallel_MiBs overlap_s'.split())
+        for name in ('baseline.json', 'baseline-repeat.json'):
+            data = json.loads((DATA / name).read_bytes())
+            self.assertEqual(set(summarize(data)), {'cold', 'warm'})
+            for trials in data.values():
+                self.assertEqual(len(trials), 5)
+                for row in trials:
+                    self.assertEqual(set(row), metrics)
+                    self.assertTrue(all(type(v) in (int, float) and v > 0 for v in row.values()))
+                    self.assertAlmostEqual(row['single_s'] * row['single_MiBs'], 32)
+                    self.assertAlmostEqual(row['parallel_s'] * row['parallel_MiBs'], 64)
         size = 32 * 1024**2
         events = [
             dict(method=verb, path=f'/sample-{count}-{i}.bin', bytes=size, start=2, end=4)
@@ -163,3 +165,27 @@ class Evidence(unittest.TestCase):
         self.assertIn('contents: read', workflow)
         self.assertNotIn('pull_request_target', workflow)
         self.assertNotIn('secrets.', workflow)
+
+    def test_milestone_dependencies(self):
+        roadmap = Path('docs/ROADMAP.md').read_text(encoding='utf-8')
+        graph = {'M0-18': set()}
+        for line in roadmap.splitlines():
+            if not line.startswith('| M'):
+                continue
+            issue, priority, owner, needs, acceptance, metric = map(str.strip, line.strip('|').split('|'))
+            self.assertNotIn(issue, graph)
+            self.assertRegex(issue, r'^M(?:[1-9]|10)-\d{2}$')
+            self.assertIn(priority, ('P0', 'P1', 'P2'))
+            self.assertTrue(owner and acceptance and metric)
+            graph[issue] = set(needs.split(', '))
+        self.assertEqual({k.split('-')[0] for k in graph}, {f'M{i}' for i in range(11)})
+        order = list(TopologicalSorter(graph).static_order())
+        self.assertEqual(set(order), set(graph))
+        self.assertEqual(order[:2], ['M0-18', 'M1-01'])
+        self.assertEqual(impact(graph, order[-1]), set(graph) - {order[-1]})
+
+    def test_local_document_links(self):
+        for path in [*Path('.').glob('*.md'), *Path('docs').rglob('*.md')]:
+            for target in re.findall(r'\]\(([^)\s#]+)', path.read_text(encoding='utf-8')):
+                if '://' not in target:
+                    self.assertTrue((path.parent / target).exists(), f'{path} -> {target}')
