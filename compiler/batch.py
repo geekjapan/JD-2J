@@ -107,15 +107,16 @@ def product(folder, runtime, owner, record):
     names = {'ir': 'plugin.ir.json', 'dsl': 'plugin.yaml'}
     if runtime == 'wasm':
         names['wasm'] = 'plugin.wasm'
-    hashes = {k: digest(directory / name) for k, name in names.items()}
-    program = read(directory / names['ir'])
+    inputs = {k: (directory / name).read_bytes() for k, name in names.items()}
+    hashes = {k: sha256(value).hexdigest() for k, value in inputs.items()}
+    program = json.loads(inputs['ir'])
     manifest = program['manifest']
     if (
         any(hashes[k] != report[k] for k in hashes)
         or report['source'] != record['source']['sha256']
         or report['redistribution'] != 'HOLD'
         or [m['name'] for m in report['methods']] != record['scope']['methods']
-        or program != read(directory / names['dsl'])
+        or program != json.loads(inputs['dsl'])
         or manifest['source']['sha256'] != report['source']
         or manifest['source']['revision'] != 'r' + str(record['source']['revision'])
         or manifest['methods'] != [record['scope']['feature']]
@@ -161,11 +162,15 @@ def evaluate(runtime, folder, records):
         or rejected.keys() - {j for j, _ in lab.ENTRIES.values()}
     ):
         raise Rejected('comparison_mismatch')
+    attempts = {}
     if (folder / 'observed.json').exists():
         reference = oracle(folder)
         observed = read(folder / 'observed.json')
         if lab.differences(reference, observed) != errors:
             raise Rejected('observation_mismatch')
+        attempts = read(folder / 'attempts.json')
+        if not isinstance(attempts, dict) or attempts.keys() - cases.keys():
+            raise Rejected('unexpected_attempt')
     elif any(
         errors.get(name) != ['unsupported' if case['job'] in rejected else 'not-run']
         for name, case in cases.items()
@@ -183,6 +188,9 @@ def evaluate(runtime, folder, records):
                 state = diff[0]
             if state != summary['outcomes'][name] or (not artifact and state in ('equal', 'different')):
                 raise Rejected('invalid_case_status')
+            if name in attempts or state in ('equal', 'different'):
+                if not artifact or attempts.get(name) != {k: artifact['hashes'][k] for k in {'dsl', runtime}}:
+                    raise Rejected('executed_artifact_mismatch')
             states[name] = dict(status=state, differences=diff or [])
         if artifact and refusal:
             raise Rejected('conflicting_outcomes')

@@ -24,6 +24,10 @@ type job struct {
 	Replay  broker.Replay     `json:"replay"`
 }
 
+type failure string
+
+func (f failure) Error() string { return string(f) }
+
 func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
 	data, err := io.ReadAll(io.LimitReader(reader, 2*api.MaxDocument+1))
 	if err != nil || len(data) > 2*api.MaxDocument {
@@ -44,11 +48,14 @@ func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
 	}
 	p, err := load(src)
 	if err != nil {
-		return err
+		return failure("load_" + api.Public(err).Error())
 	}
 	out, err := broker.Inspect(ctx, p, j.Request, j.Input, j.Replay)
+	if mismatch, ok := err.(broker.Mismatch); ok {
+		return failure(mismatch.Error())
+	}
 	if err != nil {
-		return err
+		return failure("runtime_" + api.Public(err).Error())
 	}
 	return json.NewEncoder(writer).Encode(out)
 }
@@ -77,8 +84,8 @@ func execute(args []string, reader io.Reader, writer io.Writer) error {
 
 func main() {
 	if err := execute(os.Args[1:], os.Stdin, os.Stdout); err != nil {
-		if mismatch, ok := err.(broker.Mismatch); ok {
-			fmt.Fprintln(os.Stderr, mismatch)
+		if phase, ok := err.(failure); ok {
+			fmt.Fprintln(os.Stderr, phase)
 		} else {
 			fmt.Fprintln(os.Stderr, api.Public(err))
 		}

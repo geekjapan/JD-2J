@@ -96,7 +96,7 @@ class Pipeline(unittest.TestCase):
             del dual['dsl']
             self.assertEqual(observed, json.loads(invoke(self.observer, dual)))
             dual['wasm'] = b64encode(module[:-1]).decode()
-            with self.assertRaises(Rejected):
+            with self.assertRaisesRegex(Rejected, '^load_'):
                 invoke(self.observer, dual)
             payload['replay']['steps'].append(dict(url=url, code=200))
             with self.assertRaisesRegex(Rejected, '^different_requests$'):
@@ -181,6 +181,11 @@ class Pipeline(unittest.TestCase):
             )
             return dict(metadata=lab.convert('host', json.loads(invoke(self.observer, payload))))
 
+        key = dict(op='text', type='string', text='absent', at=at)
+        optional = dict(op='property.text', type='optional', args=[key], at=at)
+        required = dict(op='required', type='string', args=[optional], at=at)
+        with self.assertRaisesRegex(Rejected, '^runtime_unsupported$'):
+            observe(dict(op='filename', type='void', at=at, args=[required]))
         success = observe(mark, candidate)
         for actual, fields in [
             (observe(mark), ['plan']),

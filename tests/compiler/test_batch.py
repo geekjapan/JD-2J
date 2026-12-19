@@ -171,7 +171,9 @@ class Batch(unittest.TestCase):
             reference = dict.fromkeys(lab.replay.CASES, response)
             (root / 'java-observed.json').write_text(json.dumps(reference))
             skipped = {'host': 'unsupported', 'crawl': 'unsupported'}
-            with patch.object(lab, 'invoke', side_effect=[Rejected('denied'), Rejected('limit')]):
+            with patch.object(
+                lab, 'invoke', side_effect=[Rejected('runtime_denied'), Rejected('runtime_limit')]
+            ):
                 failures, negative = lab.compare(root, None, skipped, 'dsl')
             with redirect_stdout(StringIO()), self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
                 lab.record(root, [], skipped, failures, negative, 'dsl')
@@ -182,19 +184,32 @@ class Batch(unittest.TestCase):
                     batch,
                     'product',
                     side_effect=lambda folder, rt, owner, row: (
-                        dict(version='1.0.0') if 'rate-limit' in row['scope']['cases'] else None
+                        dict(version='1.0.0', hashes=dict(dsl=batch.digest(target / 'plugin.yaml')))
+                        if 'rate-limit' in row['scope']['cases']
+                        else None
                     ),
                 ),
             ):
                 batch.evaluate('dsl', root, rows)
+                attempts = batch.read(root / 'attempts.json')
+                attempts['rate-limit']['dsl'] = 'a' * 64
+                (root / 'attempts.json').write_text(json.dumps(attempts))
+                with self.assertRaisesRegex(Rejected, 'executed_artifact_mismatch'):
+                    batch.evaluate('dsl', root, rows)
             for row in rows.values():
                 if row['scope']:
                     row['variants']['wasm'] = row['variants']['dsl']
             stats = batch.summarize(rows)['variants']['dsl']
             self.assertEqual(stats['executed'], 2)
             self.assertEqual(stats['cases'], {'unsupported': 6, 'different': 2})
-            self.assertEqual(failures['rate-limit'], ['denied'])
-            self.assertEqual(failures['after-redirect'], ['limit'])
+            self.assertEqual(failures['rate-limit'], ['runtime_denied'])
+            self.assertEqual(failures['after-redirect'], ['runtime_limit'])
+            with patch.object(
+                lab, 'invoke', side_effect=[Rejected('load_denied'), Rejected('runtime_unsupported')]
+            ):
+                different, _ = lab.compare(root, None, skipped, 'dsl')
+            self.assertEqual(different['rate-limit'], ['unsupported'])
+            self.assertEqual(different['after-redirect'], ['runtime_unsupported'])
 
     def test_mismatched_results(self):
         rows = batch.inventory(*inventory())

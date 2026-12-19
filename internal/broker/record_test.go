@@ -198,6 +198,16 @@ func TestReplayBudget(t *testing.T) {
 	}
 }
 
+func TestExpiredCaller(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	samples := captures(t)
+	samples[2].Request = samples[2].Request.WithContext(ctx)
+	if raw, err := Record(sampleOrigin, samples); raw != nil || err != api.Denied {
+		t.Fatal("caller deadline recorded as transport timeout", err)
+	}
+}
+
 func TestTransportTimeout(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()

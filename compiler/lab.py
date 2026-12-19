@@ -186,16 +186,18 @@ def convert(job, obs):
 FAULTS = {
     'different_cookie',
     'different_requests',
-    'denied',
-    'limit',
-    'invalid',
-    'unavailable',
-    'expired',
-    'cancelled',
-    'retry_unsafe',
-    'intent_conflict',
-    'unknown_operation',
-    'needs_reconciliation',
+    'runtime_denied',
+    'runtime_limit',
+    'runtime_invalid',
+    'runtime_unsupported',
+    'runtime_unknown_version',
+    'runtime_unavailable',
+    'runtime_expired',
+    'runtime_cancelled',
+    'runtime_retry_unsafe',
+    'runtime_intent_conflict',
+    'runtime_unknown_operation',
+    'runtime_needs_reconciliation',
 }
 
 
@@ -214,7 +216,7 @@ def compare(folder, exe, rejected, runtime):
     java = json.loads((folder / 'java-observed.json').read_bytes())
     if not isinstance(java, dict):
         raise Rejected('invalid_oracle')
-    native = {}
+    native, attempts = {}, {}
     for name, case in replay.CASES.items():
         job = case['job']
         if job in rejected:
@@ -222,10 +224,15 @@ def compare(folder, exe, rejected, runtime):
             continue
         try:
             artifacts = folder / 'converted' / job
-            data = packet(case, (artifacts / 'plugin.yaml').read_bytes())
+            dsl = (artifacts / 'plugin.yaml').read_bytes()
+            data = packet(case, dsl)
+            hashes = dict(dsl=sha256(dsl).hexdigest())
             if runtime == 'wasm':
+                module = (artifacts / 'plugin.wasm').read_bytes()
                 del data['dsl']
-                data['wasm'] = b64encode((artifacts / 'plugin.wasm').read_bytes()).decode()
+                data['wasm'] = b64encode(module).decode()
+                hashes['wasm'] = sha256(module).hexdigest()
+            attempts[name] = hashes
             native[name] = convert(job, json.loads(invoke(exe, data)))
         except (OSError, subprocess.SubprocessError):
             continue
@@ -236,6 +243,7 @@ def compare(folder, exe, rejected, runtime):
                 native[name] = None
         except (KeyError, TypeError, ValueError):
             native[name] = None
+    (folder / 'attempts.json').write_text(json.dumps(attempts, sort_keys=True, indent=2) + '\n')
     failures = differences(java, native)
     (folder / 'observed.json').write_text(json.dumps(native, sort_keys=True, indent=2) + '\n')
     if failures:
