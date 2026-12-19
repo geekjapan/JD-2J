@@ -201,7 +201,7 @@ func TestAccessAndPreferences(t *testing.T) {
 	member = pair(t, s, "team")
 	call(t, s, member.Token, "jobs", sample, 403)
 	next, err := New(s.db, local, "", nil)
-	if err != nil || next.Settings.Parts != 3 || next.Accounts["team"] != "reader" || !next.Plugins["example-hoster"] {
+	if err != nil || next.Settings.Parts != 3 || next.Accounts["team"].Role != "reader" || !next.Plugins["example-hoster"] {
 		t.Fatal("did not restore settings")
 	}
 	call(t, next, admin.Token, "session", "", 401)
@@ -260,7 +260,7 @@ func stream(t *testing.T, ts *httptest.Server, token string) (*bufio.Reader, fun
 	}
 	r.Header.Set("Authorization", "Bearer "+token)
 	client := ts.Client()
-	client.Timeout = 8 * time.Second
+	client.Timeout = 45 * time.Second
 	res, err := client.Do(r)
 	if err != nil {
 		t.Fatal(err)
@@ -347,8 +347,21 @@ func TestEventStreamAndRevocation(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(frame(), `"complete"`) {
-		t.Fatal("completion event")
+	for {
+		var data struct{ Jobs []download.Job }
+		if json.Unmarshal([]byte(frame()[6:]), &data) != nil || len(data.Jobs) != 1 || data.Jobs[0].ID != added.ID {
+			t.Fatal("completion for wrong job")
+		}
+		job := data.Jobs[0]
+		if job.Total != 2<<20 || job.Received < 1<<20 {
+			t.Fatal("progress lost")
+		}
+		if job.State == "complete" && job.Received == job.Total {
+			break
+		}
+		if job.State != "running" && job.State != "publishing" {
+			t.Fatal("unexpected state", job.State)
+		}
 	}
 	if !s.Command("revoke " + p.Code) {
 		t.Fatal("revoke")
@@ -408,6 +421,24 @@ func TestPluginGrantRecheck(t *testing.T) {
 	_ = s.db.Run(t.Context(), j.ID)
 	if job, err := s.db.Get(j.ID); err != nil || job.State != "failed" || count.Load() != 0 {
 		t.Fatal("reused removed account")
+	}
+	member := `{"name":"clerk","role":"operator"}`
+	call(t, s, admin.Token, "accounts", member, 200)
+	old := pair(t, s, "clerk")
+	first := s.Accounts["clerk"].ID
+	if bytes.Contains(call(t, s, admin.Token, "admin", "", 200), []byte(first)) {
+		t.Fatal("exposed subject")
+	}
+	registered := strings.Replace(payload, "alias.bin", "first.bin", 1)
+	if json.Unmarshal(call(t, s, old.Token, "jobs", registered, 201), &j) != nil {
+		t.Fatal("account enqueue")
+	}
+	call(t, s, admin.Token, "accounts", `{"name":"clerk","role":"remove"}`, 200)
+	call(t, s, admin.Token, "accounts", member, 200)
+	call(t, s, old.Token, "jobs", "", 401)
+	_ = s.db.Run(t.Context(), j.ID)
+	if job, err := s.db.Get(j.ID); err != nil || job.State != "failed" || count.Load() != 0 || s.Accounts["clerk"].ID == first {
+		t.Fatal("new operator inherited previous authorization")
 	}
 	call(t, s, admin.Token, "plugins", `{"id":"example-crawler","enabled":true,"origin":"`+fixture.URL+`"}`, 200)
 	request := `{"url":"` + fixture.URL + `/item/alpha","name":"crawler.bin","plugin":"example-crawler"}`

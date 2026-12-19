@@ -120,8 +120,14 @@ func (e *Engine) Reserve(principal, key string, x Intent) error {
 	if err != nil {
 		return err
 	}
+	return reserve(e.db, principal, key, data)
+}
+
+func reserve(db interface {
+	QueryRow(string, ...any) *sql.Row
+}, principal, key string, data []byte) error {
 	var stored []byte
-	err = e.db.QueryRow(`INSERT INTO operations(principal,ticket,id,intent,state)
+	err := db.QueryRow(`INSERT INTO operations(principal,ticket,id,intent,state)
  VALUES(?,?,?,?,'reserved') ON CONFLICT(principal,ticket) DO UPDATE SET ticket=excluded.ticket
  RETURNING intent`, principal, api.Sum([]byte(key)), rand.Text(), data).Scan(&stored)
 	if err != nil {
@@ -134,10 +140,10 @@ func (e *Engine) Reserve(principal, key string, x Intent) error {
 }
 
 func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
-	return e.accept(principal, key, x, 0)
+	return e.accept(principal, key, x, 0, false)
 }
 
-func (e *Engine) accept(principal, key string, x Intent, priority int) (Receipt, error) {
+func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNow bool) (Receipt, error) {
 	data, err := e.approval(principal, key, x)
 	if err != nil {
 		return Receipt{}, err
@@ -148,6 +154,11 @@ func (e *Engine) accept(principal, key string, x Intent, priority int) (Receipt,
 		return Receipt{}, ErrDisk
 	}
 	defer tx.Rollback()
+	if reserveNow {
+		if err := reserve(tx, principal, key, data); err != nil {
+			return Receipt{}, err
+		}
+	}
 	r, err := tx.Exec(`UPDATE operations SET state='accepted'
  WHERE principal=? AND ticket=? AND intent=? AND state='reserved'`, principal, ticket, data)
 	if err != nil {

@@ -346,7 +346,7 @@ components:
         received: {type: integer, minimum: 0}
         retries: {type: integer, minimum: 0}
         sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
-        error: {const: transfer}
+        error: {enum: [transfer, expired], description: expired は計画の期限切れ。中止してリンクを再登録する。}
     Jobs:
       type: array
       items: {$ref: '#/components/schemas/Job'}

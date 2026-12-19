@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 
-	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"github.com/geekjapan/JD-2J/pkg/sdk"
 )
 
@@ -36,40 +35,20 @@ func (e *Engine) SaveConsoleSettings(raw []byte) error {
 	return nil
 }
 
-// AddPlan persists the Core's receipt key before accepting a console transfer.
+// The console accepts replayable GETs in one transaction. On a lost reply, inspect the queue.
 func (e *Engine) AddPlan(principal string, x Intent, priority int) (Job, error) {
 	if x.Plan == nil || priority < -10 || priority > 10 {
 		return Job{}, ErrState
 	}
-	if err := e.check(principal, x); err != nil {
-		return Job{}, err
-	}
-	if err := e.free(x.Plan.Name); err != nil {
-		return Job{}, err
-	}
-	if _, err := e.db.Exec(`CREATE TABLE IF NOT EXISTS console_tickets(
- id TEXT PRIMARY KEY REFERENCES operations(id), key TEXT NOT NULL UNIQUE)`); err != nil {
-		return Job{}, ErrDisk
-	}
-	key, err := sdk.Begin(func(k string) error {
-		if err := e.Reserve(principal, k, x); err != nil {
-			return err
-		}
-		res, err := e.db.Exec(`INSERT INTO console_tickets(id,key)
-    SELECT id,? FROM operations WHERE principal=? AND ticket=? AND state='reserved'`, k, principal, api.Sum([]byte(k)))
-		if err != nil {
-			return ErrDisk
-		}
-		n, err := res.RowsAffected()
-		if err != nil || n != 1 {
-			return ErrDisk
-		}
-		return nil
+	var receipt Receipt
+	var failure error
+	_, err := sdk.Begin(func(k string) error {
+		receipt, failure = e.accept(principal, k, x, priority, true)
+		return failure
 	})
-	if err != nil {
-		return Job{}, err
+	if failure != nil {
+		return Job{}, failure
 	}
-	receipt, err := e.accept(principal, key, x, priority)
 	if err != nil {
 		return Job{}, err
 	}

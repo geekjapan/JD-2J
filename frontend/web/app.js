@@ -44,14 +44,23 @@
     return data;
   }
 
+  function lock(button) {
+    if (button.hasAttribute("aria-busy") || button.matches('.change[data-waiting]')) button.setAttribute("aria-disabled","true");
+    else button.removeAttribute("aria-disabled");
+  }
+
   function perform(button, fn) {
     if (button.getAttribute("aria-disabled")==="true") return;
-    button.setAttribute("aria-disabled","true");
+    button.setAttribute("aria-busy","true");
+    lock(button);
     Promise.resolve().then(fn).catch(e => {
       if (e === "ended") return;
       if (e === 401) disconnect();
       announce(errors[e] || "操作に失敗しました。デーモンの状態を確認してください。", true);
-    }).finally(() => { button.removeAttribute("aria-disabled"); });
+    }).finally(() => {
+      button.removeAttribute("aria-busy");
+      lock(button);
+    });
   }
 
   function disconnect() {
@@ -77,10 +86,15 @@
     byId("connect").focus();
   }
 
-  byId("leave").onclick = e => perform(e.currentTarget,async () => {
-    await request("leave",{});
+  async function leave() {
+    try {
+      await request("leave",{});
+    } catch (e) {
+      if (e!==401) throw e;
+    }
     disconnect();
-  });
+  }
+  byId("withdraw").onclick = byId("leave").onclick = e => perform(e.currentTarget,leave);
   window.addEventListener("pagehide",() => {
     if (token) request("leave",{}).catch(() => {});
     disconnect();
@@ -88,14 +102,30 @@
   byId("address").textContent = location.origin;
   byId("connect").onclick = event => perform(event.currentTarget,async () => {
     const pair = await request("pair",{});
+    if (!/^[A-Z2-7]{10}$/.test(pair.code) || !/^[A-Z2-7]{26}$/.test(pair.token)) throw 400;
     token = pair.token;
+    let failures = 0;
+    byId("pair-help").textContent = "デーモンの端末に次のコマンドを入力してください。";
+    byId("pair-roles").hidden = false;
+    byId("withdraw").textContent = "接続申請を取り消す";
+    byId("pair-status").textContent = "承認待ち";
     byId("connect").hidden = true;
     byId("grant").textContent = "grant " + pair.code + " operator";
     byId("challenge").hidden = false;
     byId("grant").focus();
     try {
       while (token === pair.token) {
-        const status = await request("session");
+        let status;
+        try {
+          status = await request("session");
+          failures = 0;
+          byId("pair-status").textContent = "承認待ち";
+        } catch (e) {
+          if (e===401 || e==="ended" || ++failures>=3) throw e;
+          byId("pair-status").textContent = "承認結果を再確認中";
+          await pause(1000);
+          continue;
+        }
         if (!status.role) {
           await pause(500);
           continue;
@@ -115,7 +145,22 @@
         return;
       }
     } catch (e) {
-      if (token === pair.token) disconnect();
+      if (token !== pair.token) return;
+      if (e===401) disconnect();
+      else {
+        try {
+          await leave();
+        } catch {
+          if (token !== pair.token) return;
+          byId("pair-help").textContent = "解除を再試行するか、デーモンの端末で次のコマンドを実行してください。";
+          byId("pair-roles").hidden = true;
+          byId("grant").textContent = "revoke " + pair.code;
+          byId("pair-status").textContent = "接続の解除を確認できません";
+          byId("withdraw").textContent = "解除を再試行";
+          byId("grant").focus();
+          return;
+        }
+      }
       throw e;
     }
   });
@@ -283,14 +328,19 @@
       progress.hidden = !completed && pct === null && job.state !== "running";
       li.querySelector("small").textContent = (states[job.state] || job.state) + " · " + size +
         (pct === null ? "" : " · " + pct + "%");
+      const expired = job.error==="expired";
+      if (expired) li.querySelector("small").textContent += " · 計画の期限切れ。中止してリンクを再登録してください。";
       const running = ["queued","running"].includes(job.state);
       const paused = ["paused","failed"].includes(job.state);
       const change = li.querySelector(".change");
       const cancel = li.querySelector(".cancel");
-      change.hidden = role === "reader" || !(running || paused);
-      cancel.hidden = role === "reader" || !["running","queued","pausing","paused","failed"].includes(job.state);
-      change.textContent = running ? "一時停止" : "再開";
-      li.querySelector(".controls").hidden = change.hidden && cancel.hidden;
+      const waiting = job.state === "pausing";
+      const hide = role === "reader" || !(running || paused || waiting);
+      if (hide && li.contains(document.activeElement)) byId("main").focus({preventScroll:true});
+      li.querySelector(".controls").hidden = hide;
+      change.toggleAttribute("data-waiting",waiting || expired);
+      lock(change);
+      change.textContent = expired ? "期限切れ" : waiting ? states.pausing : running ? "一時停止" : "再開";
       for (const button of [change,cancel]) {
         button.setAttribute("aria-label",button.textContent + " " + job.name);
         button.onclick = () => {
@@ -358,6 +408,7 @@
   }
 
   function sites() {
+    if (byId("sites").contains(document.activeElement)) byId("site").elements.alias.focus();
     byId("sites").replaceChildren();
     if (role!=="admin") return;
     for (const [name,plugin] of Object.entries(snapshot.sites)) {
@@ -367,7 +418,7 @@
       remove.onclick=()=>perform(remove,async ()=>{
         if (!window.confirm("参照を削除すると関連する転送は次の通信時に停止します。続けますか？")) return;
         await request("sites",{name,plugin:"remove"});
-        byId("site").elements.alias.focus();
+        announce("取得先の参照を削除しました。");
       });
       li.append(remove);
       byId("sites").append(li);
@@ -392,6 +443,7 @@
 
   async function admin() {
     const data = await request("admin");
+    if (byId("accounts").contains(document.activeElement)) byId("account").elements.account.focus();
     byId("accounts").replaceChildren();
     for (const [name,access] of Object.entries(data.accounts)) {
       const li = elem("li",name + " · " + roles[access]);

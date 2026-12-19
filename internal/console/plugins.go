@@ -56,10 +56,12 @@ func (s *Server) prepare(c config) (*catalog, error) {
 		}
 		result.loaded[id] = p
 	}
+	seen := make(map[string]bool)
 	for name, entry := range c.Sites {
-		if !account.MatchString(name) || entry.Plugin != hoster || entry.Origin != c.Origins[hoster] || len(entry.Ref) != 27 || !api.Identifier(entry.Ref) {
+		if !account.MatchString(name) || entry.Plugin != hoster || entry.Origin != c.Origins[hoster] || !privateID.MatchString(entry.Ref) || seen[entry.Ref] {
 			return nil, errConfig
 		}
+		seen[entry.Ref] = true
 	}
 	return result, nil
 }
@@ -77,10 +79,16 @@ func (c config) display(role string) map[string]any {
 // Workers may be checking an accepted plan while an administrator revokes it.
 func (s *Server) grant(principal, id string) (api.Grant, bool) {
 	c := s.live.Load()
-	actor, ref, withSite := strings.Cut(principal, ".")
-	role := c.role(actor)
+	subject, ref, withSite := strings.Cut(principal, ".")
+	allowed := subject == "admin" || subject == "operator"
+	for _, user := range c.Accounts {
+		if subject == user.ID && user.Role == "operator" {
+			allowed = true
+			break
+		}
+	}
 	p := c.loaded[id]
-	if p == nil || role != "admin" && role != "operator" {
+	if p == nil || !allowed {
 		return api.Grant{}, false
 	}
 	if withSite {
@@ -159,6 +167,9 @@ func (s *Server) resolve(ctx context.Context, actor, id, account, url string) (s
 	m := p.Manifest()
 	req := api.Request{API: api.Version, Method: m.Methods[0], URL: url}
 	principal := actor
+	if user, ok := s.Accounts[actor]; ok {
+		principal = user.ID
+	}
 	if account != "" {
 		site, ok := s.Sites[account]
 		if !ok || site.Plugin != id {

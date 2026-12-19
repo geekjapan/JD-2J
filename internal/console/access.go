@@ -24,12 +24,17 @@ type Settings struct {
 	Notify   bool `json:"notify"`
 }
 
+type profile struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
 type config struct {
-	Settings Settings          `json:"settings"`
-	Accounts map[string]string `json:"accounts"`
-	Sites    map[string]site   `json:"sites"`
-	Origins  map[string]string `json:"origins"`
-	Plugins  map[string]bool   `json:"plugins"`
+	Settings Settings           `json:"settings"`
+	Accounts map[string]profile `json:"accounts"`
+	Sites    map[string]site    `json:"sites"`
+	Origins  map[string]string  `json:"origins"`
+	Plugins  map[string]bool    `json:"plugins"`
 }
 
 type Entry struct {
@@ -62,6 +67,7 @@ type Server struct {
 }
 
 var account = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,23}$`)
+var privateID = regexp.MustCompile(`^[ar][A-Z2-7]{26}$`)
 var errConfig = errors.New("invalid console configuration")
 
 func (c config) role(name string) string {
@@ -69,7 +75,7 @@ func (c config) role(name string) string {
 	case "admin", "operator", "reader":
 		return name
 	}
-	return c.Accounts[name]
+	return c.Accounts[name].Role
 }
 
 func (c config) validate() bool {
@@ -83,7 +89,13 @@ func (c config) validate() bool {
 			return false
 		}
 	}
-	for name, role := range c.Accounts {
+	seen := make(map[string]bool)
+	for name, user := range c.Accounts {
+		if !privateID.MatchString(user.ID) || seen[user.ID] {
+			return false
+		}
+		seen[user.ID] = true
+		role := user.Role
 		if !account.MatchString(name) || name == "admin" || name == "reader" || name == "operator" ||
 			role != "operator" && role != "reader" {
 			return false
@@ -102,7 +114,7 @@ func New(db *download.Engine, origin, fixture string, assets http.Handler) (*Ser
 		return nil, err
 	}
 	if raw == nil {
-		s.config = config{Settings: Settings{Parts: 1, Notify: true}, Accounts: map[string]string{}, Plugins: map[string]bool{hoster: false, crawler: false}, Origins: map[string]string{hoster: sampleOrigin, crawler: sampleOrigin}, Sites: map[string]site{}}
+		s.config = config{Settings: Settings{Parts: 1, Notify: true}, Accounts: map[string]profile{}, Plugins: map[string]bool{hoster: false, crawler: false}, Origins: map[string]string{hoster: sampleOrigin, crawler: sampleOrigin}, Sites: map[string]site{}}
 	} else {
 		s.config, err = api.Decode[config](raw)
 		if err != nil {

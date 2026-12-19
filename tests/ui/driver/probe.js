@@ -57,6 +57,25 @@ async function run() {
   check(id("error").getAttribute("role")==="alert");
   for (const field of document.querySelectorAll("input,select")) check(field.labels.length);
   for (const b of document.querySelectorAll("button")) check(b.textContent.trim()||b.hasAttribute("aria-label"));
+  stage="abandon";
+  const fetchAPI = window.fetch;
+  window.fetch = (url,options) => ["/v1/session","/v1/leave"].includes(url) ?
+    Promise.resolve(new Response("{}",{status:503})) : fetchAPI(url,options);
+  click(id("connect"));
+  await until("withdraw",()=>id("grant").textContent.startsWith("revoke ") && !id("connect").hasAttribute("aria-disabled"));
+  check(document.activeElement===id("grant") && id("pair-roles").hidden);
+  window.fetch = fetchAPI;
+  click(id("withdraw"));
+  await until("released",()=>!id("connect").hidden && !id("grant").textContent);
+  let interrupted = false;
+  window.fetch = async (url,options) => {
+    const res = await fetchAPI(url,options);
+    if (url==="/v1/session" && res.ok && !interrupted && (await res.clone().json()).role) {
+      interrupted = true;
+      throw new TypeError("interrupted");
+    }
+    return res;
+  };
   stage="connect";
   click(id("connect"));
   await until("challenge",()=>id("grant").textContent.length);
@@ -64,6 +83,8 @@ async function run() {
   check(/^[A-Z2-7]{10}$/.test(code));
   await signal("pair-"+code);
   await until("login",()=>id("identity").textContent==="管理者" && id("plugin-list").children.length===2);
+  check(interrupted);
+  window.fetch = fetchAPI;
   await page("settings");
   const settings=id("defaults");
   await until("settings",()=>settings.elements.parts.value==="1" && !find('[data-page="settings"]').hasAttribute("aria-disabled"));
@@ -93,6 +114,7 @@ async function run() {
   await page("history");
   await until("audit",()=>id("log").textContent.includes("動作確認"));
   check(!document.body.textContent.includes(code));
+  await signal("configured");
   await page("queue");
   add("/pause","check.bin");
   const row=()=>find("#jobs li");
@@ -103,9 +125,13 @@ async function run() {
   check(document.documentElement.scrollWidth <= document.documentElement.clientWidth);
   click(row().querySelector(".change"));
   await until("pause",()=>row()?.dataset.state==="paused" && !row().querySelector(".change").hasAttribute("aria-disabled"));
+  const resume = row().querySelector(".change");
+  check(document.activeElement===resume && resume.textContent==="再開");
   await signal("paused");
-  click(row().querySelector(".change"));
+  check(document.activeElement===resume);
+  resume.click();
   await until("resume",()=>id("finished").textContent==="1" && id("notice").textContent.includes("check.bin"));
+  check(document.activeElement===id("main"));
   await page("done");
   check(row().dataset.state==="complete" && row().querySelector("progress").value===100);
   await page("queue");
@@ -124,13 +150,22 @@ async function run() {
   window.confirm=()=>true;
   click(find("#sites button"));
   await until("remove",()=>!id("sites").children.length);
+  check(document.activeElement===site.elements.alias);
+  click(find("#accounts button"));
+  await until("delete-account",()=>!id("accounts").children.length);
+  check(document.activeElement===accounts.elements.account);
   window.confirm=confirm;
+  await signal("mapped");
   await page("queue");
   add("/busy","background.bin");
   await until("background",()=>row()?.dataset.state==="running" && row().querySelector("progress").value>0);
   await page("history");
   await until("logs",()=>id("log").textContent.includes("転送操作"));
   check(!document.body.textContent.includes("PRIVATE") && !document.body.textContent.includes(code));
+  if (config.mode==="desktop") {
+    await signal("close");
+    return;
+  }
   const send = window.fetch;
   window.fetch = (url,options) => url==="/v1/leave" ?
     Promise.resolve(new Response("{}",{status:429})) : send(url,options);

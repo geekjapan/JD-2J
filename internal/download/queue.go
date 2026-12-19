@@ -17,6 +17,7 @@ import (
 
 	"github.com/geekjapan/JD-2J/internal/filename"
 	"github.com/geekjapan/JD-2J/internal/network"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -211,16 +212,25 @@ func enqueue(db interface {
 
 const jobColumns = `SELECT id,name,state,priority,parts,total,
  CASE WHEN state='complete' THEN total ELSE COALESCE((SELECT sum(end-start) FROM blocks b WHERE b.id=jobs.id),0) END,
- sha,failure,retries FROM jobs `
+ sha,failure,retries,
+ CASE WHEN url='` + acceptedPlan + `' AND state IN ('queued','paused','failed')
+ THEN (SELECT intent FROM operations o WHERE o.id=jobs.id) END FROM jobs `
 
 func scan(row interface{ Scan(...any) error }) (Job, error) {
 	var j Job
-	err := row.Scan(&j.ID, &j.Name, &j.State, &j.Priority, &j.Parts, &j.Total, &j.Received, &j.SHA256, &j.Failure, &j.Retries)
+	var data []byte
+	err := row.Scan(&j.ID, &j.Name, &j.State, &j.Priority, &j.Parts, &j.Total, &j.Received, &j.SHA256, &j.Failure, &j.Retries, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrState
 	}
 	if err != nil {
 		return Job{}, storageFault("read job", err)
+	}
+	if data != nil {
+		x, err := api.Decode[Intent](data)
+		if err == nil && x.Plan != nil && x.Plan.ExpiresMS <= time.Now().UnixMilli() {
+			j.Failure = api.Expired.Error()
+		}
 	}
 	return j, nil
 }
@@ -316,6 +326,9 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	j, err := scan(tx.QueryRow(jobColumns+"WHERE id=?", id))
 	if err != nil {
 		return Job{}, err
+	}
+	if action == "resume" && j.Failure == api.Expired.Error() {
+		return Job{}, ErrState
 	}
 	if err = tx.Commit(); err != nil {
 		return Job{}, storageFault("commit", err)

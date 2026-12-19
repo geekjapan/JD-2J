@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -53,7 +54,7 @@ func decode(raw []byte, required, optional string, out any) bool {
 }
 
 func safe(job download.Job) download.Job {
-	if job.Failure != "" {
+	if job.Failure != "" && job.Failure != "expired" {
 		job.Failure = "transfer"
 	}
 	return job
@@ -106,7 +107,11 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 				return 403, nil
 			}
 			s.audit(actor, "admin", 200)
-			return 200, map[string]any{"accounts": s.Accounts, "log": slices.Clone(s.log)}
+			accounts := make(map[string]string, len(s.Accounts))
+			for name, user := range s.Accounts {
+				accounts[name] = user.Role
+			}
+			return 200, map[string]any{"accounts": accounts, "log": slices.Clone(s.log)}
 		}
 		return 404, nil
 	}
@@ -163,12 +168,12 @@ func (s *Server) action(r *http.Request, actor string, raw []byte) (int, any) {
 		}
 		c.Accounts = maps.Clone(c.Accounts)
 		if input.Role == "remove" {
-			if c.Accounts[input.Name] == "" {
+			if c.Accounts[input.Name].ID == "" {
 				return 404, nil
 			}
 			delete(c.Accounts, input.Name)
 		} else {
-			c.Accounts[input.Name] = input.Role
+			c.Accounts[input.Name] = profile{"a" + rand.Text(), input.Role}
 		}
 		if status := s.save(c); status != 200 {
 			return status, nil

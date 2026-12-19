@@ -162,10 +162,11 @@ def check_cli(cli, url, daemon, folder, runner):
                 )
             )
         )
+
         def plan_done():
             current = peer.command('list')[1]
-            require(current['state']!='failed','plugin transfer failed')
-            return current['state']=='complete'
+            require(current['state'] != 'failed', 'plugin transfer failed')
+            return current['state'] == 'complete'
 
         eventually(plan_done, 'plugin transfer')
         peer.command('site {"name":"library","plugin":"remove"}')
@@ -303,16 +304,23 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             challenge if challenge.startswith('failed-') else 'no pairing request',
         )
         daemon.grant(challenge[5:])
-        for expected in ('paused', 'detached'):
+        for expected in ('configured', 'paused', 'mapped', 'close' if mode == 'desktop' else 'detached'):
             actual = feedback.line()
             detail = actual if actual.startswith('failed-') else 'unexpected signal'
             require(actual == expected, mode + ' expected ' + expected + ', ' + detail)
+            print('interface-step', mode, expected, flush=True)
             if expected == 'paused':
                 require(runner.server.blocked.is_set(), 'origin not at checkpoint')
                 runner.server.release.set()
-        require(proc.poll() is None, 'early window exit')
-        daemon.send('revoke ' + challenge[5:])
-        require(daemon.line() == 'refused', 'session survived explicit logout')
+        if mode == 'desktop':
+            require(proc.wait(timeout=15) == 0, 'window close handler failed')
+            daemon.send('revoke ' + challenge[5:])
+            require(daemon.line() in ('ok', 'refused'), 'session cleanup')
+            print('interface-close connected desktop', flush=True)
+        else:
+            require(proc.poll() is None, 'early browser exit')
+            daemon.send('revoke ' + challenge[5:])
+            require(daemon.line() == 'refused', 'session survived explicit logout')
     finally:
         terminate(proc)
         if proc.stdout:

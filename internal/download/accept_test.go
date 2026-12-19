@@ -190,6 +190,54 @@ func TestPlanReauthorization(t *testing.T) {
 	}
 }
 
+func TestConsolePlanRollbackAndExpiry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") }))
+	defer srv.Close()
+	x := intent(srv.URL)
+	dir := private(t)
+	opt := Options{Authority: authority(x.Manifest, &atomic.Bool{})}
+	e := openTest(t, dir, srv, opt)
+	original, err := e.AddPlan("alice", x, 3)
+	if err != nil || original.Priority != 3 {
+		t.Fatal("console plan", err)
+	}
+	for range 3 {
+		if _, err = e.AddPlan("alice", x, 0); !errors.Is(err, ErrCollision) {
+			t.Fatal("duplicate plan", err)
+		}
+	}
+	if _, err = e.Control(original.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e = openTest(t, dir, srv, opt)
+	for _, table := range []string{"operations", "jobs"} {
+		var rows int
+		if err = e.db.QueryRow("SELECT count(*) FROM " + table).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("orphan", table, rows, err)
+		}
+	}
+	if _, err = e.db.Exec("UPDATE operations SET intent=cast(json_set(cast(intent as text),'$.plan.expires_ms',1) as blob) WHERE id=?", original.ID); err != nil {
+		t.Fatal(err)
+	}
+	j, err := e.Get(original.ID)
+	if err != nil || j.State != "paused" || j.Failure != "expired" {
+		t.Fatal("expired plan not visible", err)
+	}
+	if _, err = e.Control(original.ID, "resume"); !errors.Is(err, ErrState) {
+		t.Fatal("requeued expired plan", err)
+	}
+	state(t, e, original.ID, "paused")
+	if _, err = e.Control(original.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.AddPlan("alice", x, 3); err != nil {
+		t.Fatal("could not register a new plan", err)
+	}
+}
+
 func TestReceiptRollback(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()

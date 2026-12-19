@@ -31,10 +31,11 @@
       <p>デーモンが動作している端末で接続を承認します。ファイルはその端末に保存されます。</p>
       <button class="primary" id="connect" type="button">接続をリクエスト</button>
       <div id="challenge" hidden>
-        <p>デーモンの端末に次のコマンドを入力してください。</p>
+        <p id="pair-help">デーモンの端末に次のコマンドを入力してください。</p>
         <code id="grant" tabindex="0"></code>
-        <p>有効時間は2分間です。閲覧だけなら最後を <code>reader</code> に変更してください。設定を変更する場合は <code>admin</code> を使います。</p>
-        <div class="dot">承認待ち</div>
+        <p id="pair-roles">有効時間は2分間です。閲覧だけなら最後を <code>reader</code> に変更してください。設定を変更する場合は <code>admin</code> を使います。</p>
+        <div id="pair-status" class="dot" role="status">承認待ち</div>
+        <button id="withdraw" type="button">接続申請を取り消す</button>
       </div>
       <small>表示元 <span id="address"></span></small>
     </section>
