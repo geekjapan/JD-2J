@@ -110,6 +110,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
+		if r.Context().Err() != nil {
+			s.mu.Unlock()
+			send(w, http.StatusServiceUnavailable, nil)
+			return
+		}
 		p, ok := s.pair(time.Now())
 		s.mu.Unlock()
 		if !ok {

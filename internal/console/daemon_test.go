@@ -150,6 +150,23 @@ func TestShutdownRefusesNewRequests(t *testing.T) {
 	cancel()
 	req := request(s.origin, admin.Token, "jobs", `{"url":"https://example.org/file","name":"stale"}`)
 	check(t, s, req.WithContext(ctx), http.StatusServiceUnavailable)
+	for _, path := range []string{"jobs", "pair"} {
+		token, body := admin.Token, `{"url":"https://example.org/file","name":"stale"}`
+		if path == "pair" {
+			token, body = "", "{}"
+		}
+		inflight, stop := context.WithCancel(t.Context())
+		reader, writer := io.Pipe()
+		pending := request(s.origin, token, path, body).WithContext(inflight)
+		pending.Body = reader
+		go func() {
+			_, _ = io.WriteString(writer, body)
+			stop()
+			writer.Close()
+		}()
+		check(t, s, pending, http.StatusServiceUnavailable)
+		reader.Close()
+	}
 	if got := call(t, s, admin.Token, "jobs", "", 200); strings.Contains(string(got), "stale") {
 		t.Fatal("accepted work after shutdown")
 	}

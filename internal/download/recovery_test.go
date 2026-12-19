@@ -306,6 +306,11 @@ func TestWatchAfterConflictAndNewArrivals(t *testing.T) {
 }
 
 func TestWatchRefillAndShutdown(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) { watchShutdown(t, false) })
+	t.Run("disk_error", func(t *testing.T) { watchShutdown(t, true) })
+}
+
+func watchShutdown(t *testing.T, fatal bool) {
 	dir := private(t)
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -326,9 +331,14 @@ func TestWatchRefillAndShutdown(t *testing.T) {
 	defer release()
 	var publishes atomic.Int32
 	e.fault = func(phase string) error {
-		if phase == "before-link" && publishes.Add(1) == 1 {
-			close(entered)
-			<-hold
+		if phase == "before-link" {
+			switch publishes.Add(1) {
+			case 1:
+				close(entered)
+				<-hold
+			case 4:
+				return ErrDisk
+			}
 		}
 		return nil
 	}
@@ -365,7 +375,13 @@ func TestWatchRefillAndShutdown(t *testing.T) {
 	if calls.Load() != 3 || publishes.Load() != 3 {
 		t.Fatal("work repeated")
 	}
-	stop()
+	want := context.Canceled
+	if fatal {
+		want = ErrDisk
+		add(t, e, Spec{URL: srv.URL + "/error", Name: "error"})
+	} else {
+		stop()
+	}
 	select {
 	case <-stopping:
 	case <-ctx.Done():
@@ -375,7 +391,7 @@ func TestWatchRefillAndShutdown(t *testing.T) {
 		t.Fatal("released worker lock before final write", err)
 	}
 	release()
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	if err := <-done; !errors.Is(err, want) {
 		t.Fatal(err)
 	}
 }

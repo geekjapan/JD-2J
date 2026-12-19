@@ -466,7 +466,7 @@ func (e *Engine) Run(ctx context.Context, id string) error {
 	if err = e.recover(); err != nil {
 		return err
 	}
-	return e.drain(ctx, id, nil)
+	return e.drain(ctx, id, nil, nil)
 }
 
 // Watch holds the worker lock from recovery through the last write by the owner's handlers.
@@ -482,35 +482,38 @@ func (e *Engine) Watch(ctx context.Context, ready func() error, shutdown func())
 	if err = ready(); err != nil {
 		return err
 	}
-	if shutdown != nil {
-		stop := sync.OnceFunc(shutdown)
-		unregister := context.AfterFunc(ctx, stop)
-		defer unregister()
-		defer stop()
-	}
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
-	return e.drain(ctx, "", tick.C)
+	return e.drain(ctx, "", tick.C, shutdown)
 }
 
-func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time) error {
-	ids, err := e.pending(id)
-	if err != nil {
-		return err
-	}
+func (e *Engine) drain(ctx context.Context, id string, poll <-chan time.Time, shutdown func()) error {
 	type result struct {
 		id  string
 		err error
 	}
 	active := make(map[string]bool)
 	results := make(chan result, e.opt.Jobs)
+	if shutdown != nil {
+		shutdown = sync.OnceFunc(shutdown)
+		unregister := context.AfterFunc(ctx, shutdown)
+		defer unregister()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
+		// A fatal worker error must close admission before waiting for other workers too.
+		if shutdown != nil {
+			shutdown()
+		}
 		for range len(active) {
 			<-results
 		}
 	}()
+	ids, err := e.pending(id)
+	if err != nil {
+		return err
+	}
 	var first error
 	for ctx.Err() == nil {
 		for len(ids) > 0 && len(active) < e.opt.Jobs && ctx.Err() == nil {
