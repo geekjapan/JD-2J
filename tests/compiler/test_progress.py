@@ -1,0 +1,138 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from compiler import cohort, progress
+from compiler.lower import Rejected
+
+
+class Progress(unittest.TestCase):
+    def setUp(self):
+        self.records = {}
+        self.studies = {}
+        for index, level in enumerate(('L1', 'L2', 'L2', 'L2'), 1):
+            name = f'owner{index}'
+            origin = dict(sha256=name)
+            row = dict(
+                level=level,
+                scope=None,
+                rank=index,
+                kind='HostPlugin',
+                source=origin,
+                full_class='unmeasured',
+                redistribution='HOLD',
+                rights=dict(decision='needs-method-review'),
+                parents=[],
+                parent_calls=[],
+                api_surface=[],
+                branches=0,
+                calls=1,
+                priority=level,
+                domains=['fixture.invalid'],
+            )
+            self.records[name] = row
+            if index == 3:
+                row['scope'] = dict(methods=['old'], cases=[1, 2])
+                row['variants'] = {rt: dict(status='equal') for rt in ('dsl', 'wasm')}
+            elif index == 4:
+                row['rights']['decision'] = 'rights-hold'
+            else:
+                spec = dict(entries=[dict(owner=name, entry='title', cases=[1], sha256=name)])
+                result = dict(
+                    conversion='generated',
+                    java=[dict(requests=[])],
+                    variants={rt: [dict(result=dict(requests=[]), status='equal')] for rt in ('dsl', 'wasm')},
+                )
+                table = {name: result}
+                self.studies[level] = (spec, dict(results=table, summary=cohort.finalize(spec, table)))
+        self.prior = {
+            'owner1': dict(
+                source=dict(sha256='owner1'),
+                tested_methods=['title'],
+                reason='parent',
+                entries=[dict(status='parent'), dict(status='refused')],
+                full_class='not-tested',
+                redistribution='HOLD',
+            )
+        }
+
+    def test_baseline_replay(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(progress.batch, 'run') as rerun,
+            patch.object(progress.coverage, 'private_input') as check_private,
+        ):
+            root = Path(directory).resolve()
+            old, new = root / 'previous', root / 'replayed'
+            for folder in (old, new):
+                folder.mkdir(mode=0o700)
+                for name in ('index.json', 'summary.json'):
+                    (folder / name).touch(mode=0o600)
+            args = (root, 'inventory', 'ledger', old, new)
+            progress.repeat_baseline(*args)
+            rerun.assert_called_once_with(root, 'ledger', 'inventory', new)
+            check_private.assert_called_once_with(root, new, tree=True)
+            for name in ('index.json', 'summary.json'):
+                (new / name).write_bytes(b'changed')
+                self.assertRaisesRegex(Rejected, 'baseline_mismatch', progress.repeat_baseline, *args)
+                (new / name).write_bytes(b'')
+
+    def test_comparison_denominators(self):
+        summary, data, page = progress.combine(self.records, self.studies, self.prior)
+        total = summary['total']
+        self.assertEqual(
+            (total['before'], total['verified'], total['untested'], total['cases']), (2, 3, 1, 4)
+        )
+        self.assertEqual(summary['full_class_verified'], 0)
+        self.assertEqual(summary['levels']['L2']['candidates'], 3)
+        self.assertEqual(data['owner4']['gaps'], 'rights-hold')
+        self.assertEqual(data['owner1']['entry_stop'], 'parent')
+        self.assertEqual(
+            (data['owner1']['translation'], data['owner1']['entry_refused']), ('selected-methods', 1)
+        )
+        self.assertEqual(
+            (total['translated_classes'], total['refused_only'], total['not_attempted']), (3, 0, 1)
+        )
+        self.assertEqual(
+            (total['translated_before'], total['refused_only_before'], total['not_attempted_before']),
+            (2, 0, 2),
+        )
+        self.assertEqual(len(data), 4)
+        self.assertIn('owner2', page)
+
+    def test_static_refusal(self):
+        row = self.records['owner4']
+        row.update(level='L1', rights=dict(decision='needs-method-review'))
+        self.prior['owner4'] = dict(self.prior['owner1'], source=row['source'], tested_methods=[])
+        summary, data, _ = progress.combine(self.records, self.studies, self.prior)
+        self.assertEqual(data['owner4']['translation'], 'refused')
+        self.assertEqual(summary['total']['refused_only'], 1)
+        self.assertEqual(summary['total']['not_attempted'], 0)
+        self.assertEqual(summary['total']['untested'], 1)
+        self.prior['owner4'] = {}
+        self.assertRaisesRegex(
+            Rejected, 'inconsistent_entries', progress.combine, self.records, self.studies, self.prior
+        )
+
+    def test_missing_or_changed_study(self):
+        self.assertRaises(Rejected, progress.combine, self.records, {'L1': self.studies['L1']}, self.prior)
+        self.assertRaises(Rejected, progress.combine, self.records, self.studies, {})
+        self.assertRaises(Rejected, progress.combine, self.records, {'L2': self.studies['L2']}, self.prior)
+        row = self.records['owner2']
+        row['redistribution'] = 'approved'
+        self.assertRaisesRegex(
+            Rejected, 'scope_expansion', progress.combine, self.records, self.studies, self.prior
+        )
+        row['redistribution'] = 'HOLD'
+        row['source']['sha256'] = 'changed'
+        self.assertRaisesRegex(
+            Rejected, 'invalid_assignment', progress.combine, self.records, self.studies, self.prior
+        )
+        row['source']['sha256'] = 'owner2'
+        self.studies['L2'][1]['results']['owner2']['variants']['wasm'][0]['result']['requests'].append(
+            'extra'
+        )
+        self.assertRaisesRegex(
+            Rejected, 'invalid_success', progress.combine, self.records, self.studies, self.prior
+        )

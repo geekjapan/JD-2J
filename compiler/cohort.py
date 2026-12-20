@@ -157,7 +157,7 @@ def projection(entry, case, reply):
     if scalar is not None:
         if (
             scalar.keys() != {'kind', 'value'}
-            or scalar['kind'] not in ('text', 'bool', 'null', 'defect')
+            or scalar['kind'] not in ('text', 'bool', 'null', 'defect', 'null-receiver')
             or not isinstance(scalar['value'], str)
         ):
             raise Rejected('invalid_scalar')
@@ -209,6 +209,8 @@ def valid_reference(entry, record):
     if record.keys() != {'requests', 'scalar'}:
         return False
     value = record['scalar']
+    if entry == 'getFileTitle' and value == dict(kind='null-receiver', value=''):
+        return True
     if entry in feature.PAGE:
         return value in (dict(kind='bool', value='true'), dict(kind='bool', value='false'))
     return value == dict(kind='null', value='') or (

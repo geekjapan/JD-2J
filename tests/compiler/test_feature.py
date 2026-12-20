@@ -167,7 +167,9 @@ class Feature(unittest.TestCase):
         for encoding in ('US-ASCII', 'windows-1252', 'UTF-8'):
             with self.subTest(encoding=encoding):
                 self.assertEqual(
-                    subprocess.check_output([self.java[0], '-Dstdout.encoding=' + encoding, *args], timeout=30),
+                    subprocess.check_output(
+                        [self.java[0], '-Dstdout.encoding=' + encoding, *args], timeout=30
+                    ),
                     tree,
                 )
         source = path.read_bytes()
@@ -206,6 +208,121 @@ class Feature(unittest.TestCase):
         self.assertEqual(result['reason'], 'semantic_mismatch')
         self.assertRegex(result['position'], r'^[1-9]\d*:[1-9]\d*$')
         self.assertEqual(result['variants']['dsl'][0]['status'], 'not-run')
+
+    def test_trimmed_capture(self):
+        fixtures = {
+            'jd/plugins/CryptedLink.java': 'package jd.plugins; public record CryptedLink(String getCryptedUrl) {}',
+            'jd/http/Browser.java': 'package jd.http; public class Browser {}',
+            'jd/plugins/PluginForDecrypt.java': """
+package jd.plugins;
+import java.util.regex.Pattern;
+public class PluginForDecrypt {
+    protected Pattern getSupportedLinks() { return Pattern.compile("/note/([a-z]+)/"); }
+}
+""",
+            'org/appwork/utils/Regex.java': """
+package org.appwork.utils;
+import java.util.regex.*;
+public class Regex {
+    private final String input;
+    private final Pattern rule;
+    public Regex(String input, Pattern rule) { this.input = input; this.rule = rule; }
+    public String getMatch(int index) {
+        Matcher match = rule.matcher(input);
+        return match.find() ? match.group(index + 1) : null;
+    }
+}
+""",
+            'jd/parser/Regex.java': """
+package jd.parser;
+public class Regex extends org.appwork.utils.Regex {
+    public Regex(String input, String rule) { super(input, java.util.regex.Pattern.compile(rule, 34)); }
+}
+""",
+            'fixture/Notebook.java': """
+package fixture;
+import jd.plugins.*;
+import org.appwork.utils.Regex;
+public class Notebook extends PluginForDecrypt {
+    String getFileTitle(CryptedLink source, jd.http.Browser unused) {
+        String address = source.getCryptedUrl();
+        return new Regex(address, getSupportedLinks()).getMatch(0).replace("sep", " ").trim();
+    }
+    public static void main(String[] args) {
+        try {
+            System.out.print("text=" + new Notebook().getFileTitle(new CryptedLink(args[0]), null));
+        } catch (NullPointerException missing) {
+            System.out.print("null-receiver");
+        }
+    }
+}
+""",
+        }
+        files = []
+        for path, code in fixtures.items():
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(code.encode())
+            files.append(file)
+        subprocess.run(['javac', '-proc:none', '-d', self.root, *files], check=True, timeout=30)
+        source = files[-1].read_bytes()
+        meta = dict(self.source, file='fixture/Notebook.java', sha256=sha256(source).hexdigest())
+        url = 'https://fixture.invalid'
+        query = ('/note/([a-z]+)/', 0)
+        args = [*self.java, 'Translate', files[-1], self.root, 'r1', 'fixture.Notebook', 'getFileTitle']
+
+        def translate():
+            data = subprocess.check_output(args, timeout=30)
+            return feature.translate(
+                data, files[-1].read_bytes(), meta, [url], 'demo', 'getFileTitle', 'crawler', [query], query
+            )[0]
+
+        program = translate()
+        raw, dsl, _ = generate(self.compiler, program)
+        binaries = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
+        for path in ('sepblueSep', 'sepbluesepsepfoxsep', 'sep', 'abc', '4'):
+            address = url + '/note/' + path + '/'
+            java = subprocess.check_output([*self.java, 'fixture.Notebook', address], timeout=15).decode()
+            for rt, doc in binaries:
+                case = dict(url=address, args=[], page=None)
+                message = cohort.packet(program, case, [])
+                message[rt] = b64encode(doc).decode()
+                ref = dict(
+                    requests=[], scalar=dict(kind=java.partition('=')[0], value=java.partition('=')[2])
+                )
+                actual = cohort.observe(self.observer, message, 'getFileTitle', case, ref)
+                self.assertEqual(actual['status'], 'equal', actual)
+        self.assertFalse(cohort.valid_reference('getFID', ref))
+        self.assertFalse(
+            cohort.valid_reference(
+                'getFileTitle', dict(requests=[], scalar=dict(kind='null-receiver', value='x'))
+            )
+        )
+        invalid = source.replace(b'.replace("sep", " ")', b'')
+        files[-1].write_bytes(invalid)
+        meta['sha256'] = sha256(invalid).hexdigest()
+        self.assertRaisesRegex(Rejected, 'semantic_mismatch at', translate)
+
+        literal = source.replace(
+            b'new Regex(address, getSupportedLinks())', b'new jd.parser.Regex(address, "/note/([a-z]+)/")'
+        )
+        files[-1].write_bytes(literal)
+        meta['sha256'] = sha256(literal).hexdigest()
+        tree = subprocess.check_output(args, timeout=30)
+        self.assertRaisesRegex(
+            Rejected,
+            'semantic_mismatch at',
+            feature.translate,
+            tree,
+            literal,
+            meta,
+            [url],
+            'demo',
+            'getFileTitle',
+            'crawler',
+            [(query[0], 34)],
+            None,
+        )
 
     def test_two_backends(self):
         url = 'https://fixture.invalid'

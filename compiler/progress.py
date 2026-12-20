@@ -1,0 +1,212 @@
+"""Repeat both approved cohorts and rebuild a private function-level coverage ledger."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from compiler import batch, cohort, coverage, dashboard, entries, survey
+from compiler.lower import Rejected
+
+
+def repeat_baseline(cache, inventory, ledger, comparison, fresh):
+    batch.run(cache, ledger, inventory, fresh)
+    coverage.private_input(cache, fresh, tree=True)
+    for name in ('index.json', 'summary.json'):
+        if batch.digest(fresh / name) != batch.digest(comparison / name):
+            raise Rejected('baseline_mismatch')
+
+
+def combine(records, groups, entry_map):
+    counts = {level: Counter() for level in {r['level'] for r in records.values()}}
+    selected, outcomes = {}, {}
+    if set(groups) != {'L1', 'L2'}:
+        raise Rejected('incomplete_comparison')
+    if set(entry_map) != {owner for owner, r in records.items() if r['level'] == 'L1'}:
+        raise Rejected('incomplete_entries')
+    for level, (plan, report) in groups.items():
+        results = report['results']
+        summary = cohort.finalize(plan, results)
+        if summary != report['summary'] or summary['verified'] != summary['classes']:
+            raise Rejected('incomplete_comparison')
+        for item in plan['entries']:
+            owner = item['owner']
+            row = records.get(owner)
+            if (
+                not row
+                or row['level'] != level
+                or row['scope']
+                or owner in selected
+                or item['sha256'] != row['source']['sha256']
+            ):
+                raise Rejected('invalid_assignment')
+            selected[owner] = item
+            outcomes[owner] = results[owner]
+    details = {}
+    for owner, row in records.items():
+        level, scope = row['level'], row['scope']
+        old = entry_map.get(owner)
+        if level == 'L1' and (
+            not old
+            or old['source'] != row['source']
+            or old['tested_methods'] != ([selected[owner]['entry']] if owner in selected else [])
+            or not old.get('reason')
+            or old['full_class'] != 'not-tested'
+            or old['redistribution'] != 'HOLD'
+        ):
+            raise Rejected('inconsistent_entries')
+        static = Counter(point['status'] for point in old['entries']) if old else Counter()
+        attempted = static['generated'] + static['refused']
+        before = bool(scope) or (owner in selected and level == 'L1')
+        if scope:
+            methods, n = scope['methods'], len(scope['cases'])
+            if not n or not methods or any(row['variants'][rt]['status'] != 'equal' for rt in batch.RUNTIMES):
+                raise Rejected('incomplete_baseline')
+        elif owner in selected:
+            item = selected[owner]
+            methods, n = [item['entry']], len(item['cases'])
+        else:
+            methods, n = [], 0
+        reason = (
+            'other-methods'
+            if n
+            else (
+                'rights-hold'
+                if row['rights']['decision'] == 'rights-hold'
+                else 'unregistered'
+                if not row['domains']
+                else 'no-reviewed-cases'
+            )
+        )
+        if row['full_class'] != 'unmeasured' or row['redistribution'] != 'HOLD':
+            raise Rejected('scope_expansion')
+        counts[level].update(
+            candidates=1,
+            before=int(before),
+            verified=int(bool(n)),
+            methods=len(methods),
+            cases=n,
+            untested=int(not n),
+            translated_before=int(before or static['generated'] > 0),
+            refused_only_before=int(not before and static['refused'] > 0 and not static['generated']),
+            not_attempted_before=int(not before and not attempted),
+            translated_classes=int(bool(n) or static['generated'] > 0),
+            refused_only=int(not n and static['refused'] > 0 and not static['generated']),
+            not_attempted=int(not n and not attempted),
+            **{reason: 1},
+        )
+        details[owner] = dict(
+            level=level,
+            kind=row['kind'],
+            rank=row['rank'],
+            source=row['source'],
+            rights=row['rights']['decision'],
+            inheritance=row['parents'],
+            branches=row['branches'],
+            signatures=len(row['api_surface']),
+            calls=row['calls'],
+            priority=row['priority'],
+            before=before,
+            methods=methods,
+            inputs=n,
+            gaps=reason,
+            translation='selected-methods'
+            if n
+            else 'generated'
+            if static['generated']
+            else 'refused'
+            if attempted
+            else 'not-run',
+            entry_generated=static['generated'],
+            entry_refused=static['refused'],
+            entry_stop=old['reason'] if old else None,
+            full_class='unmeasured',
+            java_required='unmeasured',
+            redistribution='HOLD',
+        )
+    total = Counter()
+    for group in counts.values():
+        total.update(group)
+    summary = dict(levels=counts, total=total, full_class_verified=0, redistribution=0)
+    return summary, details, dashboard.render(records, list(selected.values()), outcomes)
+
+
+def run(cache, inventory, ledger, edges, comparison, review, l1, l2, destination):
+    os.umask(0o077)
+    low = destination.with_name(destination.name + '-entries')
+    high = destination.with_name(destination.name + '-l2')
+    for directory in (destination, low, high):
+        survey.private_output(cache, directory)
+    inputs = cache, inventory, ledger, edges, comparison
+    analysis = survey.inspect(*inputs)
+    records = analysis['records']
+    levels = survey.totals(analysis)['levels']
+    if len(records) != 1782 or (levels['L2']['HostPlugin'], levels['L2']['DecrypterPlugin']) != (625, 305):
+        raise Rejected('inventory_mismatch')
+    previous, current = entries.reviewed(cache, l1, 'L1'), entries.reviewed(cache, l2, 'L2')
+    fresh = destination.with_name(destination.name + '-baseline')
+    repeat_baseline(cache, inventory, ledger, comparison, fresh)
+    inputs = cache, inventory, ledger, edges, fresh
+    mapped = entries.run(*inputs, review, l1, low)
+    latest = cohort.run(*inputs, l2, current[0], high, 'L2')
+    groups = {}
+    for level, (digest, plan), path, expected in (
+        ('L1', previous, low.with_name(low.name + '-regression'), mapped['summary']['regression']),
+        ('L2', current, high, latest),
+    ):
+        coverage.private_input(cache, path, tree=True)
+        report = batch.read(path / 'results.json')
+        if report['review'] != digest or report['summary'] != expected:
+            raise Rejected('changed_receipt')
+        groups[level] = plan, report
+    coverage.private_input(cache, low, tree=True)
+    if (
+        mapped != batch.read(low / 'index.json')
+        or mapped['baseline'] != previous[0]
+        or mapped['review'] != batch.read(batch.DATA / 'studies.json')['entries']
+    ):
+        raise Rejected('changed_receipt')
+    summary, details, page = combine(records, groups, mapped['entries'])
+    if summary['levels']['L2']['verified'] <= summary['levels']['L2']['before']:
+        raise Rejected('no_new_features')
+    destination.mkdir(mode=0o700)
+    with (destination / 'index.json').open('x', encoding='utf-8') as out:
+        json.dump(
+            dict(
+                schema='coverage/2',
+                snapshot=analysis['snapshot'],
+                summary=summary,
+                records=details,
+                reviews=batch.read(batch.DATA / 'studies.json'),
+            ),
+            out,
+            sort_keys=True,
+        )
+    with (destination / 'dashboard.html').open('x', encoding='utf-8', newline='\n') as out:
+        out.write(page)
+    return summary
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
+    for name in ('cache', 'inventory', 'ledger', 'edges', 'comparison', 'review', 'l1', 'l2', 'destination'):
+        parser.add_argument(name, type=Path)
+    try:
+        print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
+    except Rejected as error:
+        sys.exit(error.reason)
+    except (
+        OSError,
+        ValueError,
+        LookupError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        subprocess.SubprocessError,
+        RuntimeError,
+        argparse.ArgumentError,
+    ):
+        sys.exit('progress verification failed')

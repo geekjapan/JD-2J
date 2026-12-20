@@ -149,7 +149,9 @@
             "observe.optional",
             "observe.bool",
             "observe.null",
-            "observe.defect"
+            "observe.defect",
+            "java.trim",
+            "observe.npe"
           ]
         },
         "type": {

@@ -349,7 +349,7 @@ def run(cache, inventory, ledger, edges, comparison, review, baseline, destinati
     report = dict(schema='entries/1', review=digest, baseline=previous_digest, entries=index, summary=summary)
     with (destination / 'index.json').open('x', encoding='utf-8') as out:
         json.dump(report, out, sort_keys=True)
-    return summary
+    return report
 
 
 if __name__ == '__main__':
@@ -357,7 +357,7 @@ if __name__ == '__main__':
     for name in ('cache', 'inventory', 'ledger', 'edges', 'comparison', 'review', 'baseline', 'destination'):
         parser.add_argument(name, type=Path)
     try:
-        print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
+        print(json.dumps(run(**vars(parser.parse_args()))['summary'], sort_keys=True))
     except Rejected as error:
         sys.exit(error.reason)
     except (

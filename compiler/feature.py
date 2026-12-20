@@ -130,11 +130,60 @@ class Feature(Lower):
             )
         return super().expr(src, env)
 
+    def trimmed_title(self, src, call, env):
+        # Capture once. A missing group is a null receiver, distinct from an empty title.
+        replace = call[4]
+        require(
+            self.method_name == 'getFileTitle'
+            and replace is not None
+            and replace[0] == 'METHOD_INVOCATION'
+            and replace[3] == 'replace',
+            call,
+        )
+        subject, needle, replacement = replace[4:]
+        require(
+            subject is not None
+            and subject[0] == 'METHOD_INVOCATION'
+            and subject[3] == 'capture'
+            and subject[4] is not None
+            and subject[4][0] == 'NEW_CLASS'
+            and subject[4][3] == 'registeredRegex'
+            and needle[0] == replacement[0] == 'STRING_LITERAL'
+            and needle[3],
+            replace,
+        )
+        value = self.expr(subject, env)
+        self.locals += 1
+        name = f'v{self.locals}'
+        ref = emit(subject, 'var', 'optional', name=name)
+        replaced = emit(
+            replace,
+            'replace',
+            'string',
+            emit(subject, 'required', 'string', ref),
+            self.expr(needle, env),
+            self.expr(replacement, env),
+        )
+        return [
+            emit(subject, 'let', 'void', value, name=name),
+            emit(
+                replace,
+                'if',
+                'void',
+                emit(subject, 'is.null', 'bool', ref),
+                body=[emit(replace, 'observe.npe'), emit(src, 'return')],
+            ),
+            emit(src, 'observe.text', 'void', emit(call, 'java.trim', 'string', replaced)),
+            emit(src, 'return'),
+        ]
+
     def statement(self, src, env):
         kind, _, _, *a = src
         if kind == 'RETURN' and self.method_name not in ('decryptIt', 'requestFileInformation'):
             if a[0][0] == 'NULL_LITERAL':
                 return [emit(src, 'observe.null'), emit(src, 'return')]
+            if a[0][0] == 'METHOD_INVOCATION' and a[0][3] == 'trim':
+                return self.trimmed_title(src, a[0], env)
             v = self.expr(a[0], env)
             tag = {'string': 'text', 'optional': 'optional', 'bool': 'bool'}.get(v['type'])
             require(tag is not None, src)

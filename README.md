@@ -20,7 +20,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 
 [検査ガイド](docs/NATIVE.md) の JSON を使うと、`pluginctl inspect` でメタデータ、リンク抽出、可用性を通信せずに試せます。検査結果を自動で転送キューに入れることはありません。
 
-固定版の1,782候補のうち、[M10](docs/verification/M10.md) と [M11](docs/verification/M11.md) で累計13クラスの15メソッドを合成入力37件で検証しました。残り1,769件には比較ケースがありません。クラス全体の互換性と Java の必要性は全件が未測定です。上流由来の変換物は同梱していません。GUI を含むメモリは M10 の3 OS 測定で150 MB の設計目標を超えています。
+固定版の1,782候補のうち、[M14](docs/verification/M14.md) までに累計19クラスの21メソッドを合成入力67件で検証しました。残り1,763件には審査済みの比較ケースがありません。クラス全体の互換性と Java の必要性は全件が未測定です。上流由来の変換物は同梱していません。GUI を含むメモリは M10 の3 OS 測定で150 MB の設計目標を超えています。
 
 | 用途 | 入口と仕様 |
 |---|---|
@@ -34,7 +34,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 - [M1 転送](docs/verification/M1.md) ・ [M2 契約](docs/verification/M2.md) ・ [M3 Java 互換試験](docs/verification/M3.md)
 - [M4 DSL 実行](docs/verification/M4.md) ・ [M5 変換と比較](docs/verification/M5.md) ・ [M6 WASM](docs/verification/M6.md) ・ [M7 一括検証](docs/verification/M7.md)
 - [M8 操作画面](docs/verification/M8.md) ・ [M9 署名付き更新](docs/verification/M9.md) ・ [M10 Java なしでの実行](docs/verification/M10.md)
-- [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md) ・ [M13 L1 の入口調査](docs/verification/M13.md)
+- [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md) ・ [M13 L1 の入口調査](docs/verification/M13.md) ・ [M14 L2 と全候補の集計](docs/verification/M14.md)
 
 ## M0 で分かったこと
 

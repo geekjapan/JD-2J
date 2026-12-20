@@ -104,3 +104,17 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 - `entries-01-regression` は M11 の対象だけで回帰を確認する。入口との重複分は生成物のハッシュも突合する。生成成功と機能試験の合格を別々に数え、クラス全体は未検証とする。別の出力名で繰り返し、3ディレクトリ全体を相対パスと SHA-256 で照合する。公開するのは件数と集計結果だけとする。
 
 合成入力だけの検査は `python3 -m unittest discover -s tests/compiler -p test_entries.py -v` で実行できる。
+
+<a id="progress"></a>
+
+## L1・L2 と既存の検査結果をまとめる
+
+[入口の照合](#entries) と同じ入力を使う。`STUDY` は M11、`L2_STUDY` は追加審査した L2 の非公開の比較計画。承認範囲を変更せず、事前に登録したダイジェストと照合する。出力先は毎回新規にする。
+
+`GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-01"`
+
+- `progress-01-baseline` とその DSL・WASM の計3ディレクトリで、M0 の審査済み8入力について現行の実装で隔離 Java と両方式の比較をやり直す。固定記録と候補台帳・集計のハッシュが異なる場合は停止する。
+- `progress-01-entries` とその変換・回帰の計3ディレクトリで、L1 の入口と M11 の比較を再生成する。`progress-01-l2` で新しい対象の Java 実行を観測し、DSL・WASM の全入力を照合する。実行しなかった入力や意味差を成功に加算しない。
+- `progress-01/index.json` は同じ1,782候補について、M11 までの機能一致と M14 での累計、対象メソッド数（M0 の準備用メソッドを含む）、入力数、権利、未確認の理由を記録する。`translated_classes` は1つでも変換成功、`refused_only` は変換を試みて全件拒否、`not_attempted` は変換試行なし。拡張前は `translated_before`、`refused_only_before`、`not_attempted_before` で対応する候補数を保持する。M13 で同じクラスの他の入口が拒否された数も残す。機能を比較できた候補でも、クラス全体の互換性と Java 必須性は未測定のまま扱う。
+- 8ディレクトリを別名で再生成し、相対パス・ハッシュと各試験の件数を照合する。`progress-01/dashboard.html` は[ローカルの一覧](#study)と同じ操作で絞り込める。実行の有無、登録の有無、権利判断は異なる軸。未試験理由の集計では権利保留を優先し、画面の状態欄では未登録を優先する。いずれも外部公開しない。
+- 合成データの検査には `python3 -m unittest discover -s tests/compiler -p test_progress.py -v` を使う。

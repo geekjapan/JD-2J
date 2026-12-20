@@ -101,5 +101,7 @@ HTTP は `http`、セッションは追加で `session`、リンクは `links`�
 | `observe.text`、`observe.optional` | 文字列、または欠損可能な文字列 | 型 `text` と値、または型 `null` と空文字を記録 |
 | `observe.bool` | 真偽値 | 型 `bool` と `true` か `false` の文字列を記録 |
 | `observe.null`、`observe.defect` | なし | 欠損、または対象のプラグイン例外を記録 |
+| `java.trim` | 文字列 | 両端で U+0020 以下の文字だけを取り除く。結果の空文字を保持する |
+| `observe.npe` | なし | [選定したタイトル処理](adr/0012-title-observations.md) で、欠損した受け手への呼出しを型 `null-receiver` と空の値で記録 |
 
 値の記録は1回限り。分岐を含め、コンパイラは戻る位置で `return` を生成する。`find` と `capture` は RE2 が受理する式を1,024バイト、捕捉を16組までに制限する。入力は1 MiBまで、正規表現の命令は4,096以下で、命令数と入力バイト数に1を加えた値との積を33,554,432以下とする。Java 互換性は審査した式・フラグと比較した入力で判定する。
