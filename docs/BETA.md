@@ -8,6 +8,8 @@
 2. `python3 scripts/test/interface.py` で、CLI、ブラウザー、実 WebView 内の操作とメモリを検査する。完了後、同じ環境で `python3 scripts/test/releases.py` を実行する。Linux の仮想ディスプレイでは各コマンドの先頭に `xvfb-run -a` を付ける。通常のキューや実アカウントを使わない。
 3. 末尾の `release-dry-run` でコミット、版、サイズ、ハッシュ、再生成一致、公開拒否、アップロード0を確認する。試験用の ZIP と鍵は使い捨て。保管用の未署名アーカイブをローカルに作る手順は[配布準備](UPDATES.md)を参照。
 
+Windows のメモリ測定では、[Win32_Process の親 ID と作成日時](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process#properties) を同じ標本から読み取る。子のほうが親より先に作成されていた場合だけ、ID の再利用で生じた親子関係を除外する。時刻が同じか子の時刻が不明なら除外しない。ヘッドレス測定では対象の作成時刻が不明な場合や子プロセスが残る場合に停止する。
+
 ## 配布前の確認
 
 - `jd2j`、`daemon`、`desktop`、`pluginctl` の4本と `NOTICE.txt`、`sbom.json`、`provenance.json` だけを同梱する。Windows の実行ファイルには `.exe` が付く。SBOM の製品版、来歴の候補名、NOTICE の版を照合し、各実行ファイルのダイジェストを再計算する。ZIP と同じ場所にチェックサムを置き、試験ではその内容に署名する。実際の配布には独立した信頼経路と本番署名が必要。

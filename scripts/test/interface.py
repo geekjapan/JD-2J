@@ -18,7 +18,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from native import DIGEST, Origin, Runner, TOTAL, require
+from native import DIGEST, Origin, Runner, TOTAL, require, windows_processes
 from tools.distribution import ROOT, gui_environment
 
 DESKTOP = ROOT / 'frontend/desktop'
@@ -220,20 +220,14 @@ def chrome():
 
 def processes():
     if WINDOWS:
-        code = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize) $($_.Name)" }'
-        args = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', code]
-    else:
-        args = ['/bin/ps', '-axo', 'pid=,ppid=,rss=,comm=']
+        return windows_processes()
+    args = ['/bin/ps', '-axo', 'pid=,ppid=,rss=,comm=']
     table = {}
     for line in subprocess.check_output(args, timeout=30).decode(errors='replace').splitlines():
         fields = line.split(None, 3)
         if len(fields) == 4 and all(f.isdigit() for f in fields[:3]):
             pid, parent, rss = map(int, fields[:3])
-            table[pid] = (
-                parent,
-                rss * (1 if WINDOWS else 1024),
-                Path(fields[3]).name.lower(),
-            )
+            table[pid] = (parent, rss * 1024, Path(fields[3]).name.lower())
     return table
 
 
