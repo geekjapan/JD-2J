@@ -25,7 +25,16 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 	addr := flags.String("listen", "127.0.0.1:0", "literal IP and port")
 	cert := flags.String("tls-cert", "", "TLS certificate file")
 	key := flags.String("tls-key", "", "TLS private key file")
-	options := download.Options{FixtureOrigin: fixture, Retries: 2}
+	options := download.Options{Retries: 2}
+	flags.Func("fixture-origin", "restrict a local test daemon to one http://127.0.0.1:port origin", func(raw string) error {
+		u, err := Endpoint(raw)
+		if fixture != "" || err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" {
+			return errConfig
+		}
+		fixture = raw
+		options.RequireFresh = true
+		return nil
+	})
 	flags.IntVar(&options.Jobs, "jobs", 2, "parallel jobs")
 	flags.IntVar(&options.Connections, "connections", 4, "total simultaneous requests")
 	flags.Int64Var(&options.BytesPerSecond, "rate", 0, "aggregate bytes/second")
@@ -38,6 +47,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		return errConfig
 	}
 	secure := *key != ""
+	if fixture != "" && (secure || *addr != "127.0.0.1:0") {
+		return errConfig
+	}
+	options.FixtureOrigin = fixture
 	if _, err := Origin(*addr, secure); err != nil {
 		return errConfig
 	}

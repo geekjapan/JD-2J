@@ -22,9 +22,9 @@ python3 scripts/test/releases.py
 
 Windows は `python3` を `python` に置き換える。PR 検証では対象のブランチまたは SHA を選んでから実行する。初回は Go のモジュールとチェックサムの取得が必要。取得後は環境変数 `GOPROXY=off` で再試験できる。
 
-[画面試験](scripts/test/interface.py) は [デスクトップ版のビルド環境](docs/CONSOLE.md)、Chrome または Chromium とグラフィカルセッションが必要。Ubuntu の仮想ディスプレイでは `xvfb-run -a python3 scripts/test/interface.py` を使う。専用の一時領域とループバックの合成配信元で CLI、ブラウザー、デスクトップを動かす。試験中はウィンドウが開閉する。常駐量の測定中は他の WebView を起動しない。
+[画面試験](scripts/test/interface.py) は [デスクトップ版のビルド環境](docs/CONSOLE.md)、Chrome または Chromium とグラフィカルセッションが必要。Ubuntu の仮想ディスプレイでは `xvfb-run -a python3 scripts/test/interface.py` を使う。専用の一時領域とループバックの合成配信元で CLI、ブラウザー、デスクトップを動かす。試験中はウィンドウが開閉する。常駐量の測定中は他の WebView を起動しない。比較用のネイティブ試作は全 OS で CGO を使う。Windows では GCC 互換の C コンパイラも用意する。
 
-[配布試験](scripts/test/releases.py) は同じ画面環境で、ほかの画面試験とは時間を分けて実行する。Ubuntu では `xvfb-run -a python3 scripts/test/releases.py`。GitHub CLI の `gh release create --help` で引数を照合する。CI では使い捨ての試験鍵だけで署名と拒否を検証する。Linux では Subversion を導入して `python3 scripts/test/updates_svn.py` も実行する。ループバック上に自作の3版を置き、読取り専用 svnserve と2経路の取得を検証する。公式の取得先と隔離コンテナはこの試験に使わない。[更新手順](docs/UPDATES.md) を参照。
+[配布試験](scripts/test/releases.py) は同じ画面環境で、ほかの画面試験とは時間を分けて実行する。展開後の検査には Node.js と、Linux・macOS では `lsof`、Windows では PowerShell の `Get-NetTCPConnection` を使う。[候補の確認範囲と復旧](docs/BETA.md)も参照。Ubuntu では `xvfb-run -a python3 scripts/test/releases.py`。GitHub CLI の `gh release create --help` で引数を照合する。CI では使い捨ての試験鍵だけで署名と拒否を検証する。Linux では Subversion を導入して `python3 scripts/test/updates_svn.py` も実行する。ループバック上に自作の3版を置き、読取り専用 svnserve と2経路の取得を検証する。公式の取得先と隔離コンテナはこの試験に使わない。[更新手順](docs/UPDATES.md) を参照。
 
 [Core の検証](scripts/test/core.py) は Java を使わずにビルドし、合成配信元で CLI を別プロセスから操作する。短時間の検査は `--bench` を外す。CGO 対応環境では `CGO_ENABLED=1 go test -race ./...` で競合も調べる。
 

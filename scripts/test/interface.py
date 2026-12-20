@@ -1,7 +1,8 @@
 """Drive the real CLI, an isolated browser and the platform WebView on one REST contract."""
 
-from contextlib import contextmanager
-from http.server import ThreadingHTTPServer
+from contextlib import contextmanager, nullcontext
+from http.client import HTTPConnection
+from http.server import HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -15,12 +16,15 @@ import tempfile
 import threading
 import time
 
-from native import DIGEST, Origin, Runner, TOTAL, require
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-ROOT = Path(__file__).resolve().parents[2]
+from native import DIGEST, Origin, Runner, TOTAL, require
+from tools.distribution import ROOT, gui_environment
+
 DESKTOP = ROOT / 'frontend/desktop'
 WINDOWS = sys.platform == 'win32'
 MAC = sys.platform == 'darwin'
+BENCHMARKS = ('wide', 'bench', 'native')
 
 
 class Fixture(Origin):
@@ -233,10 +237,10 @@ def processes():
     return table
 
 
-def measure(before, server, window):
+def measure(before, server, window, native=False):
     table = processes()
     members = {window, server}
-    if MAC:
+    if MAC and not native:
         members.update(
             pid
             for pid, (_, _, name) in table.items()
@@ -250,13 +254,13 @@ def measure(before, server, window):
     helpers = members - {window, server}
     names = [table[pid][2] for pid in helpers]
     require(
-        any('webkit' in name or 'webview' in name for name in names),
-        'WebView process unaccounted for',
+        any('webkit' in name or 'webview' in name for name in names) != native,
+        'unexpected WebView process count',
     )
     core = table[server][1]
     app = table[window][1]
     children = sum(table[pid][1] for pid in helpers)
-    require(min(core, app, children) > 0, 'missing process memory')
+    require(min(core, app) > 0 and all(table[pid][1] > 0 for pid in helpers), 'missing process memory')
     return dict(
         core=core,
         window=app,
@@ -268,7 +272,7 @@ def measure(before, server, window):
 
 def window(mode, binary, url, daemon, folder, runner, profile, start, before):
     env = os.environ.copy()
-    if mode == 'browser':
+    if mode in ('browser', 'archive'):
         args = [
             chrome(),
             '--headless=new',
@@ -283,6 +287,9 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             '--user-data-dir=' + str(profile),
             url,
         ]
+        if mode == 'archive':
+            verify_assets(url)
+            args = ['node', ROOT / 'tests/ui/driver/archive.js', url, runner.origin, DIGEST, *args[:-1]]
     else:
         env.update(
             JD2J_TEST_MODE=mode,
@@ -312,9 +319,16 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             first == 'ready' and proc.poll() is None,
             'no visible login page, stage ' + (first if first.startswith('failed-') else 'startup'),
         )
-        if mode == 'bench':
+        if mode in BENCHMARKS:
+            size = []
+            if mode != 'native':
+                viewport = re.fullmatch(r'size-(\d+)-(\d+)', feedback.line())
+                require(viewport is not None, 'unknown WebView dimensions')
+                size = list(map(int, viewport.groups()))
             time.sleep(2)
-            record = measure(before, daemon.proc.pid, proc.pid)
+            require(proc.poll() is None and daemon.proc.poll() is None, 'window closed before sample')
+            record = measure(before, daemon.proc.pid, proc.pid, native=mode == 'native')
+            record['viewport'] = size
             record.update(
                 start_ms=round(1000 * (ready - start), 3),
                 window_ms=round(1000 * (ready - launch), 3),
@@ -333,7 +347,9 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             except queue.Empty:
                 with runner.server.lock:
                     count = sum(path == '/busy' for path, *_ in runner.server.events)
-                raise RuntimeError(f'{mode} timeout waiting for {expected} (background requests {count})') from None
+                raise RuntimeError(
+                    f'{mode} timeout waiting for {expected} (background requests {count})'
+                ) from None
             detail = actual if actual.startswith('failed-') else 'unexpected signal'
             require(actual == expected, mode + ' expected ' + expected + ', ' + detail)
             print('interface-step', mode, expected, flush=True)
@@ -346,7 +362,10 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             require(daemon.line() in ('ok', 'refused'), 'session cleanup')
             print('interface-close connected desktop', flush=True)
         else:
-            require(proc.poll() is None, 'early browser exit')
+            if mode == 'archive':
+                require(proc.wait(timeout=15) == 0, 'packaged browser driver exit')
+            else:
+                require(proc.poll() is None, 'early browser exit')
             daemon.send('revoke ' + challenge[5:])
             require(daemon.line() == 'refused', 'session survived explicit logout')
     finally:
@@ -355,14 +374,165 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             proc.stdout.close()
 
 
+def verify_assets(address):
+    conn = HTTPConnection(address.split('://')[1], timeout=5)
+    try:
+        for resource, name in [('/', 'index.html'), ('/app.js', 'app.js'), ('/style.css', 'style.css')]:
+            conn.request('GET', resource)
+            response = conn.getresponse()
+            require(
+                response.status == 200
+                and response.read(2**20) == (ROOT / 'frontend/web' / name).read_bytes(),
+                'packaged UI changed',
+            )
+    finally:
+        conn.close()
+
+
+def window_endpoint(pid):
+    # Only the listener of this test's desktop child is eligible.
+    if WINDOWS:
+        query = f'Get-NetTCPConnection -OwningProcess {pid} -State Listen -LocalAddress 127.0.0.1 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort'
+        cmd = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', query]
+        pattern = r'([0-9]+)'
+    else:
+        cmd = ['lsof', '-nP', '-a', '-p', str(pid), '-iTCP', '-sTCP:LISTEN', '-Fn']
+        pattern = r'n127\.0\.0\.1:([0-9]+)'
+    result = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=15)
+    ports = re.findall('^' + pattern + '$', result.stdout, re.MULTILINE)
+    require(result.returncode == 0 and len(ports) == 1, 'desktop listener not uniquely identified')
+    return 'http://127.0.0.1:' + ports[0]
+
+
+def check_webview(binary, url, daemon, folder, env):
+    # Only the isolated reader session crosses this loopback observer. No browser driver is running.
+    steps = ['pair', 'session', 'events']
+    auth = challenge = None
+
+    class Reader(Origin):
+        timeout = 10
+
+        def do_POST(self):
+            nonlocal auth, challenge
+            step = steps[0]
+            if self.path != '/v1/' + step or self.headers.get('Authorization') != auth:
+                self.send_error(403)
+                return
+            headers = {'Origin': url}
+            body = None
+            if step == 'pair':
+                if (self.command != 'POST' or self.headers.get('Content-Length') != '2'
+                        or self.headers.get('X-JD2J') != '1' or self.rfile.read(2) != b'{}'):
+                    self.send_error(403)
+                    return
+                headers.update({'X-JD2J': '1', 'Content-Type': 'application/json'})
+                body = b'{}'
+            elif self.command == 'GET':
+                headers['Authorization'] = auth
+            else:
+                self.send_error(403)
+                return
+            upstream = HTTPConnection('127.0.0.1', int(url.rsplit(':', 1)[1]), timeout=8)
+            try:
+                upstream.request(self.command, self.path, body=body, headers=headers)
+                response = upstream.getresponse()
+                require(response.status == (201 if step == 'pair' else 200), 'unexpected reader response')
+                if step == 'events':
+                    data = response.readline(65536)
+                    require(data.startswith(b'data: ') and data.endswith(b'\n'), 'no queue event')
+                    jobs = json.loads(data[6:])['jobs']
+                    require(
+                        len(jobs) == 3 and sorted(job['state'] for job in jobs) == ['complete','complete','running'],
+                        'unexpected first reader snapshot',
+                    )
+                    require(output.queue.empty(), 'WebView ready before first snapshot')
+                    data += b'\n'
+                else:
+                    data = response.read(4096)
+                    result = json.loads(data)
+                    if step == 'pair':
+                        challenge = result['code']
+                        require(re.fullmatch('[A-Z2-7]{10}', challenge), 'invalid reader challenge')
+                        auth = 'Bearer ' + result['token']
+                        daemon.send('grant ' + challenge + ' reader')
+                        require(daemon.line() == 'ok', 'reader grant failed')
+                    else:
+                        require(result['role'] == 'reader', 'different role')
+                self.send_response(response.status)
+                self.send_header('Content-Type', response.getheader('Content-Type'))
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                steps.pop(0)
+            finally:
+                upstream.close()
+
+        do_GET = do_POST
+
+    with HTTPServer(('127.0.0.1', 0), Reader) as observer:
+        observer.timeout = 35
+        address = 'http://127.0.0.1:' + str(observer.server_port)
+        proc = subprocess.Popen([binary, '-connect', address], cwd=folder, env=env,
+                                stdout=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
+        output = Pipe(proc)
+        try:
+            for step in ('pair', 'session', 'events'):
+                observer.handle_request()
+                require(step not in steps and proc.poll() is None, 'packaged WebView did not reach ' + step)
+            require(output.line() == 'connected' and proc.poll() is None, 'first queue not rendered')
+        finally:
+            terminate(proc)
+            proc.stdout.close()
+        daemon.send('revoke ' + challenge)
+        require(daemon.line() == 'ok', 'reader cleanup')
+        print('packaged-webview visible-connect reader-session queue-rendered revoked', flush=True)
+
+
+@contextmanager
+def packaged_window(binary, url, daemon, folder, runner, profile):
+    env = dict(
+        os.environ,
+        PATH=runner.env['PATH'],
+        JAVA_HOME='',
+        JDK_HOME='',
+        CLASSPATH='',
+        WEBVIEW2_USER_DATA_FOLDER=str(profile) + '-wv',
+        XDG_DATA_HOME=str(profile) + '-data',
+        XDG_CACHE_HOME=str(profile) + '-cache',
+    )
+    before = processes()
+    proc = subprocess.Popen([binary, url], cwd=folder, env=env)
+    try:
+
+        def running():
+            require(proc.poll() is None and daemon.proc.poll() is None, 'packaged process stopped')
+            try:
+                return measure(before, daemon.proc.pid, proc.pid)['helper_count'] > 0
+            except RuntimeError:
+                return False
+
+        eventually(running, 'packaged WebView did not launch', 45)
+        yield window_endpoint(proc.pid)
+        require(proc.poll() is None, 'desktop exited during transfer')
+        print('portable-gui: daemon and WebView started with empty PATH directory', flush=True)
+    finally:
+        terminate(proc)
+    check_webview(binary, url, daemon, folder, env)
+
+
 def trial(mode, folder, runner, binaries, profile):
     server = runner.server
     server.events.clear()
     server.blocked.clear()
     server.release.clear()
     server.cancelled.clear()
-    args = [binaries['probe'], folder, runner.origin, DIGEST, mode]
-    before = processes() if mode == 'bench' else {}
+    packaged = 'probe' not in binaries
+    args = [binaries['daemon'], '-dir', folder]
+    if packaged:
+        args.extend(['-fixture-origin', runner.origin])
+    elif mode not in BENCHMARKS:
+        args = [binaries['probe'], folder, runner.origin, DIGEST, mode]
+    before = processes() if mode in BENCHMARKS else {}
     launch = time.perf_counter()
     try:
         with channel(args, folder, runner.env) as daemon:
@@ -372,18 +542,25 @@ def trial(mode, folder, runner, binaries, profile):
             if mode == 'cli':
                 check_cli(binaries['cli'], url, daemon, folder, runner)
             else:
-                result = window(
-                    mode,
-                    binaries['window'],
-                    url,
-                    daemon,
-                    folder,
-                    runner,
-                    profile,
-                    launch,
-                    before,
+                desktop = packaged and mode == 'desktop'
+                view = (
+                    packaged_window(binaries['desktop'], url, daemon, folder, runner, profile)
+                    if desktop
+                    else nullcontext(url)
                 )
-            if mode != 'bench':
+                with view as address:
+                    result = window(
+                        'archive' if packaged else mode,
+                        binaries.get('native' if mode == 'native' else 'window'),
+                        address,
+                        daemon,
+                        folder,
+                        runner,
+                        profile,
+                        launch,
+                        before,
+                    )
+            if mode not in BENCHMARKS:
                 require(
                     not (folder / 'background.bin').exists() and daemon.proc.poll() is None,
                     'background transfer gate',
@@ -403,7 +580,12 @@ def trial(mode, folder, runner, binaries, profile):
                     and daemon.proc.poll() is None,
                     'client exit left unfinished work',
                 )
-                print('interface-finalized', mode, 'complete=3 pending=0', flush=True)
+                print(
+                    'packaged-finalized' if packaged else 'interface-finalized',
+                    mode,
+                    'complete=3 pending=0',
+                    flush=True,
+                )
                 runner.check(folder, 'check.bin')
                 runner.check(folder, 'background.bin')
                 require(
@@ -426,7 +608,7 @@ def trial(mode, folder, runner, binaries, profile):
 def build(folder):
     files = {
         name: folder / (name + ('.exe' if WINDOWS else ''))
-        for name in ('cli', 'desktop', 'probe', 'daemon', 'window')
+        for name in ('cli', 'desktop', 'probe', 'daemon', 'window', 'native')
     }
     os.environ.update(GOWORK='off', CGO_ENABLED='0')
     base = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false']
@@ -439,7 +621,7 @@ def build(folder):
         subprocess.run([*base, *tags, '-o', files[name], path], check=True, cwd=ROOT)
     tags = 'production,release' + (',gtk3' if sys.platform == 'linux' else '')
     ld = '-s -w' + (' -H windowsgui' if WINDOWS else '')
-    env = dict(os.environ, CGO_ENABLED='0' if WINDOWS else '1')
+    env = gui_environment()
     for args in [
         ['go', 'mod', 'download'],
         ['go', 'mod', 'verify'],
@@ -450,16 +632,59 @@ def build(folder):
         ['git', 'diff', '--exit-code', '--', 'go.mod', 'go.sum'],
     ]:
         subprocess.run(args, check=True, cwd=DESKTOP, env=env)
+    native_env = dict(env, CGO_ENABLED='1')
+    for args in [
+        ['go', 'vet', '-tags', 'interface_probe', './tests/ui/native'],
+        [*base, '-tags', 'interface_probe', '-ldflags', '-s -w', '-o', files['native'], './tests/ui/native'],
+    ]:
+        subprocess.run(args, check=True, cwd=ROOT, env=native_env)
     return files
 
 
-def main():
-    with (
-        tempfile.TemporaryDirectory() as tmp,
-        ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server,
-    ):
-        root = Path(tmp)
-        binaries = build(root)
+def compare_windows(root, runner, binaries):
+    samples = {side: dict(cold=[], warm=[]) for side in BENCHMARKS}
+    context = dict(
+        os=platform.system(),
+        version=platform.release(),
+        arch=platform.machine(),
+        plugins=2,
+        cpus=os.cpu_count(),
+        load=os.getloadavg() if hasattr(os, 'getloadavg') else None,
+    )
+    with channel([binaries['daemon'], '-dir', root / 'production'], root, runner.env) as daemon:
+        endpoint = daemon.line()
+        exercise = subprocess.check_output([binaries['native'], endpoint, 'exercise'], cwd=root, timeout=30)
+        require(exercise.splitlines() == [b'ready', b'paired-and-withdrawn'], 'native controls failed')
+        daemon.send('stop')
+        require(daemon.proc.wait(timeout=15) == 0, 'test daemon shutdown')
+    print('native-window: requested and withdrew pairing', flush=True)
+    for i in range(5):
+        k = i % len(BENCHMARKS)
+        for side in BENCHMARKS[k:] + BENCHMARKS[:k]:
+            folder = root / f'{side}-session-{i}'
+            folder.mkdir(mode=0o700)
+            profile = root / f'{side}-profile-{i}'
+            for mode in ('cold', 'warm'):
+                record = trial(side, folder, runner, binaries, profile)
+                print('interface-sample', side, mode, i + 1, record, flush=True)
+                samples[side][mode].append(record)
+    for mode in ('cold', 'warm'):
+        for current, old in zip(samples['bench'][mode], samples['wide'][mode], strict=True):
+            require(
+                all(0 < x < y for x, y in zip(current['viewport'], old['viewport'], strict=True)),
+                'window sizes unchanged',
+            )
+    print(
+        'ui-comparison '
+        + json.dumps(dict(context, wide=samples['wide'], native=samples['native']), separators=(',', ':')),
+        flush=True,
+    )
+    return dict(context, **samples['bench'])
+
+
+@contextmanager
+def fixture(root, binaries):
+    with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
         server.events = []
         server.lock = threading.Lock()
         server.blocked = threading.Event()
@@ -468,7 +693,31 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            runner = Runner(binaries['cli'], root, server)
+            yield Runner(binaries['cli'], root, server)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_clients(root, runner, binaries):
+    for mode in ['cli', 'browser', 'desktop']:
+        print('testing', mode, flush=True)
+        folder = root / ('transfers-' + mode)
+        folder.mkdir(mode=0o700)
+        trial(mode, folder, runner, binaries, root / (mode + '-profile'))
+        print(
+            'interface-pass' if 'probe' in binaries else 'packaged-pass',
+            mode,
+            'pause resume digest background preferences plugin account audit plan confirm discard',
+            flush=True,
+        )
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        binaries = build(root)
+        with fixture(root, binaries) as runner:
             prod = root / 'production'
             prod.mkdir(mode=0o700)
             with channel([binaries['daemon'], '-dir', prod], prod, runner.env) as daemon:
@@ -478,37 +727,9 @@ def main():
                 )
                 daemon.send('stop')
                 require(daemon.proc.wait(timeout=15) == 0, 'production daemon shutdown')
-            for mode in ['cli', 'browser', 'desktop']:
-                print('testing', mode, flush=True)
-                folder = root / ('transfers-' + mode)
-                folder.mkdir(mode=0o700)
-                trial(mode, folder, runner, binaries, root / (mode + '-profile'))
-                print(
-                    'interface-pass',
-                    mode,
-                    'pause resume digest background preferences plugin account audit plan confirm discard',
-                    flush=True,
-                )
-            result = dict(
-                os=platform.system(),
-                version=platform.release(),
-                arch=platform.machine(),
-                plugins=2,
-                cold=[],
-                warm=[],
-            )
-            for i in range(5):
-                folder = root / f'session-{i}'
-                folder.mkdir(mode=0o700)
-                profile = root / f'profile-{i}'
-                for mode in ('cold', 'warm'):
-                    record = trial('bench', folder, runner, binaries, profile)
-                    print('interface-sample', mode, i + 1, record, flush=True)
-                    result[mode].append(record)
+            test_clients(root, runner, binaries)
+            result = compare_windows(root, runner, binaries)
             print('ui-metrics ' + json.dumps(result, separators=(',', ':')), flush=True)
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 if __name__ == '__main__':

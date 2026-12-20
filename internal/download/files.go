@@ -33,7 +33,7 @@ type storage struct {
 	dir  string
 }
 
-func openStorage(dir string) (*storage, error) {
+func openStorage(dir string, fresh bool) (*storage, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, ErrName
@@ -58,8 +58,13 @@ func openStorage(dir string) (*storage, error) {
 	if here, e := root.Stat("."); e != nil || !os.SameFile(info, here) {
 		return nil, ErrName
 	}
-	if e := mkdirPrivate(root, abs); e != nil && !errors.Is(e, fs.ErrExist) {
-		return nil, ErrDisk
+	if e := mkdirPrivate(root, abs); e != nil {
+		if !errors.Is(e, fs.ErrExist) {
+			return nil, ErrDisk
+		}
+		if fresh {
+			return nil, ErrCollision
+		}
 	}
 	meta, e := root.Lstat(privateDir)
 	if e != nil || !meta.IsDir() {

@@ -52,15 +52,17 @@ class Origin(http.server.BaseHTTPRequestHandler):
             srv.blocked.set()
             if not srv.release.wait(20):
                 return
-        if self.path == '/busy' and start >= 10 * MIB:
-            if not srv.cancelled.wait(30):
-                return
         self.send_response(206)
         self.send_header('Content-Length', str(last - start + 1))
         self.send_header('Content-Range', f'bytes {start}-{last}/{TOTAL}')
         self.send_header('ETag', TAG)
         self.end_headers()
         try:
+            if self.path == '/busy' and start >= 10 * MIB:
+                # Hold only the body while the packaged WebView opens and reads the live queue.
+                self.wfile.flush()
+                if not srv.cancelled.wait(240):
+                    return
             for offset in range(start, last + 1, len(BLOCK)):
                 if offset and self.path not in ('/pause', '/bulk'):
                     time.sleep(0.002)

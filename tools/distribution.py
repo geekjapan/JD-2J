@@ -25,14 +25,44 @@ PROGRAMS = {
 }
 DESKTOP_TAGS = 'production,release'
 BASE = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=true']
+CANDIDATE = 'v0.1.0-beta.1'
+MACOS_TARGET = '12.0'
 NOTICE = (
-    'JD-2J development build. Internal verification only. No redistribution approval.\n'
+    f'JD-2J {CANDIDATE}. Internal verification only. No redistribution approval.\n'
     'See sbom.json for linked Go modules. System components are provided by the OS.\n'
     'The desktop requires WebView2 on Windows, WebKit on macOS, or GTK 3 and WebKitGTK 4.1 on Linux.\n'
 )
 
 
+def gui_environment():
+    env = dict(os.environ, CGO_ENABLED='0' if EXE else '1', GOWORK='off')
+    if PLATFORM == 'darwin':
+        flags = f'-O2 -g -mmacosx-version-min={MACOS_TARGET}'
+        env.update(CGO_CFLAGS=flags, CGO_LDFLAGS=flags)
+    return env
+
+
+def verify_macos_target(exe):
+    report = subprocess.check_output(['xcrun', 'vtool', '-show-build', exe], text=True, timeout=30)
+    fields = re.findall(r'^\s*(cmd|platform|minos)\s+(\S+)\s*$', report, re.MULTILINE)
+    if fields != [('cmd', 'LC_BUILD_VERSION'), ('platform', 'MACOS'), ('minos', MACOS_TARGET)]:
+        raise ValueError('unexpected macOS deployment target')
+
+
+def verify_modules():
+    for project in (ROOT, ROOT / PROGRAMS['desktop']):
+        for action in ('download', 'verify'):
+            subprocess.run(
+                ['go', 'mod', action],
+                cwd=project,
+                env=dict(os.environ, GOWORK='off'),
+                check=True,
+                timeout=600,
+            )
+
+
 def build(folder):
+    verify_modules()
     binaries = {}
     for key, path in PROGRAMS.items():
         target = folder / (Path(path).name + EXE)
@@ -47,7 +77,7 @@ def build(folder):
             if desktop
             else []
         )
-        env = dict(os.environ, CGO_ENABLED='1' if desktop and not EXE else '0', GOWORK='off')
+        env = gui_environment() if desktop else dict(os.environ, CGO_ENABLED='0', GOWORK='off')
         subprocess.run(
             [*BASE, *extra, '-o', target, '.' if desktop else './' + path],
             cwd=ROOT / path if desktop else ROOT,
@@ -63,7 +93,30 @@ def encoded(obj):
     return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode() + b'\n'
 
 
-def records(head, hashes, compiler, modules, target, arch):
+def candidate_dependencies(compiler, modules, target):
+    catalogue = json.loads((ROOT / 'tools/candidate-dependencies.json').read_bytes())
+    selected = {(name, row['version']): row for name, row in catalogue.items() if target in row['targets']}
+    if compiler != 'go1.26.12' or not selected or selected.keys() != modules.keys():
+        raise ValueError('candidate dependency review required')
+    pins = set()
+    for sums in (ROOT / 'go.sum', ROOT / 'frontend/desktop/go.sum'):
+        pins.update(sums.read_text(encoding='utf-8').splitlines())
+    cache = Path(subprocess.check_output(['go', 'env', 'GOMODCACHE'], text=True, timeout=15).strip())
+    for (name, version), row in selected.items():
+        if f'{name} {version} {modules[name, version]}' not in pins:
+            raise ValueError('unreviewed checksum')
+        folder = cache / f'{name}@{version}'
+        files = {
+            f.name: sha256(f.read_bytes()).hexdigest()
+            for f in folder.iterdir()
+            if f.name.startswith(('LICENSE', 'NOTICE', 'PATENTS', 'AUTHORS', 'COPYING', 'COPYRIGHT'))
+        }
+        if 'LICENSE' not in files or files != row['files']:
+            raise ValueError('unreviewed dependency notice')
+    return selected
+
+
+def records(head, hashes, compiler, modules, target, arch, candidate):
     if not re.fullmatch(r'go[0-9]+\.[0-9]+\.[0-9]+', compiler) or not modules:
         raise ValueError('unidentified build dependencies')
     if not all(
@@ -78,19 +131,29 @@ def records(head, hashes, compiler, modules, target, arch):
         flags['-trimpath'] = 'true'
         if desktop:
             flags['-tags'] = DESKTOP_TAGS + (',gtk3' if target == 'linux' else '')
+            if candidate and target == 'darwin':
+                flags['macosDeploymentTarget'] = MACOS_TARGET
         settings[name] = flags
         subjects.append(dict(name=name, digest=dict(sha256=digest)))
         components.append(
             dict(type='application', name=name, version=head, hashes=[dict(alg='SHA-256', content=digest)])
         )
     components.append(dict(type='framework', name='Go', version=compiler))
+    reviewed = candidate_dependencies(compiler, modules, target) if candidate else {}
     for (mod, version), checksum in sorted(modules.items()):
-        components.append(
-            dict(type='library', name=mod, version=version, properties=[dict(name='go:h1', value=checksum)])
-        )
-    files['sbom.json'] = encoded(
-        dict(bomFormat='CycloneDX', specVersion='1.6', version=1, components=components)
-    )
+        properties = [dict(name='go:h1', value=checksum)]
+        if candidate:
+            row = reviewed[mod, version]
+            properties.append(dict(name='jd2j:primary-license', value=row['primary']))
+            properties.append(
+                dict(name='jd2j:notice-inventory-sha256', value=sha256(encoded(row['files'])).hexdigest())
+            )
+        components.append(dict(type='library', name=mod, version=version, properties=properties))
+    bom = dict(bomFormat='CycloneDX', specVersion='1.6', version=1, components=components)
+    if candidate:
+        bom['metadata'] = dict(component=dict(type='application', name='JD-2J', version=CANDIDATE))
+        settings['candidate'] = CANDIDATE
+    files['sbom.json'] = encoded(bom)
     project = 'https://' + PROJECT
     files['provenance.json'] = encoded(
         dict(
@@ -113,7 +176,7 @@ def records(head, hashes, compiler, modules, target, arch):
     return files
 
 
-def inspect_binaries(binaries, head, target):
+def inspect_binaries(binaries, head, target, *, candidate=False):
     hashes = {}
     files = {}
     suffix = '.exe' if target == 'windows' else ''
@@ -143,6 +206,8 @@ def inspect_binaries(binaries, head, target):
             or flags['CGO_ENABLED'] != ('1' if key == 'desktop' and not suffix else '0')
         ):
             raise ValueError('unexpected binary')
+        if candidate and key == 'desktop' and target == 'darwin':
+            verify_macos_target(exe)
         toolchains.add((info['GoVersion'], flags['GOARCH']))
         for dep in info['Deps']:
             if dep.get('Replace'):
@@ -164,11 +229,11 @@ def inspect_binaries(binaries, head, target):
     if len(toolchains) != 1 or not modules:
         raise ValueError('unexpected toolchain mix')
     compiler, arch = toolchains.pop()
-    files.update(records(head, hashes, compiler, modules, target, arch))
+    files.update(records(head, hashes, compiler, modules, target, arch, candidate))
     return files, arch
 
 
-def verify_records(archive, head, target, arch):
+def verify_records(archive, head, target, arch, *, candidate=False):
     suffix = '.exe' if target == 'windows' else ''
     with tempfile.TemporaryDirectory() as tmp:
         binaries = {}
@@ -176,7 +241,7 @@ def verify_records(archive, head, target, arch):
             exe = Path(tmp) / (Path(path).name + suffix)
             exe.write_bytes(archive.read(exe.name))
             binaries[key] = exe
-        files, actual = inspect_binaries(binaries, head, target)
+        files, actual = inspect_binaries(binaries, head, target, candidate=candidate)
         if arch != actual or any(
             archive.read(name) != files[name] for name in ('provenance.json', 'sbom.json')
         ):
@@ -199,7 +264,7 @@ def package(binaries, output, head):
         raise ValueError('invalid destination or build revision')
     if output.exists():
         raise FileExistsError('use a new output directory')
-    files, arch = inspect_binaries(binaries, head, PLATFORM)
+    files, arch = inspect_binaries(binaries, head, PLATFORM, candidate=True)
     files['NOTICE.txt'] = NOTICE.encode()
     filename = f'jd2j-{PLATFORM}-{arch}.zip'
     output.mkdir(mode=0o700)

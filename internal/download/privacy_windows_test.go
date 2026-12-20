@@ -31,7 +31,7 @@ func TestMissingStageACL(t *testing.T) {
 
 func TestJournalInspectionNeedsNoFileData(t *testing.T) {
 	dir := private(t)
-	s, err := openStorage(dir)
+	s, err := openStorage(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}

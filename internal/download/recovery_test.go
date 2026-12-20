@@ -701,7 +701,7 @@ func TestPinCleanup(t *testing.T) {
 
 func TestJournalLinks(t *testing.T) {
 	dir := private(t)
-	e, err := openStorage(dir)
+	e, err := openStorage(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package console
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -34,6 +35,57 @@ func TestListenerPolicy(t *testing.T) {
 		if err := Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, ""); err != errConfig {
 			t.Fatal("unexpected listener policy", err)
 		}
+	}
+}
+
+func TestDaemonFixturePolicy(t *testing.T) {
+	const only = "http://127.0.0.1:16101"
+	for _, args := range [][]string{
+		{"-fixture-origin", ""},
+		{"-fixture-origin", "https://127.0.0.1:8443"},
+		{"-fixture-origin", "http://localhost:9000"},
+		{"-fixture-origin", "http://192.168.0.5:8080"},
+		{"-fixture-origin", "http://127.0.0.1:0"},
+		{"-fixture-origin", only + "/path"},
+		{"-fixture-origin", only, "-fixture-origin", only},
+		{"-fixture-origin", only, "-listen", "127.0.0.1:40000"},
+		{"-fixture-origin", only, "-tls-cert", "x", "-tls-key", "y"},
+	} {
+		if err := Run(t.Context(), append([]string{"-dir", privateDir(t)}, args...), strings.NewReader("stop\n"), io.Discard, nil, ""); err != errConfig {
+			t.Fatal("unexpected fixture policy", err)
+		}
+	}
+	s := boundServer(t, local, only)
+	token := pair(t, s, "operator").Token
+	preparePlan(t, s, token, `{"url":"http://127.0.0.1:16101/file"}`)
+	for _, body := range []string{`{"url":"http://127.0.0.1:16102/file"}`, `{"url":"https://files.example.org/file"}`} {
+		call(t, s, token, "plan", body, 403)
+	}
+}
+
+func TestFixtureCannotRunExistingQueue(t *testing.T) {
+	dir := privateDir(t)
+	db, err := download.Open(dir, download.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Add(download.Spec{URL: "https://files.example.org/file", Name: "queued.bin"})
+	if db.Close() != nil || err != nil {
+		t.Fatal("prepare queue", err)
+	}
+	queue := filepath.Join(dir, ".jd2j", "queue.db")
+	before, err := os.ReadFile(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-dir", dir, "-fixture-origin", "http://127.0.0.1:16101"}
+	if Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, "") == nil {
+		t.Fatal("test daemon started in an existing queue")
+	}
+	after, err := os.ReadFile(queue)
+	stages, globErr := filepath.Glob(filepath.Join(dir, ".jd2j", "*.part*"))
+	if err != nil || !bytes.Equal(before, after) || globErr != nil || len(stages) != 0 {
+		t.Fatal("test daemon changed the queue")
 	}
 }
 

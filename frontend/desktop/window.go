@@ -54,7 +54,7 @@ func window(origin string, target *url.URL, files http.Handler) http.Handler {
 			proxy.ServeHTTP(w, r)
 			return
 		}
-		if r.Method != "GET" {
+		if r.Method != "GET" && !(r.Method == "POST" && r.URL.Path == "/connected") {
 			w.WriteHeader(404)
 			return
 		}
