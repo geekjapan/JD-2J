@@ -154,6 +154,23 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         return super.visitMemberSelect(node, unused);
     }
 
+    private void declarations() {
+        for (var tree : unit.getTypeDecls()) {
+            if (!(tree instanceof ClassTree type)) continue;
+            String name = unit.getPackageName() + "." + type.getSimpleName();
+            row(nodes, name, file, position(type));
+            for (var member : type.getMembers()) {
+                if (!(member instanceof MethodTree method) || method.getReturnType() == null) continue;
+                var flags = method.getModifiers().getFlags();
+                if (flags.contains(Modifier.STATIC)
+                        || (!flags.contains(Modifier.PUBLIC) && !flags.contains(Modifier.PROTECTED))) continue;
+                var element = (ExecutableElement)trees.getElement(TreePath.getPath(unit, method));
+                row(edges, name, method.getName().toString(), types.erasure(element.asType()).toString(),
+                        position(method), method.getBody() == null ? "abstract" : "body");
+            }
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         Path root = Path.of(args[0]).toAbsolutePath().normalize();
         Path out = Path.of(args[1]);
@@ -167,11 +184,16 @@ public final class Analyze extends TreePathScanner<Void, Void> {
                                 .matches(".*/(ide|tests?)/.*")).sorted().toList());
             }
         }
+        boolean entries = args.length == 4 && args[3].equals("entries");
+        if (entries) {
+            for (String base : List.of("PluginForHost", "PluginForDecrypt"))
+                inputs.add(root.resolve("jd/plugins/" + base + ".java"));
+        }
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         try (var manager = compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8);
-             var nodes = Files.newBufferedWriter(out.resolve("nodes.tsv"));
-             var edges = Files.newBufferedWriter(out.resolve("edges.tsv"));
+             var nodes = Files.newBufferedWriter(out.resolve(entries ? "classes.tsv" : "nodes.tsv"));
+             var edges = Files.newBufferedWriter(out.resolve(entries ? "methods.tsv" : "edges.tsv"));
              var errors = Files.newBufferedWriter(out.resolve("errors.tsv"))) {
             var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
                     List.of("-proc:none", "-implicit:none", "-Xmaxerrs", "10000", "-classpath", args[2]),
@@ -181,9 +203,18 @@ public final class Analyze extends TreePathScanner<Void, Void> {
             if (units.size() != inputs.size() || diagnostics.getDiagnostics().stream()
                     .anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)) throw new IOException("syntax error");
             task.analyze();
-            row(nodes, "class", "file", "registration", "branches", "kind", "position");
-            row(edges, "source", "kind", "target", "method", "position", "target_kind");
-            for (var unit : units) new Analyze(task, unit, root, nodes, edges).scan(unit, null);
+            if (entries) {
+                row(nodes, "class", "file", "position");
+                row(edges, "class", "name", "signature", "position", "implementation");
+            } else {
+                row(nodes, "class", "file", "registration", "branches", "kind", "position");
+                row(edges, "source", "kind", "target", "method", "position", "target_kind");
+            }
+            for (var unit : units) {
+                var scan = new Analyze(task, unit, root, nodes, edges);
+                if (entries) scan.declarations();
+                else scan.scan(unit, null);
+            }
             row(errors, "file", "line", "code");
             for (var d : diagnostics.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR)
                 row(errors, d.getSource() == null ? "?" : root.relativize(Path.of(d.getSource().toUri())).toString(),

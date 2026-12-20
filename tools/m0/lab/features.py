@@ -81,6 +81,15 @@ def receipt(item, case, observed):
     return sha256(data).hexdigest()
 
 
+def entry_receipt(item, folder):
+    output = 'rejected' if (folder / 'rejected').exists() else 'method.typed'
+    return receipt(
+        item,
+        [item['signature'], item['position']],
+        [output, sha256((folder / output).read_bytes()).hexdigest()],
+    )
+
+
 def main():
     environment = guard.verify()
     Path('/out/guard.json').write_text(json.dumps(environment, sort_keys=True))
@@ -92,6 +101,8 @@ def main():
         folder = Path('/out', str(i))
         folder.mkdir()
         build(item, folder)
+        if doc.get('purpose') == 'translation-only':
+            (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
         for j, case in enumerate(item['cases']):
             observed = reference(item, case)
             observed['receipt'] = receipt(item, case, observed)
