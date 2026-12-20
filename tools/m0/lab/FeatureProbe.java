@@ -1,0 +1,117 @@
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.regex.Pattern;
+import jd.http.Browser;
+import jd.plugins.CryptedLink;
+import jd.plugins.DownloadLink;
+import jd.plugins.LinkStatus;
+import jd.plugins.Plugin;
+import jd.plugins.PluginException;
+import jd.plugins.PluginForDecrypt;
+import jd.plugins.PluginForHost;
+import org.appwork.storage.JSonStorage;
+import org.appwork.utils.Application;
+import org.jdownloader.plugins.controller.PluginClassLoader;
+import org.jdownloader.plugins.controller.crawler.CrawlerPluginController;
+import org.jdownloader.plugins.controller.host.HostPluginController;
+
+public final class FeatureProbe {
+    private static Object call(Plugin plugin, String name, Class<?>[] types, Object... values) throws Exception {
+        var method = plugin.getClass().getDeclaredMethod(name, types);
+        method.setAccessible(true);
+        try {
+            return method.invoke(plugin, values);
+        } catch (InvocationTargetException failure) {
+            if (failure.getCause() instanceof PluginException error) throw error;
+            throw failure;
+        }
+    }
+
+    private static Map<String, Object> observe(String[] fields, int port) throws Exception {
+        String owner = fields[0], method = fields[1], url = fields[2];
+        var loader = PluginClassLoader.getInstance().getChild();
+        loader.setCreateDummyLibs(false);
+        Plugin plugin;
+        if (owner.startsWith("jd.plugins.hoster.")) {
+            plugin = HostPluginController.getInstance().list().stream()
+                    .filter(p -> owner.equals(p.getClassName())).findFirst().orElseThrow().newInstance(loader, false);
+        } else {
+            plugin = CrawlerPluginController.getInstance().list().stream()
+                    .filter(p -> owner.equals(p.getClassName())).findFirst().orElseThrow().newInstance(loader, false);
+        }
+        if (!owner.equals(plugin.getClass().getName())) throw new IllegalStateException("loader mismatch");
+        var browser = new Browser();
+        browser.setFollowRedirects(false);
+        plugin.setBrowser(browser);
+        var record = new HashMap<String, Object>();
+        Object value;
+        switch (method) {
+            case "isSelfhosted", "isOffline" -> {
+                browser.addAllowedResponseCodes(404);
+                browser.getPage("http://127.0.0.1:" + port + "/page");
+                value = call(plugin, method, new Class<?>[]{Browser.class}, browser);
+            }
+            case "getFID", "requestFileInformation" -> {
+                var host = (PluginForHost) plugin;
+                var link = new DownloadLink(host, null, host.getHost(), url, true);
+                value = call(host, method, new Class<?>[]{DownloadLink.class}, link);
+                if (method.equals("requestFileInformation")) {
+                    record.put("available", value == DownloadLink.AvailableStatus.TRUE);
+                    record.put("follow", host.getBrowser().isFollowingRedirects());
+                    record.put("exclusive", host.getBrowser().isCookiesExclusive());
+                    return record;
+                }
+            }
+            case "getFileTitle" -> value = call(plugin, method, new Class<?>[]{CryptedLink.class, Browser.class},
+                    new CryptedLink(url), browser);
+            case "getURLTitle" -> value = call(plugin, method, new Class<?>[]{String.class}, fields[3]);
+            case "generateContentURL" -> value = call(plugin, method,
+                    new Class<?>[]{String.class, String.class, String.class}, fields[3], fields[4], fields[5]);
+            case "decryptIt" -> {
+                try {
+                    var links = ((PluginForDecrypt) plugin).decryptIt(new CryptedLink(url), null);
+                    record.put("links", links.stream().map(DownloadLink::getPluginPatternMatcher).toList());
+                } catch (PluginException e) {
+                    if (e.getLinkStatus() != LinkStatus.ERROR_PLUGIN_DEFECT) throw e;
+                    record.put("scalar", Map.of("kind", "defect", "value", ""));
+                }
+                return record;
+            }
+            default -> throw new IllegalArgumentException("unreviewed method");
+        }
+        if (value != null && !(value instanceof String || value instanceof Boolean)) throw new IllegalStateException();
+        record.put("scalar", Map.of("kind", value == null ? "null" : value instanceof Boolean ? "bool" : "text",
+                "value", value == null ? "" : value.toString()));
+        if (fields[6].equals("registered")) {
+            Pattern p = plugin instanceof PluginForHost host ? host.getSupportedLinks()
+                    : ((PluginForDecrypt) plugin).getSupportedLinks();
+            record.put("registered", new Object[]{p.pattern(), p.flags()});
+        }
+        return record;
+    }
+
+    public static void main(String[] args) {
+        try {
+            Application.setApplication(".jd_home");
+            String line = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
+            if (line == null || line.length() > 32768) throw new IllegalArgumentException();
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 7) throw new IllegalArgumentException();
+            for (int i = 3; i <= 5; i++) {
+                fields[i] = fields[i].equals("-") ? null
+                        : new String(Base64.getDecoder().decode(fields[i]), StandardCharsets.UTF_8);
+            }
+            var value = observe(fields, Integer.parseInt(args[0]));
+            System.out.println("\nM0_RESULT " + Base64.getEncoder().encodeToString(JSonStorage.serializeToJsonByteArray(value)));
+            System.exit(0);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+}

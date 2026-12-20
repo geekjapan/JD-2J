@@ -19,7 +19,13 @@ type Input struct {
 	Follow  bool              `json:"follow"`
 }
 
+type Scalar struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
 type Report struct {
+	Scalar    *Scalar    `json:"scalar,omitempty"`
 	Result    api.Result `json:"result"`
 	Candidate string     `json:"candidate,omitempty"`
 	Follow    bool       `json:"follow"`

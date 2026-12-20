@@ -52,3 +52,5 @@ gitleaks dir --redact=100 --no-banner .
 [固定版の実験手順](docs/verification/M0-LAB.md) は通常テストと別に扱う。隔離と権利審査が済んだローカル環境だけで行い、提出時は全コミットの由来と差分を確認する。
 
 [Legacy の検証手順](docs/LEGACY.md) は通常の自作 Java 試験と非公開の隔離実験に分かれる。前者は上記の2コマンドに含まれる。
+
+[第2期の作業と受入条件](docs/PROJECT_PLAN_V2.md) では、ローカルの [個別比較](docs/COMPATIBILITY.md#study) と自作データの CI を分ける。通常のテストに非公開の入力は必要ない。表現の拡張時には、旧版の拒否と DSL・WASM の一致を両方確認する。

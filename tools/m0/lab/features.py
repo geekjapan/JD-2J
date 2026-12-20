@@ -1,0 +1,88 @@
+"""Run explicitly reviewed entries. Source-derived data never goes to stdout."""
+
+from base64 import b64encode
+from hashlib import sha256
+from http.server import HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+
+import guard
+import replay
+
+
+def reference(item, case, server):
+    fields = [item['owner'], item['entry'], case['url']]
+    fields.extend(
+        '-' if arg is None else b64encode(arg.encode()).decode()
+        for arg in case['args'] + [None] * (3 - len(case['args']))
+    )
+    fields.append('registered' if item['registered'] else '')
+    if any(set(v) & set('\t\n\r') for v in fields):
+        raise ValueError('invalid frame')
+    steps = [dict(path='/page', **case['page'])] if case['page'] else []
+    server.case, server.events, server.responses = dict(job='feature', steps=steps), [], []
+    record = replay.sidecar('\t'.join(fields), server.server_port, feature=True)
+    if server.events != [['GET', '/page', False] for _ in steps]:
+        raise ValueError('unexpected request')
+    if record.pop('registered', None) != item['registered']:
+        raise ValueError('registry mismatch')
+    return dict(record, requests=server.events, responses=server.responses)
+
+
+def build(item, folder):
+    owner, name = item['owner'], item['entry']
+    if not re.fullmatch(r'jd\.plugins\.(?:hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII):
+        raise ValueError('class')
+    source = Path('/inputs/trunk/src', owner.replace('.', '/') + '.java')
+    if sha256(source.read_bytes()).hexdigest() != item['sha256']:
+        raise ValueError('source')
+    command = [
+        'java',
+        '-Djd2j.typed=true',
+        '-Djd2j.features=true',
+        '-cp',
+        '/work/classes',
+        'Translate',
+        str(source),
+        os.environ['CLASSPATH'],
+        'r54386',
+        owner,
+        name,
+    ]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    if result.returncode:
+        reason = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_REJECT ')]
+        (folder / 'rejected').write_bytes(reason[-1] if reason else b'unknown')
+        return
+    (folder / 'method.typed').write_bytes(result.stdout)
+
+
+def main():
+    environment = guard.verify()
+    Path('/out/guard.json').write_text(json.dumps(environment, sort_keys=True))
+    raw = Path('/study.json').read_bytes()
+    if sha256(raw).hexdigest() != os.environ['REVIEW']:
+        raise ValueError('changed review')
+    doc = json.loads(raw)
+    with HTTPServer(('127.0.0.1', 0), replay.Replay) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for i, item in enumerate(doc['entries']):
+                folder = Path('/out', str(i))
+                folder.mkdir()
+                build(item, folder)
+                for j, case in enumerate(item['cases']):
+                    observed = reference(item, case, server)
+                    (folder / f'{j}.json').write_text(json.dumps(observed, sort_keys=True))
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == '__main__':
+    main()

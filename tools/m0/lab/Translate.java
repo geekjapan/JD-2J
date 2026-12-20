@@ -13,6 +13,7 @@ import javax.tools.*;
 
 public final class Translate {
     private final boolean typed = Boolean.getBoolean("jd2j.typed");
+    private final boolean features = typed && Boolean.getBoolean("jd2j.features");
     private final SortedSet<String> dependencies = new TreeSet<>();
     private final Trees trees;
     private final Types types;
@@ -56,6 +57,21 @@ public final class Translate {
         if (!(trees.getElement(path) instanceof ExecutableElement e)) throw reject(tree, "unresolved dependency");
         String signature = e.getEnclosingElement() + "." + e.getSimpleName() + types.erasure(e.asType());
         if (typed) dependencies.add(signature);
+        if (features) {
+            String name = switch (signature) {
+                case "java.lang.String.matches(java.lang.String)boolean" -> "matches";
+                case "jd.plugins.DownloadLink.getPluginPatternMatcher()java.lang.String" -> "matcher";
+                case "jd.plugins.PluginForHost.getSupportedLinks()java.util.regex.Pattern",
+                        "jd.plugins.PluginForDecrypt.getSupportedLinks()java.util.regex.Pattern" -> "registered";
+                case "org.appwork.utils.Regex.<init>(java.lang.String,java.util.regex.Pattern)void",
+                        "jd.parser.Regex.<init>(java.lang.Object,java.util.regex.Pattern)void" -> "registeredRegex";
+                case "jd.parser.Regex.<init>(java.lang.String,java.lang.String)void" -> "textRegex";
+                case "org.appwork.utils.Regex.getMatch(int)java.lang.String" -> "capture";
+                case "jd.http.Browser.containsHTML(java.lang.String)boolean" -> "containsHTML";
+                default -> null;
+            };
+            if (name != null) return name;
+        }
         return switch (signature) {
             case "jd.plugins.DownloadLink.getDownloadURL()java.lang.String" -> "url";
             case "jd.plugins.DownloadLink.setUrlDownload(java.lang.String)void" -> "normalize";
@@ -176,6 +192,14 @@ public final class Translate {
             }
             case IdentifierTree id -> {
                 var symbol = trees.getElement(path);
+                if (features && symbol instanceof VariableElement v && v.getKind() == ElementKind.FIELD
+                        && v.getModifiers().contains(Modifier.STATIC) && v.getConstantValue() instanceof String text
+                        && trees.getPath(v) != null && trees.getPath(v).getCompilationUnit() == unit) {
+                    if (!StandardCharsets.UTF_8.newEncoder().canEncode(text))
+                        throw reject(tree, "semantic mismatch: unpaired surrogate");
+                    dependencies.add(v.getEnclosingElement() + "." + v.getSimpleName());
+                    return List.of("STRING_LITERAL", position(tree), "java.lang.String", text);
+                }
                 boolean browser = symbol.getKind() == ElementKind.FIELD && id.getName().contentEquals("br")
                         && symbol.getEnclosingElement().toString().equals("jd.plugins.Plugin")
                         && symbol.asType().toString().equals("jd.http.Browser");
@@ -201,6 +225,10 @@ public final class Translate {
                 node.add(switch (e.getEnclosingElement() + "." + e.getSimpleName()) {
                     case "jd.plugins.LinkStatus.ERROR_TEMPORARILY_UNAVAILABLE" -> "temporary";
                     case "jd.plugins.LinkStatus.ERROR_FILE_NOT_FOUND" -> "not-found";
+                    case "jd.plugins.LinkStatus.ERROR_PLUGIN_DEFECT" -> {
+                        if (!features) throw reject(field, "unsupported constant");
+                        yield "defect";
+                    }
                     case "jd.plugins.DownloadLink.AvailableStatus.TRUE" -> "TRUE";
                     default -> throw reject(field, "unsupported constant");
                 });
@@ -291,7 +319,8 @@ public final class Translate {
             check(diagnostics, false);
             var methods = new Translate(task, unit).methods(args[3], Arrays.asList(args).subList(4, args.length));
             String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
-            String format = Boolean.getBoolean("jd2j.typed") ? "typed/1" : "m0.1";
+            String format = Boolean.getBoolean("jd2j.typed")
+                    ? (Boolean.getBoolean("jd2j.features") ? "features/1" : "typed/1") : "m0.1";
             System.out.println(json(List.of(format, args[2], args[3], digest, methods)));
         }
     }

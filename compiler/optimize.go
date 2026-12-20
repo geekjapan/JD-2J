@@ -38,6 +38,8 @@ func Compile(data []byte) (Output, error) {
 	load := dsl.Load
 	if p.Schema == ir.ObservationVersion {
 		load = dsl.LoadObservation
+	} else if p.Schema == ir.FeatureVersion {
+		load = dsl.LoadFeature
 	}
 	if _, err := load(result.DSL); err != nil {
 		return Output{}, err

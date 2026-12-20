@@ -16,6 +16,7 @@ import (
 const Version = "1.0"
 const ObservationVersion = "1.1"
 const InspectionVersion = "1.2"
+const FeatureVersion = "1.3"
 
 type Program struct {
 	Schema    string       `json:"schema"`
@@ -102,8 +103,18 @@ var observationOps = map[string]signature{
 	"temporary":     {"void", []string{"i64"}, ""},
 }
 
+var featureOps = map[string]signature{
+	"capture":          {"optional", []string{"string", "string", "i32"}, ""},
+	"find":             {"bool", []string{"string", "string"}, ""},
+	"observe.text":     {"void", []string{"string"}, ""},
+	"observe.optional": {"void", []string{"optional"}, ""},
+	"observe.bool":     {"void", []string{"bool"}, ""},
+	"observe.null":     {"void", nil, ""},
+	"observe.defect":   {"void", nil, ""},
+}
+
 func (p Program) Validate() error {
-	if p.Schema != Version && p.Schema != ObservationVersion && p.Schema != InspectionVersion {
+	if p.Schema != Version && p.Schema != ObservationVersion && p.Schema != InspectionVersion && p.Schema != FeatureVersion {
 		return api.UnknownVersion
 	}
 	if err := p.Manifest.Validate(); err != nil {
@@ -245,7 +256,10 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 		}
 	default:
 		sig, ok := ops[n.Op]
-		if !ok && v.schema == ObservationVersion {
+		if !ok && v.schema == FeatureVersion {
+			sig, ok = featureOps[n.Op]
+		}
+		if !ok && (v.schema == ObservationVersion || v.schema == FeatureVersion) {
 			sig, ok = observationOps[n.Op]
 		}
 		if !ok && v.schema == InspectionVersion {
@@ -287,13 +301,19 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 			if n.Text != "true" && n.Text != "false" {
 				return bad
 			}
-		case "regex":
+		case "regex", "find", "capture":
 			if n.Args[1].Op != "text" || len(n.Args[1].Text) > 1024 {
 				return bad
 			}
 			re, err := regexp.Compile(n.Args[1].Text)
-			if err != nil || re.NumSubexp() != 1 {
+			if err != nil || n.Op == "regex" && re.NumSubexp() != 1 || n.Op != "regex" && re.NumSubexp() > 16 {
 				return bad
+			}
+			if n.Op == "capture" {
+				idx, err := strconv.Atoi(n.Args[2].Text)
+				if n.Args[2].Op != "i32" || err != nil || idx < 0 || idx >= re.NumSubexp() {
+					return bad
+				}
 			}
 		case "replace":
 			if n.Args[1].Op != "text" || n.Args[1].Text == "" {

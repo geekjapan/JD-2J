@@ -7,6 +7,7 @@ import threading
 import time
 from base64 import b64decode
 from email.utils import formatdate
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -35,6 +36,8 @@ CASES = {
 
 
 def exchanges(case):
+    if case['job'] == 'feature':
+        return case['steps']
     if case['job'] == 'host':
         return []
     if case['job'] == 'retry':
@@ -50,6 +53,15 @@ def exchanges(case):
 class Replay(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.command != 'GET' or self.headers.get('Authorization') is not None:
+            self.server.events.append('unexpected request')
+            self.send_error(400)
+            return False
+        return True
 
     def do_GET(self):
         case = self.server.case
@@ -72,15 +84,22 @@ class Replay(BaseHTTPRequestHandler):
         if step.get('set_cookie'):
             self.send_header('Set-Cookie', step['set_cookie'])
         self.send_header('Date', formatdate(CLOCK, usegmt=True))
-        self.send_header('Content-Length', '0')
+        body = step.get('body', '').encode()
+        if body:
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
+        if body:
+            self.wfile.write(body)
+        if case['job'] == 'feature':
+            self.server.responses.append(dict(code=step['code'], sha256=sha256(body).hexdigest()))
 
 
-def sidecar(record, port, timeout=30):
+def sidecar(record, port, timeout=30, *, feature=False):
     log = Path('/work/bridge.log')
     with log.open('wb') as out:
         proc = subprocess.Popen(
-            ['java', '-Djd2j.observations=true', 'Bridge', str(port)],
+            ['java', '-Djd2j.observations=true', 'FeatureProbe' if feature else 'Bridge', str(port)],
             start_new_session=True, stdin=subprocess.PIPE, stdout=out, stderr=out
         )
         try:

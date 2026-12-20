@@ -10,6 +10,7 @@ CALLS = {
     1: {'normalize', 'setFilename', 'setSize', 'redirects', 'get', 'add', 'link'},
     2: {'replace', 'string', 'long'},
 }
+FEATURE_CALLS = {0: {'matcher', 'registered'}, 1: {'matches', 'capture', 'containsHTML'}}
 ARITY = {
     'IF': 3,
     'RETURN': 1,
@@ -34,7 +35,7 @@ ENTRIES = {
 }
 
 
-def validate(node, depth=0, scope=None):
+def validate(node, depth=0, scope=None, *, features=False):
     if depth > 32 or not isinstance(node, list) or len(node) < 3:
         raise ValueError('invalid IR node')
     if scope is None:
@@ -66,15 +67,17 @@ def validate(node, depth=0, scope=None):
             raise ValueError('duplicate variable')
         children = args[1:]
     elif kind == 'MEMBER_SELECT':
-        if args not in (['TRUE'], ['not-found'], ['temporary']):
+        if args not in (['TRUE'], ['not-found'], ['temporary']) and not (features and args == ['defect']):
             raise ValueError('bad constant')
         return
     elif kind == 'METHOD_INVOCATION':
-        if len(args) < 2 or args[0] not in CALLS.get(len(args) - 2, ()):
+        if len(args) < 2 or (args[0] not in CALLS.get(len(args) - 2, ())
+                and not (features and args[0] in FEATURE_CALLS.get(len(args) - 2, ()))):
             raise ValueError('unsupported call')
         children = args[1:] if args[1] is not None else args[2:]
     elif kind == 'NEW_CLASS':
-        if not args or (args[0], len(args)) not in {('exception', 2), ('exception', 4), ('list', 1)}:
+        if not args or ((args[0], len(args)) not in {('exception', 2), ('exception', 4), ('list', 1)}
+                and not (features and len(args) == 3 and args[0] in ('textRegex','registeredRegex'))):
             raise ValueError('unsupported constructor')
         children = args[1:]
     elif kind == 'BLOCK':
@@ -85,7 +88,7 @@ def validate(node, depth=0, scope=None):
         if kind == 'IF' and args[-1] is None:
             children = args[:-1]
     for child in children:
-        validate(child, depth + 1, scope)
+        validate(child, depth + 1, scope, features=features)
     if kind == 'VARIABLE':
         scope.add(args[0])
     if kind == 'METHOD_INVOCATION' and args[0] == 'replace':

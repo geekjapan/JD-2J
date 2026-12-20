@@ -58,7 +58,7 @@ func (r Replay) valid() bool {
 		return false
 	}
 	for _, s := range r.Steps {
-		if s.WaitMS < 0 || s.WaitMS > 60000 || s.HeaderBytes < 0 || s.HeaderBytes > 5*(8192+20) {
+		if len(s.Body) > 65536 || s.Body != "" && s.Failure != "" || s.WaitMS < 0 || s.WaitMS > 60000 || s.HeaderBytes < 0 || s.HeaderBytes > 5*(8192+20) {
 			return false
 		}
 		switch s.Failure {
@@ -206,7 +206,7 @@ func OpenRecording(data []byte) (Replay, error) {
 	paths, cookies := map[string]string{}, map[string]string{}
 	var session string
 	for _, step := range doc.Replay.Steps {
-		if step.HeaderBytes < headerBytes(step.header()) ||
+		if step.Body != "" || step.HeaderBytes < headerBytes(step.header()) ||
 			step.URL != replace(paths, step.URL, fixtureOrigin+"/item/") ||
 			step.Location != "" && step.Location != replace(paths, step.Location, fixtureOrigin+"/item/") ||
 			step.Cookie != "" && step.Cookie != session {

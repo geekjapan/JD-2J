@@ -19,7 +19,7 @@ def verify():
         raise RuntimeError('unexpected host files')
     if not os.statvfs('/').f_flag & os.ST_RDONLY:
         raise RuntimeError('writable root filesystem')
-    for directory in ('/inputs', '/lab', '/build', '/analysis'):
+    for directory in ('/inputs', '/lab', '/build', '/analysis', '/study.json'):
         if Path(directory).exists() and not os.statvfs(directory).f_flag & os.ST_RDONLY:
             raise RuntimeError('untrusted input must be read-only')
     if len(Path('/proc/net/route').read_text().splitlines()) > 1:

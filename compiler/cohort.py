@@ -1,0 +1,335 @@
+"""Compare a separately reviewed private feature set. Report only aggregate counts."""
+
+import argparse
+from base64 import b64encode
+from collections import Counter
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+from compiler import batch, coverage, dashboard, driver, feature, lab, survey
+from compiler.lower import Rejected
+from tools.m0.run_lab import launch
+
+
+def check_scope(study, records, rights, level):
+    if (
+        study.keys() != {'schema', 'revision', 'purpose', 'redistribution', 'entries'}
+        or study['schema'] != 'comparison/1'
+        or study['revision'] != 54386
+        or study['purpose'] != 'isolated-methods'
+        or study['redistribution'] != 'HOLD'
+    ):
+        raise Rejected('unapproved_study')
+    checked = {}
+    for item in study['entries']:
+        owner, entry = item['owner'], item['entry']
+        row = records.get(owner)
+        if (
+            not row
+            or owner in checked
+            or row['scope']
+            or row['level'] != level
+            or row['rights']['decision'] != 'needs-method-review'
+            or item['sha256'] != row['source']['sha256']
+            or item['approval'] != 'local-only'
+            or not re.fullmatch(r'jd\.plugins\.(hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII)
+            or entry not in feature.SIGNALS
+        ):
+            raise Rejected('unapproved_feature')
+        path = 'src/' + owner.replace('.', '/') + '.java'
+        proof = rights[path]
+        if (
+            proof['sha256'] != item['sha256']
+            or proof['revision'] != 54386
+            or proof['review']['translation'] != 'HOLD'
+            or proof['redistribution'] != 'HOLD'
+            or proof['markers'] != ['GPL-3.0-or-later']
+            or not proof['claims']
+        ):
+            raise Rejected('license_restriction')
+        kind = {'HostPlugin': 'hoster', 'DecrypterPlugin': 'crawler'}[row['kind']]
+        if (
+            item['kind'] != kind
+            or not 2 <= len(item['cases']) <= 12
+            or (owner.startswith('jd.plugins.hoster.')) != (kind == 'hoster')
+            or (entry in ('decryptIt', 'getFileTitle', 'isOffline', 'isSelfhosted')) != (kind == 'crawler')
+        ):
+            raise Rejected('invalid_cases')
+        if len({json.dumps(c, sort_keys=True) for c in item['cases']}) != len(item['cases']):
+            raise Rejected('duplicate_case')
+        for case in item['cases']:
+            validate_case(item, case)
+        checked[owner] = dict(
+            repository='jdownloader/trunk',
+            revision='r54386',
+            file=path,
+            sha256=item['sha256'],
+            license=proof['markers'][0],
+            copyright=' '.join(proof['claims']),
+        )
+    names = {item['entry'] for item in study['entries']}
+    if level == 'L1' and (
+        Counter(item['kind'] for item in study['entries']) != {'hoster': 5, 'crawler': 5}
+        or not feature.PAGE.intersection(names)
+        or not names.intersection({'getFID', 'getURLTitle', 'getFileTitle'})
+        or 'decryptIt' not in names
+    ):
+        raise Rejected('incomplete_cohort')
+    if not checked:
+        raise Rejected('empty_cohort')
+    return checked
+
+
+def validate_case(item, case):
+    raw = case['url']
+    entry = item['entry']
+    if item['patterns'] and any(
+        x is not None and (not x.isascii() or not x.isprintable()) for x in case['args']
+    ):
+        raise Rejected('semantic_mismatch')
+    uri = urlsplit(raw)
+    expected = sum(1 for role in feature.SIGNALS[entry][1] if role.startswith('arg'))
+    if (
+        case.keys() != {'url', 'args', 'page'}
+        or not isinstance(case['args'], list)
+        or len(case['args']) != expected
+        or any(x is not None and (not isinstance(x, str) or len(x) > 2048) for x in case['args'])
+        or not raw.isascii()
+        or len(raw) > 2048
+        or not raw.isprintable()
+        or uri.scheme not in ('http', 'https')
+        or not uri.hostname
+        or uri.username is not None
+        or uri.fragment
+        or uri.query
+        or f'{uri.scheme}://{uri.netloc.lower()}' not in item['origins']
+        or (case['page'] is not None) != (entry in feature.PAGE)
+    ):
+        raise Rejected('invalid_case')
+    if case['page'] is not None:
+        p = case['page']
+        if (
+            raw != 'https://fixture.invalid/page'
+            or p.keys() != {'body', 'code'}
+            or p['code'] not in (200, 404)
+            or not 0 < len(p['body'].encode()) <= 65536
+            or not p['body'].isascii()
+        ):
+            raise Rejected('invalid_page')
+
+
+def restore(case, responses):
+    if case['page'] is None:
+        if responses != []:
+            raise Rejected('unexpected_exchange')
+        return []
+    page = case['page']
+    expected = [dict(code=page['code'], sha256=sha256(page['body'].encode()).hexdigest())]
+    if not same(dict(steps=expected), dict(steps=responses)):
+        raise Rejected('changed_response')
+    return [dict(url=case['url'], code=responses[0]['code'], body=page['body'])]
+
+
+def packet(program, case, responses):
+    method = program['manifest']['methods'][0]
+    text = {f'arg{i}': arg for i, arg in enumerate(case['args']) if arg is not None}
+    steps = restore(case, responses)
+    return dict(
+        request=dict(api='1.0', method=method, url=case['url']),
+        input=dict(text=text),
+        replay=dict(clock_ms=lab.replay.CLOCK * 1000, steps=steps),
+    )
+
+
+def projection(entry, case, reply):
+    scalar = reply.pop('scalar', None)
+    core = reply.pop('result')
+    observed = dict(requests=reply.pop('requests'))
+    flags = dict(follow=False, exclusive=False, cookie=False, available=False)
+    if scalar is not None:
+        if (
+            scalar.keys() != {'kind', 'value'}
+            or scalar['kind'] not in ('text', 'bool', 'null', 'defect')
+            or not isinstance(scalar['value'], str)
+        ):
+            raise Rejected('invalid_scalar')
+        observed['scalar'] = scalar
+    expected = dict(api='1.0', status='ok')
+    if entry == 'requestFileInformation':
+        expected.update(url=case['url'], metadata={})
+        for flag in ('available', 'follow', 'exclusive'):
+            observed[flag] = flags[flag] = reply[flag]
+    if entry == 'decryptIt' and scalar is None:
+        observed['links'] = core.pop('links', [])
+    if core != expected or reply != flags or any(type(v) is not bool for v in reply.values()):
+        raise Rejected('unexpected_output')
+    return observed
+
+
+def same(expected, actual):
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False
+    return json.dumps(expected, sort_keys=True) == json.dumps(actual, sort_keys=True)
+
+
+def compare(item, source, folder, tools):
+    java = [batch.read(folder / f'{i}.json') for i in range(len(item['cases']))]
+    responses = [r.pop('responses') for r in java]
+    if (folder / 'rejected').exists():
+        raise driver.diagnose((folder / 'rejected').read_bytes())
+    typed = (folder / 'method.typed').read_bytes()
+    registered = item['registered']
+    program, report = feature.translate(
+        typed,
+        source.read_bytes(),
+        item['source'],
+        item['origins'],
+        'method-check',
+        item['entry'],
+        item['kind'],
+        map(tuple, item['patterns']),
+        tuple(registered) if registered else None,
+    )
+    raw, dsl, _ = driver.generate(tools[0], program)
+    binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
+    hashes = {}
+    for name, value in dict(ir=raw, typed=typed, **binaries).items():
+        hashes[name] = sha256(value).hexdigest()
+        if name != 'typed':
+            (folder / ('module.' + name)).write_bytes(value)
+    results = {}
+    for rt, artifact in binaries.items():
+        outcomes = []
+        for case, reference, reply_steps in zip(item['cases'], java, responses, strict=True):
+            message = packet(program, case, reply_steps)
+            message[rt] = b64encode(artifact).decode()
+            try:
+                reply = lab.read_observation(driver.invoke(tools[1], message, '-feature'), packaged=True)
+                result = projection(item['entry'], case, reply)
+                status = 'equal' if same(reference, result) else 'different'
+            except Rejected as fault:
+                if fault.reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
+                    raise
+                result = None
+                status = 'execution-error:' + fault.reason
+            outcomes.append(dict(status=status, result=result))
+        results[rt] = outcomes
+    return dict(
+        conversion='generated',
+        hashes=hashes,
+        analysis=report,
+        java=java,
+        responses=responses,
+        variants=results,
+    )
+
+
+def finalize(study, outcomes):
+    if len(outcomes) != len(study['entries']) or set(outcomes) != {
+        item['owner'] for item in study['entries']
+    }:
+        raise Rejected('missing_outcome')
+    totals = {rt: Counter() for rt in batch.RUNTIMES}
+    verified = 0
+    for item in study['entries']:
+        record = outcomes[item['owner']]
+        n = len(item['cases'])
+        tests = record['variants']
+        if tests.keys() != totals.keys():
+            raise Rejected('missing_runtime')
+        equal = record['conversion'] == 'generated'
+        if not n or (equal and len(record['java']) != n):
+            raise Rejected('missing_reference')
+        for rt, cases in tests.items():
+            if len(cases) != n:
+                raise Rejected('missing_outcome')
+            for i, trial in enumerate(cases):
+                if trial['status'] == 'equal' and (
+                    record['conversion'] != 'generated' or not same(record['java'][i], trial['result'])
+                ):
+                    raise Rejected('invalid_success')
+                totals[rt][trial['status']] += 1
+                equal &= trial['status'] == 'equal'
+        verified += int(equal)
+    return dict(classes=len(outcomes), verified=verified, variants=totals)
+
+
+def run(cache, inventory, ledger, edges, comparison, study, digest, destination, level):
+    os.umask(0o077)
+    survey.private_output(cache, destination)
+    coverage.private_input(cache, study)
+    if (
+        not re.fullmatch(r'[a-f0-9]{64}', digest)
+        or batch.read(batch.DATA / 'studies.json').get(level) != digest
+        or study.stat().st_size > 2**20
+    ):
+        raise Rejected('unapproved_study')
+    raw = study.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise Rejected('changed_review')
+    plan = lab.read_observation(raw)
+    records = survey.inspect(cache, inventory, ledger, edges, comparison)['records']
+    proofs = batch.checked_rows(ledger, batch.read(batch.DATA / 'plugins.json')['sha256']['rights.jsonl'])
+    rights = {r['path']: r for r in proofs if r['project'] == 'trunk'}
+    approved = check_scope(plan, records, rights, level)
+    if batch.digest(study) != digest:
+        raise Rejected('changed_review')
+    launch(cache, 'features', destination, study=(study, digest))
+    coverage.private_input(cache, destination, tree=True)
+    outcomes = {}
+    with TemporaryDirectory(dir=cache) as directory:
+        tools = driver.build(Path(directory))
+        for i, item in enumerate(plan['entries']):
+            name = item['owner']
+            item = dict(item, source=approved[name])
+            try:
+                result = compare(
+                    item, cache / 'full/trunk' / item['source']['file'], destination / str(i), tools
+                )
+            except Rejected as fault:
+                if fault.reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
+                    raise
+                result = dict(
+                    conversion='refused',
+                    reason=fault.reason,
+                    position=fault.position,
+                    variants={rt: [dict(status='not-run') for _ in item['cases']] for rt in batch.RUNTIMES},
+                )
+            outcomes[name] = result
+    summary = finalize(plan, outcomes)
+    with (destination / 'results.json').open('x') as out:
+        json.dump(dict(review=digest, results=outcomes, summary=summary), out, sort_keys=True)
+    with (destination / 'dashboard.html').open('x', encoding='utf-8', newline='\n') as out:
+        out.write(dashboard.render(records, plan['entries'], outcomes))
+    if summary['verified'] != summary['classes']:
+        raise Rejected('partial_comparison')
+    return summary
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
+    for name in ('cache', 'inventory', 'ledger', 'edges', 'comparison', 'study', 'destination'):
+        parser.add_argument(name, type=Path)
+    parser.add_argument('--digest', required=True)
+    parser.add_argument('--level', choices=['L1', 'L2'], default='L1')
+    try:
+        print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
+    except Rejected as error:
+        sys.exit(error.reason)
+    except (
+        OSError,
+        ValueError,
+        LookupError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
+        sys.exit('comparison_failed')
