@@ -162,10 +162,10 @@ public final class Analyze extends TreePathScanner<Void, Void> {
             row(nodes, name, file, position(type));
             for (var member : type.getMembers()) {
                 if (!(member instanceof MethodTree method) || method.getReturnType() == null) continue;
-                var flags = method.getModifiers().getFlags();
+                var element = (ExecutableElement)trees.getElement(TreePath.getPath(unit, method));
+                var flags = element.getModifiers();
                 if (flags.contains(Modifier.STATIC)
                         || (!flags.contains(Modifier.PUBLIC) && !flags.contains(Modifier.PROTECTED))) continue;
-                var element = (ExecutableElement)trees.getElement(TreePath.getPath(unit, method));
                 row(edges, name, method.getName().toString(), types.erasure(element.asType()).toString(),
                         position(method), method.getBody() == null ? "abstract" : "body");
             }
@@ -178,7 +178,7 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         var bases = List.of(elements.getTypeElement("jd.plugins.PluginForHost"),
                 elements.getTypeElement("jd.plugins.PluginForDecrypt"));
         try (var file = Files.newBufferedWriter(out.resolve("members.tsv"))) {
-            row(file, "class", "owner", "name", "signature", "contract", "implementation");
+            row(file, "class", "owner", "name", "signature", "contract", "implementation", "origin");
             for (String name : Files.readAllLines(out.resolve("owners.txt"))) {
                 var type = elements.getTypeElement(name);
                 var base = bases.stream().filter(b -> types.isSubtype(types.erasure(type.asType()),
@@ -186,7 +186,8 @@ public final class Analyze extends TreePathScanner<Void, Void> {
                 var contracts = ElementFilter.methodsIn(base.getEnclosedElements());
                 for (var method : ElementFilter.methodsIn(elements.getAllMembers(type))) {
                     var flags = method.getModifiers();
-                    String owner = method.getEnclosingElement().toString();
+                    var declaring = (TypeElement)method.getEnclosingElement();
+                    String owner = declaring.getQualifiedName().toString();
                     if (flags.contains(Modifier.STATIC) || owner.equals("java.lang.Object")
                             || (!flags.contains(Modifier.PUBLIC) && !flags.contains(Modifier.PROTECTED))) continue;
                     String contract = "";
@@ -198,7 +199,8 @@ public final class Analyze extends TreePathScanner<Void, Void> {
                         }
                     }
                     row(file, name, owner, method.getSimpleName().toString(), types.erasure(method.asType()).toString(),
-                            contract, flags.contains(Modifier.ABSTRACT) ? "abstract" : "body");
+                            contract, flags.contains(Modifier.ABSTRACT) ? "abstract" : "body",
+                            declaring.getKind().isInterface() ? "interface" : "class");
                 }
             }
         }

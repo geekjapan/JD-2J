@@ -39,12 +39,15 @@ public abstract class PluginForDecrypt extends Plugin {
     public java.util.ArrayList<String> decryptIt(jd.controlling.linkcrawler.CrawledLink c) { return null; }
 }
 """)
+        (dest / 'External.java').write_text(
+            'package jd.plugins; public interface External { default int other() {return 5;} }'
+        )
         cls.crawler = 'jd.plugins.decrypter.Both'
         cls.crawler_source = dest / 'decrypter/Both.java'
         cls.crawler_source.write_text("""
 package jd.plugins.decrypter;
 class Narrow extends java.util.ArrayList<String> { private static final long serialVersionUID = 1L; }
-public class Both extends jd.plugins.PluginForDecrypt {
+public class Both extends jd.plugins.PluginForDecrypt implements Defaulted, jd.plugins.External {
     public java.util.ArrayList<String> decryptIt(jd.plugins.CryptedLink a, jd.controlling.ProgressController b) {
         boolean matched = "abc".matches("ab.*");
         return null;
@@ -53,6 +56,7 @@ public class Both extends jd.plugins.PluginForDecrypt {
         while (true) {}
     }
 }
+interface Defaulted { default int declared() { return 3; } }
 """)
         (cls.folder / 'owners.txt').write_bytes((cls.crawler + '\njd.plugins.hoster.Own\n').encode())
         (dest / 'Account.java').write_text('package jd.plugins; public class Account {}')
@@ -284,7 +288,14 @@ public class Own extends Parent {
         }
         index = entries.resolve(records, self.classes)
         first, second = index[owner]['entries']
-        self.assertEqual([m['entry'] for m in index[owner]['other_methods']], ['common'])
+        others = {m['entry']: m for m in index[owner]['other_methods']}
+        self.assertEqual(
+            {name: m['status'] for name, m in others.items()},
+            {'common': 'not_selected', 'declared': 'interface', 'other': 'interface_not_indexed'},
+        )
+        self.assertIsNone(others['other']['position'])
+        self.assertEqual(others['declared']['owner'], 'jd.plugins.decrypter.Defaulted')
+        self.assertTrue(others['declared']['position'])
         self.assertEqual([m['owner'] for m in (first, second)], [owner, owner])
         self.assertTrue(second['signature'].endswith('jd.plugins.decrypter.Narrow'))
         self.assertTrue(second['contract'].endswith('java.util.ArrayList'))

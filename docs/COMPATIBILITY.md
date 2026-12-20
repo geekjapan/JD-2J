@@ -89,7 +89,7 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 
 ## L1 の入口を調べる
 
-固定した `EDGES` の継承関係と [型付き宣言](../tools/m0/lab/Analyze.java) を照合する。104候補の各クラスから利用できる public・protected のインスタンスメソッドを `javac` の `getAllMembers` で列挙する。コンストラクター、静的メソッド、非公開の補助処理、`java.lang.Object` 自体の宣言は対象外。共通の `Plugin` も含め、継承先ごとに実装元、型、宣言位置と試験範囲を記録する。
+固定した `EDGES` の継承関係と [型付き宣言](../tools/m0/lab/Analyze.java) を照合する。104候補の各クラスから利用できる public・protected のインスタンスメソッドを `javac` の `getAllMembers` で列挙する。コンストラクター、静的メソッド、非公開の補助処理、`java.lang.Object` 自体の宣言は対象外。共通の `Plugin` も含め、継承先ごとに実装元、型、宣言位置と試験範囲を記録する。インターフェース由来のメソッドも列挙し、ソース収集範囲外なら `interface_not_indexed` としてファイルと位置を未確認のまま残す。
 
 このうち転送とリンク展開を担う基本クラスの5契約を一括変換の調査対象にする。Hoster はメタデータ、無料転送、アカウント転送、Crawler は入力型の異なる2つの `decryptIt`。[互換ブリッジ](../tools/m0/lab/Bridge.java) が使う URL 正規化や Browser 作成など、準備・補助・設定等の処理も `other_methods` に含む。今回の変換専用審査からは除外し、既存の比較対象は `tested_signatures` に分ける。これら5契約の生成だけで一連の処理を実行できるとは判定しない。
 

@@ -62,10 +62,22 @@ def declarations(folder):
         owner, source = row['class'], row['owner']
         group = classes[owner]['members']
         key = source, row['name'], row['signature']
-        method = classes[source]['methods'].get(key[1:])
+        if row['origin'] not in ('class', 'interface') or row['implementation'] not in ('abstract', 'body'):
+            raise Rejected('invalid_member')
+        if source not in classes and row['origin'] == 'interface':
+            method = dict(
+                owner=source,
+                entry=key[1],
+                signature=key[2],
+                file=None,
+                position=None,
+                implementation=row['implementation'],
+            )
+        else:
+            method = classes[source]['methods'].get(key[1:])
         if key in group or not method or method['implementation'] != row['implementation']:
             raise Rejected('invalid_member')
-        group[key] = dict(method, contract=row['contract'])
+        group[key] = dict(method, contract=row['contract'], origin=row['origin'])
     return classes
 
 
@@ -90,6 +102,10 @@ def resolve(records, classes):
             raise Rejected('incomplete_declarations')
         for method in group['members'].values():
             source = method['owner']
+            if method['origin'] == 'interface':
+                reason = 'interface' if method['file'] else 'interface_not_indexed'
+                other.append(dict(method, status='rights_hold' if held else reason))
+                continue
             if source not in chain and source != 'jd.plugins.Plugin':
                 raise Rejected('unexpected_parent')
             slot = method['entry'], method['contract']
@@ -228,7 +244,9 @@ def summarize(index, previous, results):
     for owner, record in index.items():
         for method in record['other_methods'] + record['entries']:
             source = method['owner']
-            if source == owner:
+            if method['origin'] == 'interface':
+                members['interface'] += 1
+            elif source == owner:
                 members['own'] += 1
             elif source in survey.BASES or source == 'jd.plugins.Plugin':
                 members['framework'] += 1
