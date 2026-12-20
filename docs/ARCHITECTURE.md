@@ -45,5 +45,7 @@ M0 は入力照合、台帳、解析、限定した IR と比較までを検証�
 | [0008](adr/0008-console.md) | [操作画面](CONSOLE.md) と転送プロセスの分離、接続承認 | GUI のメモリ削減、外部接続の扱い |
 | [0009](adr/0009-signed-updates.md) | [上流の変更追跡・署名付き更新](UPDATES.md) と復旧 | 配布権利の確定、公開先と鍵の運用 |
 | [0010](adr/0010-native-inspection.md) | [検査専用 IR 1.2](NATIVE.md)、選定機能の検証 | 他の機能の比較、未測定の Java 依存の確認 |
+| [0011](adr/0011-feature-observations.md) | 型付きの[メソッド比較](COMPATIBILITY.md#study) と非公開 IR 1.3 | 比較入力の追加審査 |
+| [0012](adr/0012-title-observations.md) | [タイトル処理](COMPILER.md) の文字と例外の意味を保つ比較 | 親クラスと未対応の式の調査 |
 
 [脅威モデル](THREAT_MODEL.md)、[技術評価](verification/M0-STACK.md)、[実装順と停止条件](ROADMAP.md)を併用する。判断を変更する場合は新しい ADR から旧記録を参照し、旧記録に置換先を追記する。

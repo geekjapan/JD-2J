@@ -104,6 +104,8 @@ var observationOps = map[string]signature{
 }
 
 var featureOps = map[string]signature{
+	"java.trim":        {"string", []string{"string"}, ""},
+	"observe.npe":      {"void", nil, ""},
 	"capture":          {"optional", []string{"string", "string", "i32"}, ""},
 	"find":             {"bool", []string{"string", "string"}, ""},
 	"observe.text":     {"void", []string{"string"}, ""},

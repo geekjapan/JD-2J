@@ -140,3 +140,31 @@ func TestFeatureSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestFeatureJavaTrim(t *testing.T) {
+	for raw, want := range map[string]string{
+		"\x00\t a  b\r\n\x1f": "a  b",
+		"\u00a0x\u00a0":       "\u00a0x\u00a0",
+		" \u3000文\u3000 ":     "\u3000文\u3000",
+		"   ":                 "",
+	} {
+		p := input(node("observe.text", "void", node("java.trim", "string", literal(raw))), node("return", "void"))
+		if err := p.Validate(); err == nil {
+			t.Fatal("trim escaped the feature loader")
+		}
+		p.Schema = ir.FeatureVersion
+		src, err := p.Canonical()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plugin, err := dsl.LoadFeature(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := api.Request{API: api.Version, URL: base + "/item/a", Method: api.FetchMetadata}
+		out, err := broker.Inspect(t.Context(), plugin, req, observation.Input{}, broker.Replay{Clock: 1})
+		if err != nil || out.Scalar == nil || *out.Scalar != (observation.Scalar{Kind: "text", Value: want}) || len(out.Requests) != 0 || out.Result.Plan != nil {
+			t.Fatalf("trim(%q): %v %v", raw, out.Scalar, err)
+		}
+	}
+}

@@ -19,7 +19,7 @@ def reference(item, case):
         '-' if arg is None else b64encode(arg.encode()).decode()
         for arg in case['args'] + [None] * (3 - len(case['args']))
     )
-    fields.append('registered' if item['registered'] else '')
+    fields.append(b64encode(item['registered'][0].encode()).decode() if item['registered'] else '')
     if any(set(v) & set('\t\n\r') for v in fields):
         raise ValueError('invalid frame')
     steps = [dict(path='/page', **case['page'])] if case['page'] else []

@@ -60,6 +60,7 @@ public final class Translate {
         if (features) {
             String name = switch (signature) {
                 case "java.lang.String.matches(java.lang.String)boolean" -> "matches";
+                case "java.lang.String.trim()java.lang.String" -> "trim";
                 case "jd.plugins.DownloadLink.getPluginPatternMatcher()java.lang.String" -> "matcher";
                 case "jd.plugins.PluginForHost.getSupportedLinks()java.util.regex.Pattern",
                         "jd.plugins.PluginForDecrypt.getSupportedLinks()java.util.regex.Pattern" -> "registered";

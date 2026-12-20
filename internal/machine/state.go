@@ -153,6 +153,8 @@ func (e *State) Apply(n ir.Node, a [3]Value) (Value, error) {
 			return zero, api.Limit
 		}
 		s = x + y
+	case "java.trim":
+		s = strings.TrimFunc(x, func(r rune) bool { return r <= 0x20 })
 	case "replace":
 		if int64(len(x))+int64(strings.Count(x, y))*int64(len(z)-len(y)) > int64(e.memory.Left()) {
 			return zero, api.Limit

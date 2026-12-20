@@ -10,7 +10,7 @@ CALLS = {
     1: {'normalize', 'setFilename', 'setSize', 'redirects', 'get', 'add', 'link'},
     2: {'replace', 'string', 'long'},
 }
-FEATURE_CALLS = {0: {'matcher', 'registered'}, 1: {'matches', 'capture', 'containsHTML'}}
+FEATURE_CALLS = {0: {'matcher', 'registered', 'trim'}, 1: {'matches', 'capture', 'containsHTML'}}
 ARITY = {
     'IF': 3,
     'RETURN': 1,

@@ -34,15 +34,20 @@ public final class FeatureProbe {
 
     private static Map<String, Object> observe(String[] fields, int port) throws Exception {
         String owner = fields[0], method = fields[1], url = fields[2];
+        String registered = new String(Base64.getDecoder().decode(fields[6]), StandardCharsets.UTF_8);
         var loader = PluginClassLoader.getInstance().getChild();
         loader.setCreateDummyLibs(false);
         Plugin plugin;
         if (owner.startsWith("jd.plugins.hoster.")) {
             plugin = HostPluginController.getInstance().list().stream()
-                    .filter(p -> owner.equals(p.getClassName())).findFirst().orElseThrow().newInstance(loader, false);
+                    .filter(p -> owner.equals(p.getClassName()))
+                    .filter(p -> registered.isEmpty() || registered.equals(p.getPatternSource()))
+                    .findFirst().orElseThrow().newInstance(loader, false);
         } else {
             plugin = CrawlerPluginController.getInstance().list().stream()
-                    .filter(p -> owner.equals(p.getClassName())).findFirst().orElseThrow().newInstance(loader, false);
+                    .filter(p -> owner.equals(p.getClassName()))
+                    .filter(p -> registered.isEmpty() || registered.equals(p.getPatternSource()))
+                    .findFirst().orElseThrow().newInstance(loader, false);
         }
         if (!owner.equals(plugin.getClass().getName())) throw new IllegalStateException("loader mismatch");
         var browser = new Browser();
@@ -67,8 +72,19 @@ public final class FeatureProbe {
                     return record;
                 }
             }
-            case "getFileTitle" -> value = call(plugin, method, new Class<?>[]{CryptedLink.class, Browser.class},
-                    new CryptedLink(url), browser);
+            case "getFileTitle" -> {
+                try {
+                    value = call(plugin, method, new Class<?>[]{CryptedLink.class, Browser.class},
+                            new CryptedLink(url), browser);
+                } catch (InvocationTargetException failure) {
+                    if (!(failure.getCause() instanceof NullPointerException missing)) throw failure;
+                    var trace = missing.getStackTrace();
+                    if (trace.length == 0 || !trace[0].getClassName().equals(owner)
+                            || !trace[0].getMethodName().equals(method)) throw failure;
+                    record.put("scalar", Map.of("kind", "null-receiver", "value", ""));
+                    value = null;
+                }
+            }
             case "getURLTitle" -> value = call(plugin, method, new Class<?>[]{String.class}, fields[3]);
             case "generateContentURL" -> value = call(plugin, method,
                     new Class<?>[]{String.class, String.class, String.class}, fields[3], fields[4], fields[5]);
@@ -85,9 +101,9 @@ public final class FeatureProbe {
             default -> throw new IllegalArgumentException("unreviewed method");
         }
         if (value != null && !(value instanceof String || value instanceof Boolean)) throw new IllegalStateException();
-        record.put("scalar", Map.of("kind", value == null ? "null" : value instanceof Boolean ? "bool" : "text",
+        record.putIfAbsent("scalar", Map.of("kind", value == null ? "null" : value instanceof Boolean ? "bool" : "text",
                 "value", value == null ? "" : value.toString()));
-        if (fields[6].equals("registered")) {
+        if (!registered.isEmpty()) {
             Pattern p = plugin instanceof PluginForHost host ? host.getSupportedLinks()
                     : ((PluginForDecrypt) plugin).getSupportedLinks();
             record.put("registered", new Object[]{p.pattern(), p.flags()});
