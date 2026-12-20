@@ -39,10 +39,11 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]by
 	for i, s := range samples {
 		res := s.Response
 		if s.Request == nil || s.Request.URL == nil || s.Request.URL.String() != fixtures[i].URL ||
-			res != nil && res.Request != nil && (res.Request.URL == nil || res.Request.URL.String() != fixtures[i].URL || res.Request.Method != s.Request.Method) {
+			res == nil || res.Request == nil || res.Request.URL == nil || res.Request.URL.String() != fixtures[i].URL ||
+			res.Request.Method != s.Request.Method || !headers(res.Request.Header, "User-Agent", "Accept-Encoding") {
 			return nil, api.Denied
 		}
-		if !validFixture(fixtures[i]) || s.Err != nil || res == nil || res.Body == nil || res.ContentLength != int64(len(fixtures[i].Body)) ||
+		if !validFixture(fixtures[i]) || s.Err != nil || res.Body == nil || res.ContentLength != int64(len(fixtures[i].Body)) ||
 			res.StatusCode != fixtures[i].Code || !headers(res.Header, "Content-Length", "Date", "Content-Type") ||
 			res.Header.Get("Content-Length") != "" && res.Header.Get("Content-Length") != strconv.Itoa(len(fixtures[i].Body)) {
 			return nil, api.Denied
@@ -93,7 +94,13 @@ func OpenSynthetic(raw []byte, fixtures []Exchange) (Replay, error) {
 		return Replay{}, api.Invalid
 	}
 	aliases := map[string]string{}
+	var origin string
 	for i, expected := range fixtures {
+		u, err := network.Parse(expected.URL)
+		if err != nil || u.Scheme != "https" || !net.ParseIP(u.Hostname()).IsLoopback() || i > 0 && network.Origin(u) != origin {
+			return Replay{}, api.Denied
+		}
+		origin = network.Origin(u)
 		expected.URL = replace(aliases, expected.URL, fixtureOrigin+"/item/")
 		s := &replay.Steps[i]
 		s.Body = expected.Body

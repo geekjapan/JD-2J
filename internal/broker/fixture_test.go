@@ -101,7 +101,7 @@ func TestSyntheticRejection(t *testing.T) {
 		if x.header != "" {
 			req.Header.Set(x.header, marker)
 		}
-		resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(x.body)), ContentLength: int64(x.size)}
+		resp := &http.Response{Request: req, StatusCode: 200, Body: io.NopCloser(strings.NewReader(x.body)), ContentLength: int64(x.size)}
 		if raw, err := RecordSynthetic(x.origin, []Sample{{Request: req, Response: resp}}, []Exchange{{URL: x.origin + "/test", Code: 200, Body: x.want}}); raw != nil || err == nil {
 			t.Fatal("accepted unsafe fixture")
 		}
@@ -114,7 +114,7 @@ func TestSyntheticSequence(t *testing.T) {
 	var expected []Exchange
 	for i, status := range []int{200, 404, 200} {
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/"+strconv.Itoa(i/2), nil)
-		res := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
+		res := &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
 		samples = append(samples, Sample{Request: req, Response: res})
 		expected = append(expected, Exchange{URL: origin + "/" + strconv.Itoa(i/2), Code: status, Body: "same"})
 	}
@@ -165,7 +165,7 @@ func TestSyntheticLiveOrder(t *testing.T) {
 		var samples []Sample
 		for _, path := range paths {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+path, nil)
-			res := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
+			res := &http.Response{Request: req, StatusCode: 200, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
 			samples = append(samples, Sample{Request: req, Response: res})
 		}
 		raw, err := RecordSynthetic(origin, samples, expected)
@@ -187,6 +187,35 @@ func TestSyntheticLiveOrder(t *testing.T) {
 			if _, err := OpenSynthetic(raw, sequence); err != api.Denied {
 				t.Fatal("unexpected replay identity", err)
 			}
+		}
+	}
+}
+
+func TestSyntheticProvenance(t *testing.T) {
+	const origin = "https://127.0.0.1"
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/one", nil)
+	wrong, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/two", nil)
+	fixture := Exchange{URL: origin + "/one", Code: 200, Body: "same"}
+	for _, attached := range []*http.Request{nil, wrong} {
+		res := &http.Response{Request: attached, StatusCode: 200, ContentLength: 4, Body: io.NopCloser(strings.NewReader("same"))}
+		if _, err := RecordSynthetic(origin, []Sample{{Request: req, Response: res}}, []Exchange{fixture}); err != api.Denied {
+			t.Fatal("detached response", err)
+		}
+	}
+	for _, dest := range []string{"http://127.0.0.1/two", "https://127.0.0.1:8000/two", "https://external.invalid/two"} {
+		second := fixture
+		second.URL = dest
+		steps := []Exchange{{URL: fixtureOrigin + "/item/1", Code: 200}, {URL: fixtureOrigin + "/item/2", Code: 200}}
+		capture, err := json.Marshal(recording{"jd2j-replay/1", Replay{Clock: fixtureEpoch, Steps: steps}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := json.Marshal(fixtureRecording{"jd2j-fixtures/1", capture, []string{fixtureDigest(0, fixture), fixtureDigest(1, second)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenSynthetic(encoded, []Exchange{fixture, second}); err != api.Denied {
+			t.Fatal("invalid replay origin", err)
 		}
 	}
 }

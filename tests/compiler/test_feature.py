@@ -153,6 +153,31 @@ class Feature(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaisesRegex(Rejected, 'semantic_mismatch at 3:8'):
                 translator.regex(['STRING_LITERAL', '3:8'], pattern, 34)
 
+    def test_internal_subject(self):
+        path = self.root / 'Signals.java'
+        path.write_bytes(
+            self.file.read_bytes().replace(
+                b'if (value.matches("doc-[0-9]{2}"))',
+                'String local = "K"; if (local.matches("(?i)k"))'.encode(),
+            )
+        )
+        tree = subprocess.check_output(
+            [*self.java, 'Translate', path, self.root, 'r1', 'fixture.Signals', 'getURLTitle'],
+            timeout=30,
+        )
+        source = path.read_bytes()
+        with self.assertRaisesRegex(Rejected, 'semantic_mismatch at 6:'):
+            feature.translate(
+                tree,
+                source,
+                dict(self.source, sha256=sha256(source).hexdigest()),
+                ['https://fixture.invalid'],
+                'demo',
+                'getURLTitle',
+                'hoster',
+                [('(?i)k', 0)],
+            )
+
     def test_unsupported_java_regex(self):
         path = self.root / 'Signals.java'
         path.write_bytes(self.file.read_bytes().replace(b'doc-[0-9]{2}', b'doc-[0-9]++'))

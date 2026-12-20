@@ -8,13 +8,24 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 
 import guard
 import replay
 
 
-def reference(item, case, server):
+class FixtureServer(HTTPServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(5)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        self.events.append('handler failure')
+
+
+def reference(item, case):
     fields = [item['owner'], item['entry'], case['url']]
     fields.extend(
         '-' if arg is None else b64encode(arg.encode()).decode()
@@ -24,8 +35,15 @@ def reference(item, case, server):
     if any(set(v) & set('\t\n\r') for v in fields):
         raise ValueError('invalid frame')
     steps = [dict(path='/page', **case['page'])] if case['page'] else []
-    server.case, server.events, server.responses = dict(job='feature', steps=steps), [], []
-    record = replay.sidecar('\t'.join(fields), server.server_port, feature=True)
+    with FixtureServer(('127.0.0.1', 0), replay.Replay) as server:
+        server.case, server.events, server.responses = dict(job='feature', steps=steps), [], []
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            record = replay.sidecar('\t'.join(fields), server.server_port, feature=True)
+        finally:
+            server.shutdown()
+            thread.join()
     if server.events != [['GET', '/page', False] for _ in steps]:
         raise ValueError('unexpected request')
     if record.pop('registered', None) != item['registered']:
@@ -89,22 +107,20 @@ def main():
     if sha256(raw).hexdigest() != os.environ['REVIEW']:
         raise ValueError('changed review')
     doc = replay.read_record(raw)
-    with HTTPServer(('127.0.0.1', 0), replay.Replay) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            for i, item in enumerate(doc['entries']):
-                folder = Path('/out', str(i))
-                folder.mkdir()
-                build(item, folder)
-                for j, case in enumerate(item['cases']):
-                    observed = reference(item, case, server)
-                    observed['receipt'] = receipt(item, case, observed)
-                    (folder / f'{j}.json').write_text(json.dumps(observed, sort_keys=True))
-        finally:
-            server.shutdown()
-            thread.join()
+    for i, item in enumerate(doc['entries']):
+        folder = Path('/out', str(i))
+        folder.mkdir()
+        build(item, folder)
+        for j, case in enumerate(item['cases']):
+            observed = reference(item, case)
+            observed['receipt'] = receipt(item, case, observed)
+            (folder / f'{j}.json').write_text(json.dumps(observed, sort_keys=True))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except subprocess.TimeoutExpired:
+        sys.exit('lab timeout')
+    except Exception:
+        sys.exit('lab failure')

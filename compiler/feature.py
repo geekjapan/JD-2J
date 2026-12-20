@@ -84,6 +84,8 @@ class Feature(Lower):
 
     def expr(self, src, env):
         kind, _, typ, *a = src
+        if kind == 'STRING_LITERAL' and self.patterns:
+            require(a[0].isascii() and a[0].isprintable(), src)
         if kind == 'IDENTIFIER':
             role = env.get(a[0], Bound('')).role
             if role in ('arg0', 'arg1', 'arg2'):

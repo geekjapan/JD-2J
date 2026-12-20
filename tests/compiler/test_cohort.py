@@ -4,7 +4,7 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from http.server import HTTPServer
 import socket
-from threading import Thread
+from threading import Event, Thread
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -290,6 +290,38 @@ class Cohort(unittest.TestCase):
                     if edit in ('request', 'response', 'hash'):
                         self.assertEqual(cohort.batch.read(root / 'invalid-reference.json')['case'], 1)
                 self.assertFalse(list(root.glob('module.*')))
+
+    def test_reference_waits_for_handler(self):
+        stopping = Event()
+
+        class Server(features.FixtureServer):
+            def shutdown(self):
+                stopping.set()
+                super().shutdown()
+
+        class Handler(features.replay.Replay):
+            def do_GET(self):
+                self.server.events.append(['GET', '/page', False])
+                self.send_response_only(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                if stopping.wait(3):
+                    self.server.responses.append(dict(code=200))
+
+        def invoke(_, port, feature):
+            with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
+                sock.sendall(f'GET /page HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n'.encode())
+                self.assertIn(b'200', sock.recv(1024))
+            return {}
+
+        item = sample()[0]['entries'][7]
+        with (
+            patch.object(features, 'FixtureServer', Server),
+            patch.object(features.replay, 'Replay', Handler),
+            patch.object(features.replay, 'sidecar', invoke),
+        ):
+            observed = features.reference(item, item['cases'][0])
+        self.assertEqual(observed['responses'], [dict(code=200)])
 
     def test_bridge_evidence(self):
         replay = features.replay
