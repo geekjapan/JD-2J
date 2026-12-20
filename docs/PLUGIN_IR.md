@@ -43,3 +43,7 @@
 [スキーマ](../schemas/plugin-ir/1.2.json) は依存なしの単一操作を定義する。Hoster は `fetch_metadata` か `check_availability`、Crawler は `crawl_links` に限定する。スキーマは形を定め、[検証器](../pkg/pluginir/program.go) が種別、操作と権限の組合せ、命令の型と資源枠を確認する。API と Manifest は1.0を維持する。
 
 1.0 の命令から転送・待機を除き、セッション付きの追従、正規化結果と状態の返却を加える。`metadata` はメタデータ取得だけ、`links` はリンク抽出だけに付与できる。1.1 の私有状態、候補 URL を設定する観測命令、外部プラグインのロードには対応しない。[検査用の生成元](../internal/inspect/inspect.go) はプログラム内で組み立てるため位置を1行1列に固定し、生成元ファイル全体のハッシュを記録する。
+
+## 1.3　非公開のメソッド比較
+
+[ADR 0011](adr/0011-feature-observations.md) に従い [スキーマ 1.3](../schemas/plugin-ir/1.3.json) と専用の `LoadFeature` を追加する。1.1 の観測命令を引き継ぎ、型付きの単一の戻り値を [DSL の追加命令](DSL_SPEC.md#feature) で記録できる。権限は 1.1 の部分集合に限定し、1.0、1.1、1.2 のローダーはすべて 1.3 を拒否する。`cmd/compat -feature` がメモリ上で応答を再生し、DSL と WASM の出力を同じ形式で返す。通常の更新・転送では実行しない。

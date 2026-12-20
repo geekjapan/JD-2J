@@ -19,6 +19,7 @@ type Exchange struct {
 	Cookie      string `json:"cookie"`
 	SetCookie   string `json:"set_cookie"`
 	Code        int    `json:"code"`
+	Body        string `json:"body,omitempty"`
 	Location    string `json:"location"`
 	HeaderBytes int    `json:"header_bytes,omitempty"`
 	WaitMS      int64  `json:"wait_ms,omitempty"`
@@ -160,7 +161,7 @@ func (h *playback) RoundTrip(req *http.Request) (*http.Response, error) {
 	if extra := step.HeaderBytes - headerBytes(header); extra > 0 {
 		h.memory.Charge(extra)
 	}
-	return &http.Response{StatusCode: step.Code, Header: header, Body: io.NopCloser(strings.NewReader(""))}, nil
+	return &http.Response{StatusCode: step.Code, Header: header, Body: io.NopCloser(strings.NewReader(step.Body)), ContentLength: int64(len(step.Body))}, nil
 }
 
 // Inspect grants only an isolated replay. Its transport has no network fallback.

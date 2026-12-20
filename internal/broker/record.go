@@ -58,7 +58,7 @@ func (r Replay) valid() bool {
 		return false
 	}
 	for _, s := range r.Steps {
-		if s.WaitMS < 0 || s.WaitMS > 60000 || s.HeaderBytes < 0 || s.HeaderBytes > 5*(8192+20) {
+		if len(s.Body) > 65536 || s.Body != "" && s.Failure != "" || s.WaitMS < 0 || s.WaitMS > 60000 || s.HeaderBytes < 0 || s.HeaderBytes > 5*(8192+20) {
 			return false
 		}
 		switch s.Failure {
@@ -99,6 +99,13 @@ func headers(h http.Header, allowed ...string) bool {
 	return true
 }
 
+func captureRequest(req *http.Request, origin string) bool {
+	return req != nil && req.Context().Err() == nil && req.URL != nil && req.URL.Opaque == "" &&
+		network.Origin(req.URL) == origin && req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody) &&
+		req.ContentLength == 0 && len(req.Trailer) == 0 && len(req.TransferEncoding) == 0 &&
+		(req.Host == "" || req.Host == req.URL.Host) && headers(req.Header, "Cookie", "User-Agent", "Accept-Encoding")
+}
+
 // Record accepts a single HTTPS origin explicitly approved by the operator.
 // Only the returned bytes can be persisted. Values are replaced before encoding.
 func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
@@ -118,9 +125,7 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 	var session string
 	for i, sample := range samples {
 		req, res := sample.Request, sample.Response
-		if req == nil || req.Context().Err() != nil || req.URL == nil || req.URL.Opaque != "" || network.Origin(req.URL) != approvedOrigin || req.Method != http.MethodGet || req.Body != nil && req.Body != http.NoBody ||
-			req.ContentLength != 0 || len(req.Trailer) != 0 || len(req.TransferEncoding) != 0 ||
-			req.Host != "" && req.Host != req.URL.Host || !headers(req.Header, "Cookie", "User-Agent", "Accept-Encoding") {
+		if !captureRequest(req, approvedOrigin) {
 			return nil, api.Denied
 		}
 		step := Exchange{URL: address(req.URL.String()), WaitMS: sample.WaitMS}
@@ -206,7 +211,7 @@ func OpenRecording(data []byte) (Replay, error) {
 	paths, cookies := map[string]string{}, map[string]string{}
 	var session string
 	for _, step := range doc.Replay.Steps {
-		if step.HeaderBytes < headerBytes(step.header()) ||
+		if step.Body != "" || step.HeaderBytes < headerBytes(step.header()) ||
 			step.URL != replace(paths, step.URL, fixtureOrigin+"/item/") ||
 			step.Location != "" && step.Location != replace(paths, step.Location, fixtureOrigin+"/item/") ||
 			step.Cookie != "" && step.Cookie != session {

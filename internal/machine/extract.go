@@ -67,17 +67,9 @@ func extract(op, src, key, attr string) (string, error) {
 		}
 		return *result, nil
 	case "regex":
-		tree, err := syntax.Parse(key, syntax.Perl)
+		re, err := boundedPattern(src, key)
 		if err != nil {
-			return "", api.Invalid
-		}
-		machine, err := syntax.Compile(tree.Simplify())
-		if err != nil || len(machine.Inst) > 4096 || len(machine.Inst) > 32<<20/(len(src)+1) {
-			return "", api.Limit
-		}
-		re, err := regexp.Compile(key)
-		if err != nil {
-			return "", api.Invalid
+			return "", err
 		}
 		indexes := re.FindStringSubmatchIndex(src)
 		if len(indexes) == 4 && indexes[2] >= 0 {
@@ -85,4 +77,23 @@ func extract(op, src, key, attr string) (string, error) {
 		}
 	}
 	return "", api.Invalid
+}
+
+func boundedPattern(src, key string) (*regexp.Regexp, error) {
+	if len(src) > 1<<20 || len(key) > 1024 {
+		return nil, api.Limit
+	}
+	tree, err := syntax.Parse(key, syntax.Perl)
+	if err != nil {
+		return nil, api.Invalid
+	}
+	machine, err := syntax.Compile(tree.Simplify())
+	if err != nil || len(machine.Inst) > 4096 || len(machine.Inst) > 32<<20/(len(src)+1) {
+		return nil, api.Limit
+	}
+	re, err := regexp.Compile(key)
+	if err != nil {
+		return nil, api.Invalid
+	}
+	return re, nil
 }

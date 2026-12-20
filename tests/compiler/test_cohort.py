@@ -1,0 +1,441 @@
+from copy import deepcopy
+import json
+from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
+from http.server import HTTPServer
+import socket
+from threading import Event, Thread
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from compiler import cohort, dashboard, feature
+from compiler.lower import Rejected
+from tools.m0.lab import features
+
+
+def sample():
+    entries, records, proofs = [], {}, {}
+    names = ['getURLTitle'] * 5 + ['decryptIt', 'getFileTitle', 'isOffline', 'isSelfhosted', 'getFileTitle']
+    for n, entry in enumerate(names):
+        host = n < 5
+        owner = 'jd.plugins.' + ('hoster' if host else 'decrypter') + '.Sample' + str(n)
+        path = 'src/' + owner.replace('.', '/') + '.java'
+        digest = f'{n:064x}'
+        proofs[path] = dict(
+            sha256=digest,
+            revision=54386,
+            review=dict(translation='HOLD'),
+            redistribution='HOLD',
+            markers=['GPL-3.0-or-later'],
+            claims=['synthetic test'],
+        )
+        records[owner] = dict(
+            rank=n + 1,
+            kind='HostPlugin' if host else 'DecrypterPlugin',
+            level='L1',
+            rights=dict(decision='needs-method-review'),
+            source=dict(sha256=digest),
+            scope=None,
+            api_surface=[],
+            parent_calls=[],
+            domains=['fixture.invalid'],
+        )
+        cases = [
+            dict(
+                url='https://fixture.invalid/page'
+                if entry in feature.PAGE
+                else f'https://fixture.invalid/t{j}',
+                page=dict(body='<p>test</p>', code=j) if entry in feature.PAGE else None,
+                args=['title'] if host else [],
+            )
+            for j in (200, 404)
+        ]
+        entries.append(
+            dict(
+                owner=owner,
+                kind='hoster' if host else 'crawler',
+                entry=entry,
+                cases=cases,
+                sha256=digest,
+                approval='local-only',
+                origins=['https://fixture.invalid'],
+                patterns=[],
+                registered=None,
+            )
+        )
+    study = dict(
+        schema='comparison/1',
+        purpose='isolated-methods',
+        revision=54386,
+        redistribution='HOLD',
+        entries=entries,
+    )
+    return study, records, proofs
+
+
+class Cohort(unittest.TestCase):
+    def test_scope(self):
+        self.assertEqual(len(cohort.check_scope(*sample(), 'L1')), 10)
+        for edit in (
+            'missing',
+            'duplicate',
+            'mismatch',
+            'reuse',
+            'scope',
+            'hold',
+            'url',
+            'approval',
+            'rights',
+            'body',
+        ):
+            plan, records, rights = sample()
+            rows = plan['entries']
+            first = rows[0]
+            if edit == 'missing':
+                rows.pop()
+            if edit == 'duplicate':
+                rows[1] = first
+            if edit == 'mismatch':
+                first['sha256'] = 'f' * 64
+            if edit == 'hold':
+                records[first['owner']]['rights']['decision'] = 'rights-hold'
+            if edit == 'reuse':
+                first['cases'][1] = first['cases'][0]
+            if edit == 'scope':
+                records[first['owner']]['scope'] = {'methods': ['prior']}
+            if edit == 'url':
+                first['cases'][0]['url'] = 'https://fixture.invalid/data?key=secret'
+            if edit == 'approval':
+                first['approval'] = 'pending'
+            if edit == 'rights':
+                next(iter(rights.values()))['markers'] = []
+            if edit == 'body':
+                rows[-2]['cases'][0]['page']['body'] = 'x' * 65537
+            with self.subTest(edit=edit), self.assertRaises(Rejected):
+                cohort.check_scope(plan, records, rights, 'L1')
+
+    def test_pin_before_execution(self):
+        with TemporaryDirectory() as tmp, patch('compiler.cohort.launch') as launch:
+            root = Path(tmp).resolve()
+            path = root / 'study'
+            path.write_text('{}')
+            with (
+                patch('compiler.cohort.survey.private_output'),
+                patch('compiler.cohort.coverage.private_input'),
+            ):
+                for key in [
+                    cohort.batch.digest(path),
+                    cohort.batch.read(cohort.batch.DATA / 'studies.json')['L1'],
+                ]:
+                    with self.assertRaisesRegex(Rejected, 'unapproved_study|changed_review'):
+                        cohort.run(root, root, root, root, root, path, key, root / 'new', 'L1')
+            launch.assert_not_called()
+
+    def test_response_binding(self):
+        case = dict(url='https://fixture.invalid/page', page=dict(code=404, body='absent'))
+        saved = dict(code=404, sha256=cohort.sha256(b'absent').hexdigest())
+        self.assertEqual(cohort.restore(case, [saved]), [dict(url=case['url'], **case['page'])])
+        for responses in ([], [saved, saved], [dict(saved, code=200)], [dict(saved, sha256='f' * 64)]):
+            self.assertRaises(Rejected, cohort.restore, case, responses)
+        self.assertRaises(Rejected, cohort.restore, dict(page=None), [saved])
+
+    def test_reference_types(self):
+        self.assertFalse(
+            cohort.valid_reference(
+                'requestFileInformation',
+                dict(
+                    requests=[],
+                    available=True,
+                    exclusive=False,
+                    follow=1,
+                ),
+            )
+        )
+        for entry in ('isOffline', 'decryptIt', 'getURLTitle'):
+            self.assertFalse(
+                cohort.valid_reference(entry, dict(requests=[], scalar=dict(kind='bool', value='1')))
+            )
+        self.assertFalse(cohort.valid_reference('decryptIt', dict(requests=[], links=[None])))
+
+    def test_outputs(self):
+        raw = dict(
+            result=dict(api='1.0', status='ok'),
+            follow=False,
+            exclusive=False,
+            cookie=False,
+            available=False,
+            scalar=dict(kind='null', value=''),
+            requests=[],
+        )
+        out = cohort.projection('getURLTitle', {}, deepcopy(raw))
+        self.assertEqual(out, dict(requests=[], scalar=dict(kind='null', value='')))
+        raw['result']['plan'] = {'url': 'https://fixture.invalid/unsafe'}
+        self.assertRaises(Rejected, cohort.projection, 'getURLTitle', {}, raw)
+        self.assertFalse(cohort.same(dict(value=False), dict(value=0)))
+        self.assertFalse(cohort.same(None, None))
+
+    def test_dashboard_and_failures(self):
+        plan, records, _ = sample()
+        reference = dict(requests=[], scalar=dict(kind='text', value='private-detail'))
+        detail = dict(
+            conversion='generated',
+            java=[reference] * 2,
+            variants={
+                rt: [dict(status='equal', result=reference) for _ in range(2)] for rt in ['dsl', 'wasm']
+            },
+        )
+        results = {i['owner']: deepcopy(detail) for i in plan['entries']}
+        self.assertEqual(cohort.finalize(plan, results)['verified'], 10)
+        row = next(iter(results.values()))
+        wrong = row['variants']['wasm'][0]
+        wrong['result'] = {'requests': []}
+        self.assertRaisesRegex(Rejected, 'invalid_success', cohort.finalize, plan, results)
+        for state in ('different', 'not-run', 'execution-error'):
+            wrong.update(status=state, reason='unavailable')
+            self.assertEqual(cohort.finalize(plan, results)['verified'], 9)
+        records['<script>injection</script>'] = dict(next(iter(records.values())), rank=11)
+        html = dashboard.render(records, plan['entries'], results)
+        self.assertIn('9 / 11', html)
+        self.assertIn('Content-Security-Policy', html)
+        self.assertNotIn('private-detail', html)
+        self.assertNotIn('<script>injection', html)
+        self.assertIn('実行エラー 1', html)
+        self.assertIn('unavailable', html)
+        row.update(conversion='refused', reason='unsupported_api')
+        for variant in row['variants'].values():
+            variant[:] = [dict(status='not-run')] * 2
+        html = dashboard.render(records, plan['entries'], results)
+        self.assertIn('変換不可</td><td>2</td><td>unsupported_api', html)
+        self.assertIn('WASM 未実行 2', html)
+        row['variants']['dsl'].pop()
+        self.assertRaisesRegex(Rejected, 'missing_outcome', cohort.finalize, plan, results)
+        del row['variants']['wasm']
+        self.assertRaisesRegex(Rejected, 'missing_runtime', cohort.finalize, plan, results)
+
+    def test_tool_failure(self):
+        diag = b'JD2J_REJECT unsupported syntax TRY at 1:2\n'
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for code, stdout, stderr in [
+                (1, b'', diag),
+                (1, b'', b'manual review'),
+                (2, b'', diag * 2),
+                (2, b'', b''),
+                (2, b'', b'JD2J_REJECT unsupported garbage'),
+                (2, b'tree', diag),
+                (0, b'tree', diag),
+                (0, b'', b''),
+            ]:
+                with self.assertRaisesRegex(ValueError, 'converter failure'):
+                    features.save_translation(CompletedProcess([], code, stdout, stderr), root)
+                self.assertFalse(list(root.iterdir()))
+            features.save_translation(CompletedProcess([], 2, b'', diag), root)
+            self.assertEqual((root / 'rejected').read_bytes(), diag.strip())
+
+    def test_swapped_references(self):
+        item = sample()[0]['entries'][0]
+        item['source'] = dict(sha256=cohort.sha256(b'original').hexdigest())
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / 'Sample.java'
+            source.write_bytes(b'original')
+            (folder / 'method.typed').write_bytes(b'tree')
+            for i, case in enumerate(item['cases']):
+                row = dict(requests=[], responses=[], scalar=dict(kind='text', value=str(i)))
+                row['receipt'] = features.receipt(item, case, row)
+                (folder / f'{1 - i}.json').write_text(json.dumps(row))
+            with self.assertRaisesRegex(Rejected, 'changed_reference'):
+                cohort.prepare(item, source, folder)
+
+    def test_reference_integrity(self):
+        item = sample()[0]['entries'][7]
+        item['source'] = dict(sha256=cohort.sha256(b'original').hexdigest())
+        for edit in ('clean', 'request', 'response', 'hash', 'source', 'conflict', 'unknown'):
+            with self.subTest(edit=edit), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / 'Sample.java'
+                source.write_bytes(b'changed' if edit == 'source' else b'original')
+                (root / 'rejected').write_bytes(
+                    b'unknown' if edit == 'unknown' else b'JD2J_REJECT unsupported API at 1:2'
+                )
+                if edit == 'conflict':
+                    (root / 'method.typed').write_bytes(b'tree')
+                for i, case in enumerate(item['cases']):
+                    page = case['page']
+                    receipt = dict(code=page['code'], sha256=cohort.sha256(page['body'].encode()).hexdigest())
+                    raw = dict(
+                        requests=[['GET', '/page', False]],
+                        responses=[receipt],
+                        scalar=dict(kind='bool', value='false'),
+                    )
+                    if i == 1:
+                        if edit == 'request':
+                            raw['requests'][0][2] = 0
+                        if edit == 'response':
+                            receipt['code'] = 200
+                        if edit == 'hash':
+                            receipt['sha256'] = 'f' * 64
+                    raw['receipt'] = features.receipt(item, case, raw)
+                    (root / f'{i}.json').write_text(json.dumps(raw))
+                if edit == 'clean':
+                    result = cohort.compare(item, cohort.prepare(item, source, root), root, None)
+                    self.assertEqual(result['conversion'], 'refused')
+                    self.assertEqual(len(result['java']), 2)
+                    self.assertEqual(result['position'], '1:2')
+                    self.assertTrue(all(t['status'] == 'not-run' for t in result['variants']['dsl']))
+                else:
+                    with self.assertRaises(Rejected):
+                        cohort.prepare(item, source, root)
+                    if edit in ('request', 'response', 'hash'):
+                        self.assertEqual(cohort.batch.read(root / 'invalid-reference.json')['case'], 1)
+                self.assertFalse(list(root.glob('module.*')))
+
+    def test_reference_waits_for_handler(self):
+        stopping = Event()
+
+        class Server(features.replay.FixtureServer):
+            def shutdown(self):
+                stopping.set()
+                super().shutdown()
+
+        class Handler(features.replay.Replay):
+            def do_GET(self):
+                self.server.events.append(['GET', '/page', False])
+                self.send_response_only(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                if stopping.wait(3):
+                    self.server.responses.append(dict(code=200))
+
+        def invoke(_, port, feature):
+            with socket.create_connection(('127.0.0.1', port), timeout=3) as sock:
+                sock.sendall(f'GET /page HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n'.encode())
+                self.assertIn(b'200', sock.recv(1024))
+            return {}
+
+        item = sample()[0]['entries'][7]
+        with (
+            patch.object(features.replay, 'FixtureServer', Server),
+            patch.object(features.replay, 'Replay', Handler),
+            patch.object(features.replay, 'sidecar', invoke),
+        ):
+            observed = features.reference(item, item['cases'][0])
+        self.assertEqual(observed['responses'], [dict(code=200)])
+
+    def test_bridge_evidence(self):
+        replay = features.replay
+        for raw in (
+            b'{"scalar":{"kind":"null","kind":"defect"}}',
+            b'{"scalar":null,"scalar":true}',
+            b'{"status":NaN}',
+        ):
+            self.assertRaises(ValueError, replay.read_record, raw)
+        with HTTPServer(('127.0.0.1', 0), replay.Replay) as server:
+            server.case = dict(job='feature', steps=[dict(path='/page', body='test', code=200)])
+            for request in [
+                'bad request with excess tokens\r\n',
+                'GET //page HTTP/1.1\r\nHost: {host}\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: synthetic\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nAuthorization: synthetic\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nCookie: synthetic\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nHost: {host}\r\n',
+            ]:
+                server.events, server.responses = [], []
+                server.timeout = 3
+                thread = Thread(target=server.handle_request, daemon=True)
+                thread.start()
+                with socket.create_connection(server.server_address, timeout=3) as conn:
+                    conn.sendall((request.format(host=f'127.0.0.1:{server.server_port}') + '\r\n').encode())
+                    while conn.recv(4096):
+                        pass
+                thread.join(timeout=4)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(server.events, ['unexpected request'])
+                self.assertEqual(server.responses, [])
+
+    def test_interrupted_output(self):
+        body = b'{"result":{"plan":{}}}'
+        with patch(
+            'compiler.driver.subprocess.run',
+            side_effect=[
+                CompletedProcess([], 1, body, b'failed'),
+                TimeoutExpired('compat', 1, output=body),
+            ],
+        ):
+            for _ in range(2):
+                self.assertRaisesRegex(
+                    Rejected, 'runtime_unsafe_result', cohort.observe, 'compat', {}, 'getURLTitle', {}, {}
+                )
+
+    def test_observer_failures(self):
+        with patch(
+            'compiler.driver.invoke',
+            side_effect=[
+                FileNotFoundError(),
+                TimeoutExpired('test', 1),
+                b'{',
+                b'{"d":1,"d":2}',
+                b'{"result":{"plan":{}}}',
+            ],
+        ):
+            for status, reason in (
+                ('not-run', 'not-started'),
+                ('execution-error', 'runtime_timeout'),
+                ('execution-error', 'runtime_invalid_output'),
+                ('execution-error', 'runtime_invalid_output'),
+            ):
+                row = cohort.observe(None, {}, 'getURLTitle', {}, {})
+                self.assertEqual(row, dict(status=status, reason=reason, result=None))
+            self.assertRaisesRegex(
+                Rejected, 'runtime_unsafe_result', cohort.observe, None, {}, 'getURLTitle', {}, {}
+            )
+
+    def test_runtime_outcomes(self):
+        reply = dict(
+            requests=[],
+            result=dict(api='1.0', status='ok'),
+            scalar=dict(kind='text', value='x'),
+            follow=False,
+            available=False,
+            cookie=False,
+            exclusive=False,
+        )
+        for update, state, reason in [
+            (dict(scalar=dict(kind='garbage', value='')), 'execution-error', 'runtime_invalid_output'),
+            (dict(scalar=dict(kind='null', value='bad')), 'execution-error', 'runtime_invalid_output'),
+            (dict(result=dict(api='1.0', status='unavailable')), 'different', 'different_output'),
+            (dict(result=dict(api='1.0', status='ok', metadata={})), 'different', 'different_output'),
+            (dict(exclusive=True), 'different', 'different_output'),
+        ]:
+            with patch('compiler.driver.invoke', return_value=json.dumps(dict(reply, **update)).encode()):
+                result = cohort.observe(None, {}, 'getURLTitle', {}, {})
+                self.assertEqual((result['status'], result['reason']), (state, reason))
+
+    def test_replay_difference(self):
+        item = dict(sample()[0]['entries'][0], source={})
+        program = dict(manifest=dict(methods=['check_availability']))
+        prepared = b'original', b'tree', [{'requests': []}] * 2, [[], []], [[], []]
+        with (
+            TemporaryDirectory() as tmp,
+            patch('compiler.feature.translate', return_value=(program, {})) as translate,
+            patch('compiler.driver.generate', return_value=(b'ir', b'dsl', 0)),
+            patch('compiler.driver.wasm', return_value=b'wasm'),
+            patch(
+                'compiler.driver.invoke',
+                side_effect=[
+                    Rejected(k)
+                    for k in ('different_requests', 'different_cookie', 'runtime_limit', 'different_requests')
+                ],
+            ),
+        ):
+            result = cohort.compare(item, prepared, Path(tmp), ('compiler', 'executor'))
+            self.assertEqual(result['conversion'], 'generated')
+            self.assertEqual(len(result['hashes']), 4)
+            self.assertEqual([v['status'] for v in result['variants']['dsl']], ['different', 'different'])
+            self.assertEqual(result['variants']['dsl'][1]['reason'], 'different_cookie')
+            self.assertEqual(result['variants']['wasm'][0]['status'], 'execution-error')
+            translate.side_effect = Rejected('source_mismatch')
+            self.assertRaisesRegex(
+                Rejected, 'source_mismatch', cohort.compare, item, prepared, Path(tmp), None
+            )

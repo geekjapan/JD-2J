@@ -6,7 +6,9 @@ import subprocess
 import threading
 import time
 from base64 import b64decode
+from contextlib import contextmanager
 from email.utils import formatdate
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -35,6 +37,8 @@ CASES = {
 
 
 def exchanges(case):
+    if case['job'] == 'feature':
+        return case['steps']
     if case['job'] == 'host':
         return []
     if case['job'] == 'retry':
@@ -50,6 +54,31 @@ def exchanges(case):
 class Replay(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def handle_one_request(self):
+        before = len(self.server.events)
+        self.raw_requestline = b''
+        try:
+            super().handle_one_request()
+        finally:
+            if self.raw_requestline and len(self.server.events) == before:
+                self.server.events.append('unexpected request')
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if (
+            self.command != 'GET' or self.request_version not in ('HTTP/1.0', 'HTTP/1.1')
+            or self.requestline != f'GET {self.path} {self.request_version}'
+            or self.headers.defects or len(self.headers.get_all('Host', [])) != 1
+            or len(self.headers.get_all('Cookie', [])) > 1
+            or any(k in self.headers for k in ('Authorization', 'Proxy-Authorization', 'Transfer-Encoding'))
+            or self.headers.get_all('Content-Length', ['0']) != ['0']
+        ):
+            self.server.events.append('unexpected request')
+            self.send_error(400)
+            return False
+        return True
 
     def do_GET(self):
         case = self.server.case
@@ -72,15 +101,36 @@ class Replay(BaseHTTPRequestHandler):
         if step.get('set_cookie'):
             self.send_header('Set-Cookie', step['set_cookie'])
         self.send_header('Date', formatdate(CLOCK, usegmt=True))
-        self.send_header('Content-Length', '0')
+        body = step.get('body', '').encode()
+        if body:
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
+        if body:
+            self.wfile.write(body)
+        if case['job'] == 'feature':
+            self.server.responses.append(dict(code=step['code'], sha256=sha256(body).hexdigest()))
 
 
-def sidecar(record, port, timeout=30):
+def read_record(raw):
+    def fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('duplicate field')
+        return result
+
+    def reject_number(_):
+        raise ValueError('expected integer')
+
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=fields,
+                      parse_constant=reject_number, parse_float=reject_number)
+
+
+def sidecar(record, port, timeout=30, *, feature=False):
     log = Path('/work/bridge.log')
     with log.open('wb') as out:
         proc = subprocess.Popen(
-            ['java', '-Djd2j.observations=true', 'Bridge', str(port)],
+            ['java', '-Djd2j.observations=true', 'FeatureProbe' if feature else 'Bridge', str(port)],
             start_new_session=True, stdin=subprocess.PIPE, stdout=out, stderr=out
         )
         try:
@@ -110,7 +160,7 @@ def sidecar(record, port, timeout=30):
     results = [line[10:] for line in log.read_bytes().splitlines() if line.startswith(b'M0_RESULT ')]
     if len(results) != 1 or len(results[0]) > 4096:
         raise ValueError('missing or oversized response')
-    return json.loads(b64decode(results[0], validate=True))
+    return read_record(b64decode(results[0], validate=True))
 
 
 def run_java(case, server):
@@ -120,24 +170,42 @@ def run_java(case, server):
     return sidecar('\t'.join(values), server.server_port)
 
 
-def observe(runner):
-    output = {}
-    with HTTPServer(('127.0.0.1', 0), Replay) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+class FixtureServer(HTTPServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(5)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        self.events.append('handler failure')
+
+
+@contextmanager
+def fixture(case):
+    with FixtureServer(('127.0.0.1', 0), Replay) as server:
+        server.case, server.events, server.responses = case, [], []
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
         try:
-            for name, case in CASES.items():
-                server.case, server.events = case, []
-                result = runner(case, server)
-                expected = {
-                    'host': [],
-                    'crawl': [['GET', '/m0a', False]],
-                    'retry': [['GET', '/start', False], ['GET', '/next', True]],
-                }[case['job']]
-                if server.events != expected:
-                    raise RuntimeError(f'{name}: unexpected HTTP sequence')
-                output[name] = dict(result, requests=server.events)
+            yield server
         finally:
             server.shutdown()
+            thread.join()
+
+
+def observe(runner):
+    output = {}
+    for name, case in CASES.items():
+        with fixture(case) as server:
+            result = runner(case, server)
+        expected = {
+            'host': [],
+            'crawl': [['GET', '/m0a', False]],
+            'retry': [['GET', '/start', False], ['GET', '/next', True]],
+        }[case['job']]
+        if server.events != expected:
+            raise RuntimeError(f'{name}: unexpected HTTP sequence')
+        output[name] = dict(result, requests=server.events)
     return output
 
 

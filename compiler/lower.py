@@ -54,6 +54,9 @@ class Bound:
 
 
 class Lower:
+    signatures = SIGNATURES
+    features = False
+
     def __init__(self, single_link=False):
         self.single_link = single_link
         self.locals = 0
@@ -63,17 +66,21 @@ class Lower:
     def method(self, entry):
         name, params, body, pos, signature, dependencies = entry
         self.method_name = name
-        expected, roles = SIGNATURES[name]
+        expected, roles = self.signatures[name]
         if signature != expected or len(params) != len(roles):
             raise Rejected('unsupported_signature', pos)
         if not isinstance(dependencies, list) or dependencies != sorted(set(dependencies)):
             raise Rejected('unresolved_dependency', pos)
         try:
-            validate(body, scope=set(params))
+            validate(body, scope=set(params), features=self.features)
         except ValueError as error:
             raise Rejected('invalid_tree', pos) from error
         if name == 'createNewBrowserInstance':
-            if body[0] != 'BLOCK' or body[-1][0] != 'RETURN' or any(s[0] in ('IF', 'RETURN') for s in body[3:-1]):
+            if (
+                body[0] != 'BLOCK'
+                or body[-1][0] != 'RETURN'
+                or any(s[0] in ('IF', 'RETURN') for s in body[3:-1])
+            ):
                 raise Rejected('unsupported_control_flow', pos)
         env = {key: Bound(role) for key, role in zip(params, roles, strict=True)}
         env.update({'this': Bound('self'), 'super': Bound('base')})
@@ -83,7 +90,9 @@ class Lower:
 
     @staticmethod
     def receiver(node, env, role, src):
-        require(node is not None and node[0] == 'IDENTIFIER' and env.get(node[3], Bound('')).role == role, src)
+        require(
+            node is not None and node[0] == 'IDENTIFIER' and env.get(node[3], Bound('')).role == role, src
+        )
 
     def expr(self, src, env):
         kind, _, typ, *a = src
@@ -226,7 +235,9 @@ class Lower:
                 op = 'link' if self.single_link else 'normalize'
                 return [emit(src, op, 'void', self.text(a[0], env)), emit(src, 'return')]
             require(
-                self.method_name == 'requestFileInformation' and a[0][0] == 'MEMBER_SELECT' and a[0][3] == 'TRUE',
+                self.method_name == 'requestFileInformation'
+                and a[0][0] == 'MEMBER_SELECT'
+                and a[0][3] == 'TRUE',
                 src,
             )
             return [emit(src, 'available'), emit(src, 'return')]
@@ -237,14 +248,21 @@ class Lower:
                 if op == 'setSize':
                     return [emit(src, 'size', 'void', self.wide(args[0], env))]
                 return [
-                    emit(src, 'filename' if op == 'setFilename' else 'normalize', 'void', self.text(args[0], env))
+                    emit(
+                        src,
+                        'filename' if op == 'setFilename' else 'normalize',
+                        'void',
+                        self.text(args[0], env),
+                    )
                 ]
             if op == 'exclusive':
                 self.receiver(target, env, 'self', src)
                 return [emit(src, 'exclusive')]
             if op in ('redirects', 'get'):
                 self.receiver(target, env, 'browser', src)
-                return [emit(src, 'follow' if op == 'redirects' else 'visit', 'void', self.expr(args[0], env))]
+                return [
+                    emit(src, 'follow' if op == 'redirects' else 'visit', 'void', self.expr(args[0], env))
+                ]
             if op == 'add':
                 self.receiver(target, env, 'list', src)
                 link = args[0]
@@ -254,18 +272,23 @@ class Lower:
         raise Rejected('unsupported_syntax', pos)
 
 
-def translate(typed, source, provenance, origins, pattern, plugin_id, *, single_link=False):
+def checked_methods(typed, source, provenance, format_version):
     if len(typed) > 1 << 20 or len(source) > 2 << 20:
         raise Rejected('limit')
     version, revision, owner, digest, methods = json.loads(typed)
     if (
-        version != 'typed/1'
+        version != format_version
         or digest != sha256(source).hexdigest()
         or digest != provenance['sha256']
         or revision != provenance['revision']
         or not ('/' + provenance['file']).endswith('/' + owner.replace('.', '/') + '.java')
     ):
         raise Rejected('source_mismatch')
+    return owner, methods
+
+
+def translate(typed, source, provenance, origins, pattern, plugin_id, *, single_link=False):
+    owner, methods = checked_methods(typed, source, provenance, 'typed/1')
     job, names = ENTRIES.get(owner, ('normalize', ['normalize']))
     if [m[0] for m in methods] != names:
         raise Rejected('unsupported_entry')
@@ -274,7 +297,13 @@ def translate(typed, source, provenance, origins, pattern, plugin_id, *, single_
         if job != 'normalize':
             raise Rejected('unsupported_entry')
         kind, method, features = 'crawler', 'crawl_links', ['links']
-    lower = Lower(single_link)
+    schema = '1.0' if single_link else '1.1'
+    return document(
+        Lower(single_link), methods, provenance, origins, pattern, plugin_id, schema, kind, method, features
+    )
+
+
+def document(lower, methods, provenance, origins, pattern, plugin_id, schema, kind, method, features):
     body = []
     for entry in methods:
         body.extend(lower.method(entry))
@@ -301,5 +330,4 @@ def translate(typed, source, provenance, origins, pattern, plugin_id, *, single_
         methods=[dict(name=m[0], at=m[3], signature=m[4], dependencies=m[5]) for m in methods],
         branches=lower.branches,
     )
-    schema = '1.0' if single_link else '1.1'
     return dict(schema=schema, manifest=manifest, functions=[dict(method=method, body=body)]), report

@@ -28,7 +28,7 @@ type failure string
 
 func (f failure) Error() string { return string(f) }
 
-func run(ctx context.Context, reader io.Reader, writer io.Writer, native bool) error {
+func run(ctx context.Context, reader io.Reader, writer io.Writer, mode string) error {
 	data, err := io.ReadAll(io.LimitReader(reader, 2*api.MaxDocument+1))
 	if err != nil || len(data) > 2*api.MaxDocument {
 		return api.Limit
@@ -46,7 +46,12 @@ func run(ctx context.Context, reader io.Reader, writer io.Writer, native bool) e
 	if j.WASM != nil {
 		load, src = wasm.LoadObservation, j.WASM
 	}
-	if native {
+	if mode == "-feature" {
+		load = dsl.LoadFeature
+		if j.WASM != nil {
+			load = wasm.LoadFeature
+		}
+	} else if mode == "-native-replay" {
 		load = dsl.Load
 		if j.WASM != nil {
 			load = wasm.Load
@@ -67,8 +72,11 @@ func run(ctx context.Context, reader io.Reader, writer io.Writer, native bool) e
 }
 
 func execute(args []string, reader io.Reader, writer io.Writer) error {
-	if len(args) == 0 || len(args) == 1 && args[0] == "-native-replay" {
-		return run(context.Background(), reader, writer, len(args) != 0)
+	if len(args) == 0 {
+		return run(context.Background(), reader, writer, "")
+	}
+	if len(args) == 1 && (args[0] == "-native-replay" || args[0] == "-feature") {
+		return run(context.Background(), reader, writer, args[0])
 	}
 	if len(args) != 1 || args[0] != "-check-dsl" && args[0] != "-check-wasm" {
 		return api.Invalid

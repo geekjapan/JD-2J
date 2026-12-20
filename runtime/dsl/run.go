@@ -13,6 +13,7 @@ type program struct{ p ir.Program }
 // Load keeps the validated program private. Invoke it through the Core broker or sdk.Execute.
 func Load(data []byte) (api.Plugin, error)            { return load(data, ir.Version) }
 func LoadObservation(data []byte) (api.Plugin, error) { return load(data, ir.ObservationVersion) }
+func LoadFeature(data []byte) (api.Plugin, error)     { return load(data, ir.FeatureVersion) }
 func LoadInspection(data []byte) (api.Plugin, error)  { return load(data, ir.InspectionVersion) }
 
 func load(data []byte, schema string) (api.Plugin, error) {

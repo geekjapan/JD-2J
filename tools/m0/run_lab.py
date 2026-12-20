@@ -40,7 +40,7 @@ def check_runtime(cache, approved_digest):
     return build
 
 
-def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None):
+def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None, study=None):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -121,6 +121,17 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
                 or type(revision) is not int or not 1 <= revision <= 999999999):
             raise ValueError('invalid crawler entry')
         command.extend(['-e', 'MAPPER=' + owner, '-e', f'REVISION=r{revision}'])
+    if job == 'features':
+        if not study or len(study)!=2:
+            raise ValueError('missing review')
+        path,expected = study
+        accepted = json.loads((ROOT / 'docs/verification/data/studies.json').read_bytes())
+        if (expected not in accepted.values() or path.parent != cache or path.resolve() != path or not path.is_file()
+                or path.stat().st_mode & 0o077 or path.stat().st_nlink != 1
+                or path.stat().st_uid != os.getuid() or any(c in path.name for c in ',\n\r"')
+                or not re.fullmatch(r'[0-9a-f]{64}',expected)):
+            raise ValueError('invalid review')
+        command.extend(['--mount',f'type=bind,src={path},dst=/study.json,readonly','-e','REVIEW='+expected])
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
         command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])

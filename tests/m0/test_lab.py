@@ -87,7 +87,11 @@ class Lab(unittest.TestCase):
             evaluate.validate(body, scope={'br'})
 
     def test_fixed_session_replay(self):
+        completed = []
+
         def observe(case, server):
+            self.assertTrue(all(prior.fileno() == -1 for prior in completed))
+            completed.append(server)
             if case['job'] == 'host':
                 return {}
             runtime = evaluate.Runtime(case, server.server_port)
@@ -97,4 +101,6 @@ class Lab(unittest.TestCase):
             return runtime.result
 
         actual = replay.observe(observe)
+        self.assertEqual(len(completed),len(replay.CASES))
+        self.assertTrue(all(prior.fileno() == -1 for prior in completed))
         self.assertEqual(actual['rate-limit']['requests'], [['GET', '/start', False], ['GET', '/next', True]])

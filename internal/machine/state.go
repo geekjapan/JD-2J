@@ -51,7 +51,7 @@ func Copy(m api.Manifest) api.Manifest {
 }
 
 func Supported(p ir.Program) error {
-	if p.Schema == ir.ObservationVersion {
+	if p.Schema == ir.ObservationVersion || p.Schema == ir.FeatureVersion {
 		return nil
 	}
 	if len(p.Manifest.Dependencies) != 0 {
@@ -83,7 +83,7 @@ func Run(ctx context.Context, m api.Manifest, schema string, r api.Request, h ap
 			e.out.Metadata = &api.Metadata{}
 		}
 	}
-	if schema == ir.ObservationVersion {
+	if schema == ir.ObservationVersion || schema == ir.FeatureVersion {
 		e.trace = observation.Get(ctx)
 		if e.trace == nil {
 			return api.Result{}, api.Denied
@@ -197,6 +197,20 @@ func (e *State) Apply(n ir.Node, a [3]Value) (Value, error) {
 			return Value{N: int64(e.status)}, nil
 		}
 		s = e.location
+	case "find", "capture":
+		re, err := boundedPattern(x, y)
+		if err != nil {
+			return zero, err
+		}
+		if n.Op == "find" {
+			return boolean(re.MatchString(x)), nil
+		}
+		pairs := re.FindStringSubmatchIndex(x)
+		idx := int(2 * (a[2].N + 1))
+		if idx < 2 || idx+1 >= len(pairs) || pairs[idx] < 0 {
+			return Value{Missing: true}, nil
+		}
+		s = x[pairs[idx]:pairs[idx+1]]
 	case "html.attr", "json.string", "regex":
 		var err error
 		s, err = extract(n.Op, x, y, z)

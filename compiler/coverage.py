@@ -116,7 +116,15 @@ def compare(inspector, base, oracles):
     return observations, failures
 
 
-def selected_calls(comparison, records):
+def call_positions(node):
+    if isinstance(node, list) and node:
+        if node[0] in ('METHOD_INVOCATION', 'NEW_CLASS'):
+            yield node[1]
+        for child in node[3:]:
+            yield from call_positions(child)
+
+
+def selected_calls(comparison, records, positions=None):
     chosen = {}
     for owner, (job, _) in lab.ENTRIES.items():
         selections = []
@@ -137,6 +145,10 @@ def selected_calls(comparison, records):
                 or [m['name'] for m in methods] != records[owner]['scope']['methods']
             ):
                 raise Rejected('dependency_mismatch')
+            if positions is not None:
+                calls = Counter(pos for method in typed[4] for pos in call_positions(method[2]))
+                if positions.setdefault(owner, calls) != calls:
+                    raise Rejected('dependency_mismatch')
             selections.append({d for m in methods for d in m['dependencies'] if '(' in d})
         if len(selections) == 2 and selections[0] != selections[1]:
             raise Rejected('dependency_mismatch')
@@ -266,6 +278,38 @@ def private_input(cache, path, *, tree=False):
             raise Rejected('private_inputs_required')
 
 
+def baseline(cache, inventory, ledger, edges, comparison, positions=None):
+    for path in (inventory, ledger, edges):
+        private_input(cache, path)
+    private_input(cache, comparison, tree=True)
+    pins = batch.read(batch.DATA / 'plugins.json')
+    hashes = pins['sha256']
+    snap = batch.read(ROOT / 'upstream/manifests/snapshots.json')['trunk']
+    items = list(batch.checked_rows(inventory, hashes['inventory.jsonl']))
+    rights = [
+        entry for entry in batch.checked_rows(ledger, hashes['rights.jsonl']) if entry['project'] == 'trunk'
+    ]
+    records = batch.inventory(items, rights, snap, pins['candidates'])
+    if batch.digest(edges) != hashes['edges.tsv']:
+        raise Rejected('snapshot_mismatch')
+    oracles = {}
+    for rt in batch.RUNTIMES:
+        folder = comparison.with_name(comparison.name + '-' + rt)
+        private_input(cache, folder, tree=True)
+        oracles[rt] = batch.evaluate(rt, folder, records)
+    if batch.read(comparison / 'index.json') != dict(
+        schema='1.0',
+        snapshot=snap,
+        inputs={k: hashes[k] for k in ('inventory.jsonl', 'rights.jsonl')},
+        records=records,
+    ):
+        raise Rejected('comparison_mismatch')
+    references(records, rows(edges), selected_calls(comparison, records, positions))
+    if batch.digest(edges) != hashes['edges.tsv']:
+        raise Rejected('snapshot_mismatch')
+    return records, oracles, snap, hashes, items, rights
+
+
 def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings, destination):
     os.umask(0o077)
     cache = cache.resolve()
@@ -282,42 +326,12 @@ def run(cache, inventory, ledger, edges, comparison, inspector, digest, settings
         or batch.digest(inspector) != digest
     ):
         raise Rejected('private_inputs_required')
-    for path in (inventory, ledger, edges, settings):
-        private_input(cache, path)
-    private_input(cache, comparison, tree=True)
-    pins = batch.read(batch.DATA / 'plugins.json')
-    hashes = pins['sha256']
-    snap = batch.read(ROOT / 'upstream/manifests/snapshots.json')['trunk']
-    records = batch.inventory(
-        batch.checked_rows(inventory, hashes['inventory.jsonl']),
-        batch.checked_rows(ledger, hashes['rights.jsonl']),
-        snap,
-        pins['candidates'],
-    )
-    if batch.digest(edges) != hashes['edges.tsv']:
-        raise Rejected('snapshot_mismatch')
+    private_input(cache, settings)
     settings_hash = batch.digest(settings)
     opts = batch.read(settings)
-    oracles = {}
-    for rt in batch.RUNTIMES:
-        folder = comparison.with_name(comparison.name + '-' + rt)
-        private_input(cache, folder, tree=True)
-        oracles[rt] = batch.evaluate(rt, folder, records)
-    if (
-        batch.read(settings) != opts
-        or batch.digest(inspector) != digest
-        or batch.read(comparison / 'index.json')
-        != dict(
-            schema='1.0',
-            snapshot=snap,
-            inputs={k: hashes[k] for k in ('inventory.jsonl', 'rights.jsonl')},
-            records=records,
-        )
-    ):
+    records, oracles, snap, hashes, _, _ = baseline(cache, inventory, ledger, edges, comparison)
+    if batch.read(settings) != opts or batch.digest(inspector) != digest:
         raise Rejected('comparison_mismatch')
-    references(records, rows(edges), selected_calls(comparison, records))
-    if batch.digest(edges) != hashes['edges.tsv']:
-        raise Rejected('snapshot_mismatch')
     observations, failures = compare(inspector, opts['base'], oracles)
     if batch.digest(inspector) != digest or batch.digest(settings) != settings_hash:
         raise Rejected('comparison_mismatch')

@@ -1,11 +1,29 @@
 package machine
 
-import api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+import (
+	"github.com/geekjapan/JD-2J/internal/observation"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
+	"strconv"
+)
 
 func (e *State) observe(op string, x, y Value) (Value, error) {
 	var v Value
 	state := e.trace
 	switch op {
+	case "observe.text", "observe.optional", "observe.bool", "observe.null", "observe.defect":
+		if state.Report.Scalar != nil {
+			return v, api.Invalid
+		}
+		result := &observation.Scalar{Kind: "text", Value: x.S}
+		switch {
+		case op == "observe.bool":
+			result.Kind, result.Value = "bool", strconv.FormatBool(x.N != 0)
+		case op == "observe.defect":
+			result.Kind = "defect"
+		case op == "observe.null" || x.Missing:
+			result.Kind = "null"
+		}
+		state.Report.Scalar = result
 	case "is.null":
 		return boolean(x.Missing), nil
 	case "render":
