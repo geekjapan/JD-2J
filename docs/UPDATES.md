@@ -32,7 +32,7 @@ set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://f
 
 ## 3 OS の配布準備
 
-[ビルド環境](../CONTRIBUTING.md)で、変更のない同一コミットから OS ごとに `python3 -m tools.distribution NEW_DIRECTORY` を実行します。出力先はリポジトリ外です。開発用 ZIP は再配布不可の表示を含み、署名用の本番鍵を使いません。各 OS の ZIP は CLI、daemon、desktop、pluginctl、NOTICE、SBOM、来歴の7ファイルを含みます。掲載前には実行せずに Go のビルド情報を読み直し、Git リビジョン、変更の有無、OS・CPU・ビルド設定・依存モジュールとハッシュを SBOM・来歴に照合します。WebView と OS の動的ライブラリは同梱しません。
+[ビルド環境](../CONTRIBUTING.md)で、変更のない同一コミットから OS ごとに `python3 -m tools.distribution NEW_DIRECTORY` を実行します。出力先はリポジトリ外です。[候補版の確認表と手順](BETA.md)に従い、依存モジュールと該当する表示のダイジェストを照合します。開発用 ZIP は再配布不可の表示を含み、署名用の本番鍵を使いません。各 OS の ZIP は CLI、daemon、desktop、pluginctl、NOTICE、SBOM、来歴の7ファイルを含みます。掲載前には実行せずに Go のビルド情報を読み直し、Git リビジョン、変更の有無、OS・CPU・ビルド設定・依存モジュールとハッシュを SBOM・来歴に照合します。WebView と OS の動的ライブラリは同梱しません。
 
 将来、公開が許可された場合も以下の審査を経る必要があります。
 

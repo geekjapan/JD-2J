@@ -33,6 +33,8 @@ def authorization(result, runtime, head):
 
 
 class Distribution(unittest.TestCase):
+    candidate = None
+
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
@@ -46,12 +48,12 @@ class Distribution(unittest.TestCase):
             snap = snapshot(root, revision, fixture(root / str(revision), revision))
             cls.builder.approvals = {MAPPER: approved(root, snap.pin['sha256'], revision)}
             cls.results.append(cls.builder(MAPPER, 'src/' + MAPPER.replace('.', '/') + '.java', snap))
-        cls.client = root / ('pluginctl.exe' if os.name == 'nt' else 'pluginctl')
+        cls.client = cls.candidate or root / ('pluginctl.exe' if os.name == 'nt' else 'pluginctl')
         key = root / ('testkey.exe' if os.name == 'nt' else 'testkey')
-        for args in [
-            ['-o', cls.client, './cmd/pluginctl'],
-            ['-tags', 'signing_fixture', '-o', key, './tests/signing'],
-        ]:
+        builds = [['-tags', 'signing_fixture', '-o', key, './tests/signing']]
+        if cls.candidate is None:
+            builds.append(['-o', cls.client, './cmd/pluginctl'])
+        for args in builds:
             subprocess.run(
                 ['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false', *args], check=True
             )
@@ -231,4 +233,5 @@ class Distribution(unittest.TestCase):
             client('install', data=two, fail=True, dest=dest)
             client('install', data=rejected, fail=True, dest=dest)
         active(1)
-        print(f'update-dry-run {runtime} rollback_us={elapsed} rebuilds=0', flush=True)
+        operation = 'packaged-update' if self.candidate else 'update-dry-run'
+        print(f'{operation} {runtime} rollback_us={elapsed} rebuilds=0', flush=True)

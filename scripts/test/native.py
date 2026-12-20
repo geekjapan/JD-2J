@@ -52,15 +52,17 @@ class Origin(http.server.BaseHTTPRequestHandler):
             srv.blocked.set()
             if not srv.release.wait(20):
                 return
-        if self.path == '/busy' and start >= 10 * MIB:
-            if not srv.cancelled.wait(30):
-                return
         self.send_response(206)
         self.send_header('Content-Length', str(last - start + 1))
         self.send_header('Content-Range', f'bytes {start}-{last}/{TOTAL}')
         self.send_header('ETag', TAG)
         self.end_headers()
         try:
+            if self.path == '/busy' and start >= 10 * MIB:
+                # Hold only the body while the packaged WebView opens and reads the live queue.
+                self.wfile.flush()
+                if not srv.cancelled.wait(240):
+                    return
             for offset in range(start, last + 1, len(BLOCK)):
                 if offset and self.path not in ('/pause', '/bulk'):
                     time.sleep(0.002)
@@ -70,20 +72,46 @@ class Origin(http.server.BaseHTTPRequestHandler):
                 raise
 
 
+def windows_processes(worker=None):
+    query = 'Get-CimInstance Win32_Process'
+    if worker is not None:
+        worker = int(worker)
+        query += f' -Filter "ProcessId={worker} OR ParentProcessId={worker}"'
+    cmd = (
+        "$ErrorActionPreference='Stop'; " + query + ' | ForEach-Object { '
+        '$born = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }; '
+        '"$($_.ProcessId) $($_.ParentProcessId) $([uint64]$_.WorkingSetSize) $born $($_.Name)" }'
+    )
+    output = subprocess.check_output(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], timeout=30
+    )
+    table, created = {}, {}
+    for line in output.decode(errors='replace').splitlines():
+        fields = line.split(None, 4)
+        require(len(fields) == 5 and all(f.isdigit() for f in fields[:4]), 'invalid process sample')
+        pid, parent, size, born = map(int, fields[:4])
+        require(pid not in table, 'duplicate process ID')
+        table[pid] = (parent, size, fields[4].lower())
+        created[pid] = born
+    if worker is not None:
+        require(created.get(worker), 'worker creation time unavailable')
+    # Windows reuses PIDs. Only a strictly older child disproves the recorded parent.
+    for pid, (parent, size, name) in table.items():
+        if 0 < created[pid] < created.get(parent, 0):
+            table[pid] = (None, size, name)
+            if parent == worker:
+                print('native-sample: excluded older process with reused parent ID', flush=True)
+    return table
+
+
 def memory(pid):
     if sys.platform == 'win32':
-        cmd = (
-            f'Get-CimInstance Win32_Process -Filter "ProcessId={pid} OR ParentProcessId={pid}" '
-            '| ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)" }'
-        )
-        lines = subprocess.check_output(
-            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], text=True
-        )
+        rows = [(p, parent, size) for p, (parent, size, _) in windows_processes(pid).items()]
         scale = 1
     else:
         lines = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,rss='], text=True)
+        rows = [tuple(map(int, line.split())) for line in lines.splitlines() if line.strip()]
         scale = 1024
-    rows = [tuple(map(int, line.split())) for line in lines.splitlines() if line.strip()]
     require(not any(ppid == pid for _, ppid, _ in rows), 'native worker has child process')
     values = [rss * scale for current, _, rss in rows if current == pid]
     require(len(values) == 1 and values[0] > 0, 'cannot measure RSS')

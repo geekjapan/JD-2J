@@ -232,6 +232,12 @@
     if (changed) plugins(previous);
     if (accountsChanged || changed) sites();
     if (page === "queue" || page === "done") render();
+    if (reportConnection && page === "queue" && byId("main").getClientRects().length &&
+        byId("count").textContent === String(byId("jobs").childElementCount)) {
+      reportConnection = false;
+      fetch("/connected",{method:"POST", credentials:"omit", redirect:"error", mode:"same-origin",
+        headers:{"Content-Type":"application/json","X-JD2J":"1"}, body:"{}"}).catch(()=>{});
+    }
   }
 
   let attempt = 0, proposal = "";
@@ -531,4 +537,12 @@
     }));
   }
   byId("refresh").onclick = event => perform(event.currentTarget,admin);
+
+  // Only a desktop launched with -connect serves this page. Reloading it must not request another session.
+  let reportConnection = location.pathname === "/connect";
+  if (reportConnection) {
+    history.replaceState(null, "", "/");
+    const button = byId("connect");
+    if (button.getClientRects().length && !button.hidden) button.click();
+  }
 })();

@@ -41,7 +41,7 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libx11-dev xvfb xauth fonts-noto-cjk subversion
+            sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev libx11-dev xvfb xauth fonts-noto-cjk subversion lsof
             python scripts/test/updates_svn.py
             (cd frontend/desktop && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags production,release,gtk3 ./...)
             xvfb-run -a python scripts/test/interface.py

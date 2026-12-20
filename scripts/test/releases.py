@@ -9,14 +9,16 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import unittest
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from interface import channel, eventually, measure, processes, terminate
+from interface import fixture, test_clients
 from native import exercise, verify_native
 from tools.distribution import (
     EXE,
+    CANDIDATE,
     PROGRAMS,
     ROOT,
     PLATFORM,
@@ -229,6 +231,18 @@ def rehearsal(folder, verifier):
     rejects(key, review(key))
 
 
+def check_updates(binary):
+    sys.path.insert(0, str(ROOT / 'tests/compiler'))
+    from test_distribution import Distribution
+
+    class Extracted(Distribution):
+        candidate = binary
+
+    suite = unittest.TestSuite([Extracted('test_crawler_registry')])
+    result = unittest.TextTestRunner().run(suite)
+    require(result.wasSuccessful() and result.testsRun == 1 and not result.skipped, 'candidate update failed')
+
+
 def unpack(root, archive, head):
     folder = root / 'extracted'
     folder.mkdir(mode=0o700)
@@ -238,12 +252,28 @@ def unpack(root, archive, head):
             sorted(z.namelist()) == sorted(executables | {'sbom.json', 'provenance.json', 'NOTICE.txt'}),
             'unknown archive member',
         )
-        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
+        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], candidate=True)
+        try:
+            verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError('candidate accepted as a release build')
         provenance = json.loads(z.read('provenance.json'))
         predicate = provenance['predicate']['buildDefinition']
         require(predicate['resolvedDependencies'][0]['digest']['gitCommit'] == head, 'wrong source commit')
-        require(b'No redistribution approval' in z.read('NOTICE.txt'), 'missing notice')
+        require(
+            z.read('NOTICE.txt') == NOTICE.encode() and 'No redistribution approval' in NOTICE,
+            'missing notice',
+        )
         sbom = json.loads(z.read('sbom.json'))
+        require(
+            sbom['metadata']['component']['version']
+            == predicate['externalParameters']['candidate']
+            == CANDIDATE
+            and CANDIDATE in NOTICE,
+            'inconsistent candidate version',
+        )
         hashes = {
             row['name']: row['hashes'][0]['content']
             for row in sbom['components']
@@ -292,40 +322,10 @@ def unpack(root, archive, head):
         check=True,
         timeout=180,
     )
-    profile = root / 'smoke'
-    profile.mkdir(mode=0o700)
-    empty = profile / 'empty'
-    empty.mkdir(mode=0o700)
-    env = dict(
-        os.environ,
-        PATH=str(empty),
-        JAVA_HOME='',
-        JDK_HOME='',
-        CLASSPATH='',
-        WEBVIEW2_USER_DATA_FOLDER=str(profile / 'webview'),
-        XDG_DATA_HOME=str(profile / 'data'),
-        XDG_CACHE_HOME=str(profile / 'cache'),
-    )
-    before = processes()
-    with channel([folder / ('daemon' + EXE), '-dir', profile], folder, env) as daemon:
-        endpoint = daemon.line()
-        require(endpoint.startswith('http://127.0.0.1:'), 'daemon did not start')
-        window = subprocess.Popen([folder / ('desktop' + EXE), endpoint], cwd=folder, env=env)
-        try:
-
-            def running():
-                require(window.poll() is None and daemon.proc.poll() is None, 'packaged process stopped')
-                try:
-                    return measure(before, daemon.proc.pid, window.pid)['helper_count'] > 0
-                except RuntimeError:
-                    return False
-
-            eventually(running, 'packaged WebView did not launch', 45)
-        finally:
-            terminate(window)
-        daemon.send('stop')
-        require(daemon.proc.wait(20) == 0, 'shutdown failed')
-    print('portable-gui: daemon and WebView started with empty PATH directory', flush=True)
+    binaries = {name: folder / (Path(path).name + EXE) for name, path in PROGRAMS.items()}
+    with fixture(root, binaries) as runner:
+        test_clients(root, runner, binaries)
+    check_updates(binaries['pluginctl'])
     return len(sbom['components'])
 
 
@@ -347,6 +347,14 @@ def test(root):
     public = sign([receipt])
     cmd = [verifier, 'verify', '-key', public, archive]
     subprocess.run(cmd, check=True, timeout=30)
+    signature = receipt.with_name(receipt.name + '.sig')
+    original = signature.read_bytes()
+    signature.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    require(
+        subprocess.run(cmd, timeout=30, capture_output=True).returncode == 1, 'bad test signature accepted'
+    )
+    signature.write_bytes(original)
+    subprocess.run(cmd, check=True, timeout=30)
     approvals = json.loads((ROOT / 'upstream/manifests/redistribution.json').read_bytes())
     try:
         verify(archive.parent, approvals)
@@ -365,6 +373,7 @@ def test(root):
         + json.dumps(
             dict(
                 name=archive.name,
+                candidate=CANDIDATE,
                 commit=head,
                 bytes=size,
                 components=components,

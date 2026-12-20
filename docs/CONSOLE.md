@@ -11,6 +11,8 @@ mkdir -m 700 downloads
 ./daemon -dir downloads
 ```
 
+合成配信元だけを対象とする試験では、デーモンに `-fixture-origin http://127.0.0.1:PORT` を1回指定できる。指定したローカルの配信元だけに転送先を限定し、既定の待受設定を要求する。自分で起動した試験サーバーと空の専用保存先を使う。デーモンの試験では起動ごとに新しい保存先を用意する。既存の `.jd2j` があればデータベースを開く前に停止する。通常の運用では指定しない。
+
 Windows は実行ファイル名に `.exe` を付け、ユーザープロファイル内の自分専用の保存先を使う。例示するポートを次の手順では起動時に出力された値に置き換える。
 
 1. Web ブラウザーで `http://127.0.0.1:51800` を開く。デスクトップ版は `./desktop http://127.0.0.1:51800`、CLI は別の端末で `./jd2j remote http://127.0.0.1:51800` を起動する。接続先が自分のデーモンと一致することを確かめる。
@@ -102,8 +104,10 @@ quit
 
 | 環境 | 前提と `frontend/desktop` 内でのコマンド |
 |---|---|
-| macOS | Xcode Command Line Tools、WebKit。`CGO_ENABLED=1 go build -tags production,release -o ../../desktop .` |
+| macOS | Xcode Command Line Tools、WebKit。`CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -mmacosx-version-min=12.0" CGO_LDFLAGS="-O2 -g -mmacosx-version-min=12.0" go build -tags production,release -o ../../desktop .` |
 | Windows | WebView2。PowerShell で `$env:CGO_ENABLED='0'` を設定してから `go build -tags production,release -ldflags="-H windowsgui" -o ../../desktop.exe .` |
 | Linux | GTK 3、WebKitGTK 4.1、X11 の開発パッケージ。`CGO_ENABLED=1 go build -tags production,release,gtk3 -o ../../desktop .` |
+
+`desktop http://127.0.0.1:PORT` は接続ボタンを表示する。起動時に接続申請まで進める場合は `desktop -connect http://127.0.0.1:PORT` を使う。どちらもデーモンの端末で個別の承認が必要。`-connect` では初回の状態を受け取り、キューの表示件数と行数が一致したら標準出力に `connected` と一度だけ通知する。このローカルの表示通知はアクセス権の証明には使えない。再読込み時には自動で再申請しない。
 
 デスクトップ版だけを終了しても、デーモンのキューや他の画面の接続は維持される。画面を使用しない運用では CLI だけで転送できる。

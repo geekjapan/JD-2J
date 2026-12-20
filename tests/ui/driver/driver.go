@@ -24,7 +24,7 @@ var probe []byte
 func Assets(origin, digest, mode string) http.Handler {
 	config, _ := json.Marshal(map[string]string{"origin": origin, "digest": digest, "mode": mode})
 	assets := web.Handler()
-	event := regexp.MustCompile(`^/probe/([a-z-]+|pair-[A-Z2-7]{10})$`)
+	event := regexp.MustCompile(`^/probe/([a-z-]+|pair-[A-Z2-7]{10}|size-[0-9]{2,5}-[0-9]{2,5})$`)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":

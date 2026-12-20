@@ -28,6 +28,7 @@ import (
 type Options struct {
 	Jobs, Connections, Retries int
 	BytesPerSecond             int64
+	RequireFresh               bool
 	FixtureOrigin              string
 	FixtureRoots               *x509.CertPool
 	Timeout                    time.Duration
@@ -108,7 +109,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if opt.Jobs < 1 || opt.Jobs > 32 || opt.Connections < 1 || opt.Connections > 32 || opt.BytesPerSecond < 0 || opt.Retries < 0 || opt.Retries > 10 || opt.Timeout < 0 {
 		return nil, ErrState
 	}
-	s, err := openStorage(dir)
+	s, err := openStorage(dir, opt.RequireFresh)
 	if err != nil {
 		return nil, err
 	}

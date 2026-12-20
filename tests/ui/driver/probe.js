@@ -2,6 +2,7 @@
 const find = selector => document.querySelector(selector);
 const id = name => document.getElementById(name);
 async function signal(event) {
+  if (config.notify) return config.notify(event);
   const res = await fetch("/probe/" + event, {credentials:"omit",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(8000)});
   check(res.status===204);
 }
@@ -65,7 +66,12 @@ async function run() {
   check(id("connect").offsetWidth && getComputedStyle(id("workspace")).display==="none");
   check(document.documentElement.scrollWidth <= document.documentElement.clientWidth);
   await signal("ready");
-  if (config.mode==="bench") return;
+  if (["bench","wide"].includes(config.mode)) {
+    await signal("size-"+document.documentElement.clientWidth+"-"+window.innerHeight);
+    return;
+  }
+  // Exercise the window past the point where a hidden macOS WebView can suspend its driver.
+  const desktopTick = config.mode==="desktop" && new Promise(resolve=>setTimeout(resolve,12000));
   stage="labels";
   if (config.mode==="browser") check(document.documentElement.clientWidth<=500);
   check(document.documentElement.lang==="ja" && id("notice").getAttribute("role")==="status");
@@ -196,6 +202,11 @@ async function run() {
   check(document.activeElement===accounts.elements.account);
   window.confirm=confirm;
   await signal("mapped");
+  if (desktopTick) {
+    stage="window-timer";
+    await desktopTick;
+    check(!id("workspace").hidden && id("connection").textContent==="接続中");
+  }
   await page("queue");
   await add("/busy","background.bin");
   await until("background",()=>id("composer").hidden && row()?.dataset.state==="running" && row().querySelector("progress").value>0);

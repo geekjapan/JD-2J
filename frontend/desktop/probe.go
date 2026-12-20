@@ -10,6 +10,13 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
+func init() {
+	if os.Getenv("JD2J_TEST_MODE") == "wide" {
+		initialWidth, initialHeight = 1130, 760
+		gpuPolicy = application.WebviewGpuPolicyAlways
+	}
+}
+
 func assets() http.Handler {
 	mode := os.Getenv("JD2J_TEST_MODE")
 	files := driver.Assets(os.Getenv("JD2J_TEST_ORIGIN"), os.Getenv("JD2J_TEST_DIGEST"), mode)
