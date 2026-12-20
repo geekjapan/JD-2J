@@ -2,27 +2,15 @@
 
 from base64 import b64encode
 from hashlib import sha256
-from http.server import HTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import threading
 
 import guard
 import replay
-
-
-class FixtureServer(HTTPServer):
-    def get_request(self):
-        conn, addr = super().get_request()
-        conn.settimeout(5)
-        return conn, addr
-
-    def handle_error(self, request, client_address):
-        self.events.append('handler failure')
 
 
 def reference(item, case):
@@ -35,15 +23,8 @@ def reference(item, case):
     if any(set(v) & set('\t\n\r') for v in fields):
         raise ValueError('invalid frame')
     steps = [dict(path='/page', **case['page'])] if case['page'] else []
-    with FixtureServer(('127.0.0.1', 0), replay.Replay) as server:
-        server.case, server.events, server.responses = dict(job='feature', steps=steps), [], []
-        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
-        thread.start()
-        try:
-            record = replay.sidecar('\t'.join(fields), server.server_port, feature=True)
-        finally:
-            server.shutdown()
-            thread.join()
+    with replay.fixture(dict(job='feature', steps=steps)) as server:
+        record = replay.sidecar('\t'.join(fields), server.server_port, feature=True)
     if server.events != [['GET', '/page', False] for _ in steps]:
         raise ValueError('unexpected request')
     if record.pop('registered', None) != item['registered']:

@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from base64 import b64decode
+from contextlib import contextmanager
 from email.utils import formatdate
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -169,24 +170,42 @@ def run_java(case, server):
     return sidecar('\t'.join(values), server.server_port)
 
 
-def observe(runner):
-    output = {}
-    with HTTPServer(('127.0.0.1', 0), Replay) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+class FixtureServer(HTTPServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(5)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        self.events.append('handler failure')
+
+
+@contextmanager
+def fixture(case):
+    with FixtureServer(('127.0.0.1', 0), Replay) as server:
+        server.case, server.events, server.responses = case, [], []
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
         try:
-            for name, case in CASES.items():
-                server.case, server.events = case, []
-                result = runner(case, server)
-                expected = {
-                    'host': [],
-                    'crawl': [['GET', '/m0a', False]],
-                    'retry': [['GET', '/start', False], ['GET', '/next', True]],
-                }[case['job']]
-                if server.events != expected:
-                    raise RuntimeError(f'{name}: unexpected HTTP sequence')
-                output[name] = dict(result, requests=server.events)
+            yield server
         finally:
             server.shutdown()
+            thread.join()
+
+
+def observe(runner):
+    output = {}
+    for name, case in CASES.items():
+        with fixture(case) as server:
+            result = runner(case, server)
+        expected = {
+            'host': [],
+            'crawl': [['GET', '/m0a', False]],
+            'retry': [['GET', '/start', False], ['GET', '/next', True]],
+        }[case['job']]
+        if server.events != expected:
+            raise RuntimeError(f'{name}: unexpected HTTP sequence')
+        output[name] = dict(result, requests=server.events)
     return output
 
 

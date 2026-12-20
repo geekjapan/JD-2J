@@ -99,6 +99,13 @@ func headers(h http.Header, allowed ...string) bool {
 	return true
 }
 
+func captureRequest(req *http.Request, origin string) bool {
+	return req != nil && req.Context().Err() == nil && req.URL != nil && req.URL.Opaque == "" &&
+		network.Origin(req.URL) == origin && req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody) &&
+		req.ContentLength == 0 && len(req.Trailer) == 0 && len(req.TransferEncoding) == 0 &&
+		(req.Host == "" || req.Host == req.URL.Host) && headers(req.Header, "Cookie", "User-Agent", "Accept-Encoding")
+}
+
 // Record accepts a single HTTPS origin explicitly approved by the operator.
 // Only the returned bytes can be persisted. Values are replaced before encoding.
 func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
@@ -118,9 +125,7 @@ func Record(approvedOrigin string, samples []Sample) ([]byte, error) {
 	var session string
 	for i, sample := range samples {
 		req, res := sample.Request, sample.Response
-		if req == nil || req.Context().Err() != nil || req.URL == nil || req.URL.Opaque != "" || network.Origin(req.URL) != approvedOrigin || req.Method != http.MethodGet || req.Body != nil && req.Body != http.NoBody ||
-			req.ContentLength != 0 || len(req.Trailer) != 0 || len(req.TransferEncoding) != 0 ||
-			req.Host != "" && req.Host != req.URL.Host || !headers(req.Header, "Cookie", "User-Agent", "Accept-Encoding") {
+		if !captureRequest(req, approvedOrigin) {
 			return nil, api.Denied
 		}
 		step := Exchange{URL: address(req.URL.String()), WaitMS: sample.WaitMS}

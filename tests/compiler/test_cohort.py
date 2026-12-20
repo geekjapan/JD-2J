@@ -294,7 +294,7 @@ class Cohort(unittest.TestCase):
     def test_reference_waits_for_handler(self):
         stopping = Event()
 
-        class Server(features.FixtureServer):
+        class Server(features.replay.FixtureServer):
             def shutdown(self):
                 stopping.set()
                 super().shutdown()
@@ -316,7 +316,7 @@ class Cohort(unittest.TestCase):
 
         item = sample()[0]['entries'][7]
         with (
-            patch.object(features, 'FixtureServer', Server),
+            patch.object(features.replay, 'FixtureServer', Server),
             patch.object(features.replay, 'Replay', Handler),
             patch.object(features.replay, 'sidecar', invoke),
         ):

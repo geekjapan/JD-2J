@@ -196,7 +196,13 @@ func TestSyntheticProvenance(t *testing.T) {
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/one", nil)
 	wrong, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/two", nil)
 	fixture := Exchange{URL: origin + "/one", Code: 200, Body: "same"}
-	for _, attached := range []*http.Request{nil, wrong} {
+	host, body, trailer, chunked, cookie := req.Clone(t.Context()), req.Clone(t.Context()), req.Clone(t.Context()), req.Clone(t.Context()), req.Clone(t.Context())
+	host.Host = "elsewhere.invalid"
+	body.Body = io.NopCloser(strings.NewReader(marker))
+	trailer.Trailer = http.Header{"Authorization": {marker}}
+	chunked.TransferEncoding = []string{"chunked"}
+	cookie.Header.Set("Cookie", marker)
+	for _, attached := range []*http.Request{nil, wrong, host, body, trailer, chunked, cookie} {
 		res := &http.Response{Request: attached, StatusCode: 200, ContentLength: 4, Body: io.NopCloser(strings.NewReader("same"))}
 		if _, err := RecordSynthetic(origin, []Sample{{Request: req, Response: res}}, []Exchange{fixture}); err != api.Denied {
 			t.Fatal("detached response", err)

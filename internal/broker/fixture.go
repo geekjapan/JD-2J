@@ -38,9 +38,9 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]by
 	copies := make([]Sample, len(samples))
 	for i, s := range samples {
 		res := s.Response
-		if s.Request == nil || s.Request.URL == nil || s.Request.URL.String() != fixtures[i].URL ||
-			res == nil || res.Request == nil || res.Request.URL == nil || res.Request.URL.String() != fixtures[i].URL ||
-			res.Request.Method != s.Request.Method || !headers(res.Request.Header, "User-Agent", "Accept-Encoding") {
+		if !captureRequest(s.Request, origin) || s.Request.URL.String() != fixtures[i].URL ||
+			res == nil || !captureRequest(res.Request, origin) || res.Request.URL.String() != fixtures[i].URL ||
+			res.Request.Header.Get("Cookie") != "" || s.Request.Header.Get("Cookie") != "" {
 			return nil, api.Denied
 		}
 		if !validFixture(fixtures[i]) || s.Err != nil || res.Body == nil || res.ContentLength != int64(len(fixtures[i].Body)) ||
