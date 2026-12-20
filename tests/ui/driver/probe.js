@@ -70,6 +70,8 @@ async function run() {
     await signal("size-"+document.documentElement.clientWidth+"-"+window.innerHeight);
     return;
   }
+  // Exercise the window past the point where a hidden macOS WebView can suspend its driver.
+  const desktopTick = config.mode==="desktop" && new Promise(resolve=>setTimeout(resolve,12000));
   stage="labels";
   if (config.mode==="browser") check(document.documentElement.clientWidth<=500);
   check(document.documentElement.lang==="ja" && id("notice").getAttribute("role")==="status");
@@ -200,6 +202,11 @@ async function run() {
   check(document.activeElement===accounts.elements.account);
   window.confirm=confirm;
   await signal("mapped");
+  if (desktopTick) {
+    stage="window-timer";
+    await desktopTick;
+    check(!id("workspace").hidden && id("connection").textContent==="接続中");
+  }
   await page("queue");
   await add("/busy","background.bin");
   await until("background",()=>id("composer").hidden && row()?.dataset.state==="running" && row().querySelector("progress").value>0);
