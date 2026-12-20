@@ -20,14 +20,48 @@ class Entries(unittest.TestCase):
         dest = cls.src / 'jd/plugins'
         (dest / 'decrypter').mkdir(parents=True)
         (dest / 'hoster').mkdir()
-        (dest / 'PluginForDecrypt.java').write_text('package jd.plugins; public class PluginForDecrypt {}')
+        (dest / 'Plugin.java').write_text(
+            'package jd.plugins; public class Plugin { public int common(){return 4;} }'
+        )
+        (dest / 'CryptedLink.java').write_text('package jd.plugins; public class CryptedLink {}')
+        control = cls.src / 'jd/controlling'
+        (control / 'linkcrawler').mkdir(parents=True)
+        (control / 'ProgressController.java').write_text(
+            'package jd.controlling; public class ProgressController {}'
+        )
+        (control / 'linkcrawler/CrawledLink.java').write_text(
+            'package jd.controlling.linkcrawler; public class CrawledLink {}'
+        )
+        (dest / 'PluginForDecrypt.java').write_text("""
+package jd.plugins;
+public abstract class PluginForDecrypt extends Plugin {
+    public abstract java.util.ArrayList<String> decryptIt(CryptedLink a, jd.controlling.ProgressController b);
+    public java.util.ArrayList<String> decryptIt(jd.controlling.linkcrawler.CrawledLink c) { return null; }
+}
+""")
+        cls.crawler = 'jd.plugins.decrypter.Both'
+        cls.crawler_source = dest / 'decrypter/Both.java'
+        cls.crawler_source.write_text("""
+package jd.plugins.decrypter;
+class Narrow extends java.util.ArrayList<String> { private static final long serialVersionUID = 1L; }
+public class Both extends jd.plugins.PluginForDecrypt {
+    public java.util.ArrayList<String> decryptIt(jd.plugins.CryptedLink a, jd.controlling.ProgressController b) {
+        boolean matched = "abc".matches("ab.*");
+        return null;
+    }
+    public Narrow decryptIt(jd.controlling.linkcrawler.CrawledLink c) {
+        while (true) {}
+    }
+}
+""")
+        (cls.folder / 'owners.txt').write_bytes((cls.crawler + '\njd.plugins.hoster.Own\n').encode())
         (dest / 'Account.java').write_text('package jd.plugins; public class Account {}')
         (dest / 'DownloadLink.java').write_text(
             'package jd.plugins; public class DownloadLink {public enum AvailableStatus { TRUE }}'
         )
         (dest / 'PluginForHost.java').write_text("""
 package jd.plugins;
-public abstract class PluginForHost {
+public abstract class PluginForHost extends Plugin {
     public abstract DownloadLink.AvailableStatus requestFileInformation(DownloadLink link);
     public abstract void handleFree(DownloadLink link);
     public void handlePremium(DownloadLink link, Account account) {}
@@ -44,6 +78,7 @@ public class Own extends Parent {
     public DownloadLink.AvailableStatus requestFileInformation(DownloadLink link) {
         return DownloadLink.AvailableStatus.TRUE;
     }
+    public void requestFileInformation(String other) { while (true) {} }
     public void handleFree(String other) {}
     private void handleFree(int hidden) {}
     public static void ignore() {}
@@ -123,7 +158,7 @@ public class Own extends Parent {
         )
 
     def test_declared_and_inherited(self):
-        self.assertEqual(len(self.index[self.owner]['declarations']), 2)
+        self.assertEqual(len(self.index[self.owner]['declarations']), 3)
         self.assertEqual([m['status'] for m in self.points], ['awaiting_review', 'parent', 'framework'])
         self.assertEqual(self.points[1]['owner'], 'jd.plugins.hoster.Parent')
         self.assertEqual(self.points[1]['position'], '5:5')
@@ -158,7 +193,7 @@ public class Own extends Parent {
 
     def test_partial_is_not_class_compatibility(self):
         self.points[0].update(status='generated', hashes=dict(ir='a'))
-        prior = {(self.owner, self.method['entry']): self.method}
+        prior = {(self.owner, self.method['entry'], self.method['signature']): self.method}
         original = {self.owner: dict(hashes=dict(ir='a'))}
         report = entries.summarize(self.index, prior, original)
         self.assertEqual(report['tested_features'], 1)
@@ -175,10 +210,16 @@ public class Own extends Parent {
     def test_entry_compilation(self):
         point, item = entries.approved(self.index, self.plan, self.rights, {})[0]
         source = self.src / 'jd/plugins/hoster/Own.java'
-        result = subprocess.run(
+        result = self.translate(item, source)
+        self.assertEqual(result.returncode, 0)
+        self.check_translation(point, item, result)
+
+    def translate(self, item, source):
+        return subprocess.run(
             [
                 'java',
                 '-Djd2j.typed=true',
+                '-Djd2j.entry=' + entries.cohort.features.selection(item),
                 '-Djd2j.features=true',
                 '-cp',
                 self.folder,
@@ -186,17 +227,18 @@ public class Own extends Parent {
                 source,
                 self.src,
                 'r54386',
-                self.owner,
+                item['owner'],
                 item['entry'],
             ],
             capture_output=True,
-            check=True,
             timeout=30,
         )
+
+    def check_translation(self, point, item, result):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             features = entries.cohort.features
-            features.save_translation(result, out)
+            features.save_translation(result, out, item)
             binding = out / 'entry.sha256'
             binding.write_text(features.entry_receipt(item, out), encoding='ascii')
             self.assertRaisesRegex(
@@ -229,13 +271,78 @@ public class Own extends Parent {
                 Rejected, 'changed_translation', entries.compile_entry, point, item, self.folder, out, ()
             )
 
+    def test_crawler_overloads(self):
+        digest = sha256(self.crawler_source.read_bytes()).hexdigest()
+        owner = self.crawler
+        records = {
+            owner: dict(
+                self.records[self.owner],
+                kind='DecrypterPlugin',
+                parents=['jd.plugins.PluginForDecrypt'],
+                source=dict(sha256=digest),
+            )
+        }
+        index = entries.resolve(records, self.classes)
+        first, second = index[owner]['entries']
+        self.assertEqual([m['entry'] for m in index[owner]['other_methods']], ['common'])
+        self.assertEqual([m['owner'] for m in (first, second)], [owner, owner])
+        self.assertTrue(second['signature'].endswith('jd.plugins.decrypter.Narrow'))
+        self.assertTrue(second['contract'].endswith('java.util.ArrayList'))
+        previous = {(owner, 'decryptIt', first['signature']): dict(origins=['https://reviewed.invalid'])}
+        rights = {'src/jd/plugins/decrypter/Both.java': dict(self.proof, sha256=digest)}
+        review = [
+            dict(
+                self.method,
+                owner=owner,
+                entry='decryptIt',
+                sha256=digest,
+                signature=m['signature'],
+                position=m['position'],
+            )
+            for m in (first, second)
+        ]
+        self.assertEqual(
+            len(entries.approved(index, dict(self.plan, entries=review[:1]), rights, previous)), 1
+        )
+        both = entries.approved(index, dict(self.plan, entries=review), rights, previous)
+        self.assertNotEqual(both[0][1]['origins'], both[1][1]['origins'])
+        features = entries.cohort.features
+        for i, (point, item) in enumerate(both):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                result = self.translate(item, self.crawler_source)
+                self.assertEqual(result.returncode, 2 if i else 0)
+                self.assertRaisesRegex(
+                    ValueError,
+                    'declaration mismatch',
+                    features.save_translation,
+                    result,
+                    folder,
+                    both[1 - i][1],
+                )
+                features.save_translation(result, folder, item)
+                (folder / 'entry.sha256').write_text(features.entry_receipt(item, folder), encoding='ascii')
+                entries.compile_entry(point, item, self.folder, folder, ())
+                self.assertEqual(point['reason'], ['unreviewed_pattern', 'unsupported_syntax'][i])
+                self.assertTrue(point['failure_at'].startswith(['6:', '10:'][i]))
+        self.assertNotEqual(
+            self.translate(dict(review[0], position=review[1]['position']), self.crawler_source).returncode, 0
+        )
+        first.update(status='generated', hashes={'ir': 'ok'})
+        self.assertEqual(
+            entries.summarize(index, previous, {owner: dict(hashes={'ir': 'ok'})})['tested_features'], 1
+        )
+
     def test_invalid_declarations(self):
+        partial = deepcopy(self.classes)
+        del partial[self.owner]['members'][(self.owner, self.method['entry'], self.method['signature'])]
+        self.assertRaisesRegex(Rejected, 'incomplete_declarations', entries.resolve, self.records, partial)
         missing = deepcopy(self.classes)
         del missing['jd.plugins.PluginForHost']['methods'][entries.SLOTS['HostPlugin'][0]]
         self.assertRaises(Rejected, entries.resolve, self.records, missing)
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)
-            for name in ('classes.tsv', 'methods.tsv', 'errors.tsv'):
+            for name in ('classes.tsv', 'methods.tsv', 'errors.tsv', 'members.tsv'):
                 (target / name).write_bytes((self.folder / name).read_bytes())
             with (target / 'methods.tsv').open('ab') as out:
                 out.write((self.folder / 'methods.tsv').read_bytes().splitlines(keepends=True)[-1])

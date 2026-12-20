@@ -37,7 +37,7 @@ def declarations(folder):
         owner = row['class']
         if owner in classes:
             raise Rejected('duplicate_class')
-        classes[owner] = dict(file=row['file'], position=row['position'], methods={})
+        classes[owner] = dict(file=row['file'], position=row['position'], methods={}, members={})
     for row in rows(folder / 'methods.tsv'):
         owner = row['class']
         slot = row['name'], row['signature']
@@ -58,11 +58,22 @@ def declarations(folder):
             position=pos,
             implementation=row['implementation'],
         )
+    for row in rows(folder / 'members.tsv'):
+        owner, source = row['class'], row['owner']
+        group = classes[owner]['members']
+        key = source, row['name'], row['signature']
+        method = classes[source]['methods'].get(key[1:])
+        if key in group or not method or method['implementation'] != row['implementation']:
+            raise Rejected('invalid_member')
+        group[key] = dict(method, contract=row['contract'])
     return classes
 
 
 def resolve(records, classes):
     index = {}
+    expected = {owner for owner, item in records.items() if item['level'] == 'L1'}
+    if not expected.issubset(classes):
+        raise Rejected('incomplete_hierarchy')
     for owner, item in sorted(records.items()):
         if item['level'] != 'L1':
             continue
@@ -72,12 +83,26 @@ def resolve(records, classes):
             raise Rejected('incomplete_hierarchy')
         points = []
         held = item['rights']['decision'] != 'needs-method-review'
-        for slot in SLOTS[item['kind']]:
-            if slot not in classes[base]['methods']:
+        slots = SLOTS[item['kind']]
+        effective, other = {}, []
+        group = classes[owner]
+        if {key[1:] for key in group['members'] if key[0] == owner} != group['methods'].keys():
+            raise Rejected('incomplete_declarations')
+        for method in group['members'].values():
+            source = method['owner']
+            if source not in chain and source != 'jd.plugins.Plugin':
+                raise Rejected('unexpected_parent')
+            slot = method['entry'], method['contract']
+            if slot not in slots:
+                other.append(dict(method, status='rights_hold' if held else 'not_selected'))
+                continue
+            if slot in effective:
+                raise Rejected('ambiguous_member')
+            effective[slot] = method
+        for slot in slots:
+            if slot not in classes[base]['methods'] or slot not in effective:
                 raise Rejected('missing_contract')
-            method = next(
-                classes[name]['methods'][slot] for name in chain if slot in classes[name]['methods']
-            )
+            method = effective[slot]
             source = method['owner']
             if held:
                 reason = 'rights_hold'
@@ -96,6 +121,7 @@ def resolve(records, classes):
             parents=item['parents'],
             rights=item['rights'],
             entries=points,
+            other_methods=other,
             declarations=list(classes[owner]['methods'].values()),
             full_class='not-tested',
             redistribution='HOLD',
@@ -146,7 +172,7 @@ def approved(index, study, proofs, previous):
             or not re.fullmatch(r'jd\.plugins\.(?:hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII)
         ):
             raise Rejected('unapproved_entry')
-        prior = previous.get((owner, item['entry']), {})
+        prior = previous.get(key, {})
         source = dict(
             repository='jdownloader/trunk',
             revision='r54386',
@@ -183,9 +209,9 @@ def compile_entry(point, item, cache, folder, tools):
     try:
         result = cohort.compare(item, prepared, folder, tools)
     except Rejected as error:
-        if error.reason != 'unsupported_entry':
+        if error.reason not in ('unsupported_entry', 'unreviewed_pattern'):
             raise
-        result = dict(conversion='refused', reason=error.reason, position=point['position'])
+        result = dict(conversion='refused', reason=error.reason, position=error.position or point['position'])
     if result['conversion'] == 'refused':
         if not result['position']:
             raise Rejected('missing_position')
@@ -196,9 +222,18 @@ def compile_entry(point, item, cache, folder, tools):
 
 def summarize(index, previous, results):
     counts, slots, rejected, sources = Counter(), Counter(), Counter(), Counter()
-    if set(results) != {owner for owner, _ in previous} or not set(results).issubset(index):
+    if set(results) != {owner for owner, _, _ in previous} or not set(results).issubset(index):
         raise Rejected('invalid_regression')
+    members = Counter()
     for owner, record in index.items():
+        for method in record['other_methods'] + record['entries']:
+            source = method['owner']
+            if source == owner:
+                members['own'] += 1
+            elif source in survey.BASES or source == 'jd.plugins.Plugin':
+                members['framework'] += 1
+            else:
+                members['parent'] += 1
         reasons = []
         for point in record['entries']:
             status = point['status']
@@ -207,7 +242,7 @@ def summarize(index, previous, results):
             sources['own' if source == owner else 'framework' if source in survey.BASES else 'parent'] += 1
             if (
                 source == owner
-                and (owner, point['entry']) in previous
+                and (owner, point['entry'], point['signature']) in previous
                 and (status != 'generated' or point['hashes'] != results[owner]['hashes'])
             ):
                 raise Rejected('regeneration_mismatch')
@@ -227,12 +262,16 @@ def summarize(index, previous, results):
         reason = next((r for r in reasons if r != 'framework'), 'framework' if reasons else 'entries_only')
         counts[reason] += 1
         record['reason'] = reason
-        record['tested_methods'] = [name for name_owner, name in previous if name_owner == owner]
+        record['tested_methods'] = [name for name_owner, name, _ in previous if name_owner == owner]
+        record['tested_signatures'] = [
+            [name, sig] for name_owner, name, sig in previous if name_owner == owner
+        ]
     return dict(
         classes=len(index),
         reasons=counts,
         slots=slots,
         implementations=sources,
+        members=members,
         refusals=rejected,
         tested_features=len(previous),
         full_class_verified=0,
@@ -259,14 +298,17 @@ def run(cache, inventory, ledger, edges, comparison, review, baseline, destinati
         survey.private_output(cache, directory)
     digest, selection = reviewed(cache, review, 'entries')
     previous_digest, plan = reviewed(cache, baseline, 'L1')
-    prior = {(i['owner'], i['entry']): i for i in plan['entries']}
     inputs = (cache, inventory, ledger, edges, comparison)
     records = survey.inspect(*inputs)['records']
     proofs = batch.checked_rows(ledger, batch.read(batch.DATA / 'plugins.json')['sha256']['rights.jsonl'])
     rights = {r['path']: r for r in proofs if r['project'] == 'trunk'}
     cohort.check_scope(plan, records, rights, 'L1')
-    launch(cache, 'entries', destination)
+    prior = {(i['owner'], i['entry'], cohort.feature.SIGNALS[i['entry']][0]): i for i in plan['entries']}
+    targets = sorted(name for name, record in records.items() if record['level'] == 'L1')
+    launch(cache, 'entries', destination, entry_owners=targets)
     coverage.private_input(cache, destination, tree=True)
+    if (destination / 'owners.txt').read_text(encoding='ascii').splitlines() != targets:
+        raise Rejected('changed_owners')
     index = resolve(records, declarations(destination))
     if Counter(i['kind'] for i in index.values()) != {'HostPlugin': 84, 'DecrypterPlugin': 20}:
         raise Rejected('inventory_mismatch')

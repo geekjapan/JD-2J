@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.util.*;
 import javax.lang.model.element.*;
 import javax.lang.model.type.TypeKind;
+import javax.lang.model.util.ElementFilter;
 import javax.lang.model.util.Types;
 import javax.tools.*;
 
@@ -171,6 +172,38 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         }
     }
 
+    private static void members(JavacTask task, Path out) throws IOException {
+        var elements = task.getElements();
+        var types = task.getTypes();
+        var bases = List.of(elements.getTypeElement("jd.plugins.PluginForHost"),
+                elements.getTypeElement("jd.plugins.PluginForDecrypt"));
+        try (var file = Files.newBufferedWriter(out.resolve("members.tsv"))) {
+            row(file, "class", "owner", "name", "signature", "contract", "implementation");
+            for (String name : Files.readAllLines(out.resolve("owners.txt"))) {
+                var type = elements.getTypeElement(name);
+                var base = bases.stream().filter(b -> types.isSubtype(types.erasure(type.asType()),
+                        types.erasure(b.asType()))).findFirst().orElseThrow();
+                var contracts = ElementFilter.methodsIn(base.getEnclosedElements());
+                for (var method : ElementFilter.methodsIn(elements.getAllMembers(type))) {
+                    var flags = method.getModifiers();
+                    String owner = method.getEnclosingElement().toString();
+                    if (flags.contains(Modifier.STATIC) || owner.equals("java.lang.Object")
+                            || (!flags.contains(Modifier.PUBLIC) && !flags.contains(Modifier.PROTECTED))) continue;
+                    String contract = "";
+                    for (var slot : contracts) {
+                        if (!method.getSimpleName().equals(slot.getSimpleName())) continue;
+                        if (method.equals(slot) || elements.overrides(method, slot, type)) {
+                            if (!contract.isEmpty()) throw new IOException("ambiguous contract");
+                            contract = types.erasure(slot.asType()).toString();
+                        }
+                    }
+                    row(file, name, owner, method.getSimpleName().toString(), types.erasure(method.asType()).toString(),
+                            contract, flags.contains(Modifier.ABSTRACT) ? "abstract" : "body");
+                }
+            }
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         Path root = Path.of(args[0]).toAbsolutePath().normalize();
         Path out = Path.of(args[1]);
@@ -186,7 +219,7 @@ public final class Analyze extends TreePathScanner<Void, Void> {
         }
         boolean entries = args.length == 4 && args[3].equals("entries");
         if (entries) {
-            for (String base : List.of("PluginForHost", "PluginForDecrypt"))
+            for (String base : List.of("Plugin", "PluginForHost", "PluginForDecrypt"))
                 inputs.add(root.resolve("jd/plugins/" + base + ".java"));
         }
         var compiler = ToolProvider.getSystemJavaCompiler();
@@ -215,6 +248,7 @@ public final class Analyze extends TreePathScanner<Void, Void> {
                 if (entries) scan.declarations();
                 else scan.scan(unit, null);
             }
+            if (entries) members(task, out);
             row(errors, "file", "line", "code");
             for (var d : diagnostics.getDiagnostics()) if (d.getKind() == Diagnostic.Kind.ERROR)
                 row(errors, d.getSource() == null ? "?" : root.relativize(Path.of(d.getSource().toUri())).toString(),
