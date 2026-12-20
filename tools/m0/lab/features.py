@@ -82,7 +82,7 @@ def main():
     raw = Path('/study.json').read_bytes()
     if sha256(raw).hexdigest() != os.environ['REVIEW']:
         raise ValueError('changed review')
-    doc = json.loads(raw)
+    doc = replay.read_record(raw)
     with HTTPServer(('127.0.0.1', 0), replay.Replay) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

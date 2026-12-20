@@ -1,4 +1,5 @@
 from base64 import b64encode
+from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -6,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from compiler import feature, survey
+from compiler import cohort, feature, survey
 from compiler.driver import ROOT, build, diagnose, generate, invoke, wasm
 from compiler.lower import Rejected
 
@@ -27,8 +28,11 @@ class Survey(unittest.TestCase):
                 dict(edge, source='base', target='Inherited'),
                 edge,
                 edge,
-                dict(edge, source='second'),
+                dict(edge, source='second', position='file:5:7'),
+                dict(edge, source='second', position='file:8:7'),
+                dict(kind='unresolved-call', source='second'),
             ],
+            {'second': Counter({'5:7': 1})},
         )
         self.assertEqual(
             calls,
@@ -36,8 +40,11 @@ class Survey(unittest.TestCase):
                 dict(
                     signature='Thing#use()void',
                     family='other',
-                    in_baseline=True,
-                    sites=3,
+                    baseline_sites=1,
+                    baseline_classes=1,
+                    outside_sites=3,
+                    outside_classes=2,
+                    sites=4,
                     classes=2,
                     L1=1,
                     L2=1,
@@ -45,7 +52,9 @@ class Survey(unittest.TestCase):
             ],
         )
         self.assertEqual(items['first']['parent_calls'], ['Inherited#use()void'])
-        self.assertRaises(Rejected, survey.analyze, items, [edge])
+        self.assertEqual(items['second']['unresolved'], {'unresolved-call': 1})
+        self.assertEqual(items['first']['unresolved'], {})
+        self.assertRaises(Rejected, survey.analyze, items, [edge], {})
         self.assertRaises(Rejected, survey.ancestry, 'first', dict(first='second', second='first'))
 
     def test_no_implicit_permission(self):
@@ -124,6 +133,30 @@ class Feature(unittest.TestCase):
         if proc.returncode:
             raise diagnose(proc.stderr)
         return proc.stdout
+
+    def test_unsupported_java_regex(self):
+        path = self.root / 'Signals.java'
+        path.write_bytes(self.file.read_bytes().replace(b'doc-[0-9]{2}', b'doc-[0-9]++'))
+        tree = subprocess.check_output(
+            [*self.java, 'Translate', path, self.root, 'r1', 'fixture.Signals', 'getURLTitle'],
+            timeout=30,
+        )
+        source = path.read_bytes()
+        item = dict(
+            source=dict(self.source, sha256=sha256(source).hexdigest()),
+            entry='getURLTitle',
+            kind='hoster',
+            origins=['https://fixture.invalid'],
+            registered=None,
+            patterns=[('doc-[0-9]++', 0)],
+        )
+        original = dict(requests=[], scalar=dict(kind='null', value=''))
+        prepared = source, tree, [original], [[]], [[]]
+        result = cohort.compare(item, prepared, self.root, [self.compiler, self.observer])
+        self.assertEqual(result['conversion'], 'refused')
+        self.assertEqual(result['reason'], 'semantic_mismatch')
+        self.assertRegex(result['position'], r'^[1-9]\d*:[1-9]\d*$')
+        self.assertEqual(result['variants']['dsl'][0]['status'], 'not-run')
 
     def test_two_backends(self):
         url = 'https://fixture.invalid'

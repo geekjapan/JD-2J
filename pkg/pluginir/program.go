@@ -306,6 +306,9 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 				return bad
 			}
 			re, err := regexp.Compile(n.Args[1].Text)
+			if err != nil && (n.Op == "capture" || n.Op == "find") {
+				return &Diagnostic{n.Args[1].At, api.Unsupported}
+			}
 			if err != nil || n.Op == "regex" && re.NumSubexp() != 1 || n.Op != "regex" && re.NumSubexp() > 16 {
 				return bad
 			}

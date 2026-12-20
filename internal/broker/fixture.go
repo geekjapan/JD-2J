@@ -17,13 +17,14 @@ type fixtureRecording struct {
 	SHA256  []string        `json:"sha256"`
 }
 
-func validFixture(body string) bool {
-	return len(body) > 0 && len(body) <= 65536 && utf8.ValidString(body)
+func validFixture(f Exchange) bool {
+	return len(f.Body) > 0 && len(f.Body) <= 65536 && utf8.ValidString(f.Body) &&
+		(f.Code == 200 || f.Code == 404) && f.Location == "" && f.SetCookie == "" && f.Cookie == "" && f.Failure == ""
 }
 
 // RecordSynthetic consumes loopback response bodies. The caller provides the
 // reviewed fixtures independently and retains responsibility for closing bodies.
-func RecordSynthetic(origin string, samples []Sample, fixtures []string) ([]byte, error) {
+func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]byte, error) {
 	u, err := network.Parse(origin)
 	if err != nil || !net.ParseIP(u.Hostname()).IsLoopback() || len(samples) != len(fixtures) || len(samples) > 64 {
 		return nil, api.Denied
@@ -31,9 +32,9 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []string) ([]byte
 	copies := make([]Sample, len(samples))
 	for i, s := range samples {
 		res := s.Response
-		if !validFixture(fixtures[i]) || s.Err != nil || res == nil || res.Body == nil || res.ContentLength != int64(len(fixtures[i])) ||
-			res.StatusCode != 200 && res.StatusCode != 404 || !headers(res.Header, "Content-Length", "Date", "Content-Type") ||
-			res.Header.Get("Content-Length") != "" && res.Header.Get("Content-Length") != strconv.Itoa(len(fixtures[i])) {
+		if !validFixture(fixtures[i]) || s.Err != nil || res == nil || res.Body == nil || res.ContentLength != int64(len(fixtures[i].Body)) ||
+			res.StatusCode != fixtures[i].Code || !headers(res.Header, "Content-Length", "Date", "Content-Type") ||
+			res.Header.Get("Content-Length") != "" && res.Header.Get("Content-Length") != strconv.Itoa(len(fixtures[i].Body)) {
 			return nil, api.Denied
 		}
 		r := *res
@@ -53,12 +54,15 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []string) ([]byte
 	hashes := make([]string, len(fixtures))
 	for i, expected := range fixtures {
 		res := samples[i].Response
-		body, err := io.ReadAll(io.LimitReader(res.Body, int64(len(expected))+1))
-		if err != nil || string(body) != expected {
+		step := &record.Replay.Steps[i]
+		step.HeaderBytes = headerBytes(res.Header)
+		body, err := io.ReadAll(io.LimitReader(res.Body, int64(len(expected.Body))+1))
+		step.Body = string(body)
+		if err != nil || *step != expected {
 			return nil, api.Denied
 		}
 		hashes[i] = api.Sum(body)
-		record.Replay.Steps[i].HeaderBytes = headerBytes(res.Header)
+		step.Body = ""
 	}
 	encoded, err = json.Marshal(record)
 	if err != nil {
@@ -67,8 +71,8 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []string) ([]byte
 	return json.Marshal(fixtureRecording{"jd2j-fixtures/1", encoded, hashes})
 }
 
-// OpenSynthetic binds sanitized steps to the caller's exact ordered fixture bytes.
-func OpenSynthetic(raw []byte, fixtures []string) (Replay, error) {
+// OpenSynthetic checks sanitized requests, response metadata and bodies against an independent sequence.
+func OpenSynthetic(raw []byte, fixtures []Exchange) (Replay, error) {
 	doc, err := api.Decode[fixtureRecording](raw)
 	if err != nil || doc.Format != "jd2j-fixtures/1" || len(doc.SHA256) != len(fixtures) {
 		return Replay{}, api.Invalid
@@ -77,12 +81,12 @@ func OpenSynthetic(raw []byte, fixtures []string) (Replay, error) {
 	if err != nil || len(replay.Steps) != len(fixtures) {
 		return Replay{}, api.Invalid
 	}
-	for i, body := range fixtures {
+	for i, expected := range fixtures {
 		s := &replay.Steps[i]
-		if !validFixture(body) || doc.SHA256[i] != api.Sum([]byte(body)) || s.Code != 200 && s.Code != 404 || s.Location != "" || s.SetCookie != "" {
+		s.Body = expected.Body
+		if !validFixture(expected) || *s != expected || doc.SHA256[i] != api.Sum([]byte(expected.Body)) {
 			return Replay{}, api.Denied
 		}
-		s.Body = body
 	}
 	return replay, nil
 }

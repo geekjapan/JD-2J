@@ -116,7 +116,15 @@ def compare(inspector, base, oracles):
     return observations, failures
 
 
-def selected_calls(comparison, records):
+def call_positions(node):
+    if isinstance(node, list) and node:
+        if node[0] in ('METHOD_INVOCATION', 'NEW_CLASS'):
+            yield node[1]
+        for child in node[3:]:
+            yield from call_positions(child)
+
+
+def selected_calls(comparison, records, positions=None):
     chosen = {}
     for owner, (job, _) in lab.ENTRIES.items():
         selections = []
@@ -137,6 +145,10 @@ def selected_calls(comparison, records):
                 or [m['name'] for m in methods] != records[owner]['scope']['methods']
             ):
                 raise Rejected('dependency_mismatch')
+            if positions is not None:
+                calls = Counter(pos for method in typed[4] for pos in call_positions(method[2]))
+                if positions.setdefault(owner, calls) != calls:
+                    raise Rejected('dependency_mismatch')
             selections.append({d for m in methods for d in m['dependencies'] if '(' in d})
         if len(selections) == 2 and selections[0] != selections[1]:
             raise Rejected('dependency_mismatch')
@@ -266,7 +278,7 @@ def private_input(cache, path, *, tree=False):
             raise Rejected('private_inputs_required')
 
 
-def baseline(cache, inventory, ledger, edges, comparison):
+def baseline(cache, inventory, ledger, edges, comparison, positions=None):
     for path in (inventory, ledger, edges):
         private_input(cache, path)
     private_input(cache, comparison, tree=True)
@@ -292,7 +304,7 @@ def baseline(cache, inventory, ledger, edges, comparison):
         records=records,
     ):
         raise Rejected('comparison_mismatch')
-    references(records, rows(edges), selected_calls(comparison, records))
+    references(records, rows(edges), selected_calls(comparison, records, positions))
     if batch.digest(edges) != hashes['edges.tsv']:
         raise Rejected('snapshot_mismatch')
     return records, oracles, snap, hashes, items, rights

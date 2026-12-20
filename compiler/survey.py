@@ -48,34 +48,54 @@ def ancestry(owner, parents):
     return chain
 
 
-def analyze(records, edges):
+def analyze(records, edges, positions):
     parents = {}
     sites = defaultdict(Counter)
+    baseline = defaultdict(Counter)
+    unresolved = defaultdict(Counter)
     for edge in edges:
-        source = edge['source']
-        if edge['kind'] == 'extends':
+        source, kind = edge['source'], edge['kind']
+        if kind == 'extends':
             if parents.setdefault(source, edge['target']) != edge['target']:
                 raise Rejected('ambiguous_parent')
-        elif edge['kind'] in CALL:
-            sites[source][edge['target'] + '#' + edge['method']] += 1
+        elif kind.startswith('unresolved-'):
+            unresolved[source][kind] += 1
+        elif kind in CALL:
+            sig = edge['target'] + '#' + edge['method']
+            sites[source][sig] += 1
+            if source in positions:
+                point = ':'.join(edge['position'].rsplit(':', 2)[-2:])
+                if point in positions[source]:
+                    baseline[source][sig] += 1
+                    positions[source][point] -= 1
     signatures = defaultdict(Counter)
-    tested = set()
     for owner, row in records.items():
-        if sorted(sites[owner]) != row['api_surface']:
+        if (
+            sorted(sites[owner]) != row['api_surface']
+            or sorted(baseline[owner]) != row['scoped_references']
+            or any(positions.get(owner, {}).values())
+        ):
             raise Rejected('dependency_mismatch')
-        tested.update(row['scoped_references'])
         chain = row['parents'] = ancestry(owner, parents)
         row['parent_calls'] = sorted({s for p in chain if p not in BASES for s in sites[p]})
         row['calls'] = sum(sites[owner].values())
+        row['baseline_calls'] = sum(baseline[owner].values())
+        row['unresolved'] = dict(unresolved[owner])
         for sig, count in sites[owner].items():
+            scoped = baseline[owner][sig]
             freq = signatures[sig]
             freq['sites'] += count
             freq['classes'] += 1
+            freq['baseline_sites'] += scoped
+            freq['baseline_classes'] += scoped > 0
+            freq['outside_sites'] += count - scoped
+            freq['outside_classes'] += count > scoped
             freq[row['level']] += 1
     return [
-        dict(signature=sig, family=component(sig.split('#')[0]), in_baseline=sig in tested, **counts)
+        dict(signature=sig, family=component(sig.split('#')[0]), **counts)
         for sig, counts in sorted(
-            signatures.items(), key=lambda pair: (-pair[1]['classes'], -pair[1]['sites'], pair[0])
+            signatures.items(),
+            key=lambda pair: (-pair[1]['outside_classes'], -pair[1]['outside_sites'], pair[0]),
         )
     ]
 
@@ -93,8 +113,9 @@ def priority(entry):
 
 
 def inspect(cache, inventory, ledger, edges, comparison):
+    positions = {}
     records, oracles, snap, hashes, items, rights = coverage.baseline(
-        cache, inventory, ledger, edges, comparison
+        cache, inventory, ledger, edges, comparison, positions
     )
     if not all(oracles.values()) or any(
         row['variants'][rt]['status'] != 'equal'
@@ -112,7 +133,7 @@ def inspect(cache, inventory, ledger, edges, comparison):
             raise Rejected('invalid_source')
         row['branches'] = item['branches']
         row['rights'] = review(item, by_path[item['ledger_path']], batch.digest(path))
-    api = analyze(records, rows(edges))
+    api = analyze(records, rows(edges), positions)
     if batch.digest(edges) != hashes['edges.tsv']:
         raise Rejected('snapshot_mismatch')
     for n, (_, row) in enumerate(sorted(records.items(), key=priority), 1):
@@ -133,7 +154,14 @@ def totals(data):
     return dict(
         candidates=len(records),
         levels=levels,
-        outside_baseline=sum(not call['in_baseline'] for call in data['signatures']),
+        outside_baseline=sum(not call['baseline_sites'] for call in data['signatures']),
+        mixed=sum(bool(c['baseline_sites'] and c['outside_sites']) for c in data['signatures']),
+        baseline_sites=sum(c['baseline_sites'] for c in data['signatures']),
+        outside_sites=sum(c['outside_sites'] for c in data['signatures']),
+        baseline_classes=sum(r['baseline_calls'] > 0 for r in records.values()),
+        outside_classes=sum(r['calls'] > r['baseline_calls'] for r in records.values()),
+        unresolved_sites=sum(sum(r['unresolved'].values()) for r in records.values()),
+        unresolved_classes=sum(bool(r['unresolved']) for r in records.values()),
         signatures=len(data['signatures']),
         direct_sites=sum(row['calls'] for row in records.values()),
     )

@@ -236,6 +236,32 @@ def prepare(item, source, folder):
     return original, translation, java, responses, steps
 
 
+def observe(executable, message, entry, case, reference):
+    try:
+        reply = lab.read_observation(driver.invoke(executable, message, '-feature'), packaged=True)
+        result = projection(entry, case, reply)
+        if same(reference, result):
+            return dict(status='equal', reason=None, result=result)
+        return dict(status='different', reason='observation', result=result)
+    except Rejected as fault:
+        reason = fault.reason
+        if reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
+            raise
+        if reason in ('different_requests', 'different_cookie'):
+            return dict(status='different', reason=reason, result=None)
+        if reason not in lab.FAULTS and not reason.startswith('load_'):
+            reason = 'runtime_exit'
+    except OSError:
+        return dict(status='not-run', reason='not-started', result=None)
+    except subprocess.TimeoutExpired:
+        reason = 'runtime_timeout'
+    except subprocess.SubprocessError:
+        reason = 'runtime_exit'
+    except (KeyError, ValueError, AttributeError, TypeError, RecursionError):
+        reason = 'runtime_invalid_output'
+    return dict(status='execution-error', reason=reason, result=None)
+
+
 def compare(item, prepared, folder, tools):
     original, typed, java, responses, replay = prepared
     registered = item['registered']
@@ -253,7 +279,10 @@ def compare(item, prepared, folder, tools):
             map(tuple, item['patterns']),
             tuple(registered) if registered else None,
         )
+        raw, dsl, _ = driver.generate(tools[0], program)
     except Rejected as fault:
+        if fault.reason == 'unsupported' and fault.position and item['patterns']:
+            fault = Rejected('semantic_mismatch', fault.position)
         if fault.reason not in (
             'unsupported_syntax',
             'unsupported_api',
@@ -272,7 +301,6 @@ def compare(item, prepared, folder, tools):
             responses=responses,
             variants={rt: [dict(status='not-run') for _ in java] for rt in batch.RUNTIMES},
         )
-    raw, dsl, _ = driver.generate(tools[0], program)
     binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
     hashes = {}
     for name, value in dict(ir=raw, typed=typed, **binaries).items():
@@ -285,20 +313,7 @@ def compare(item, prepared, folder, tools):
         for case, reference, reply_steps in zip(item['cases'], java, replay, strict=True):
             message = packet(program, case, reply_steps)
             message[rt] = b64encode(artifact).decode()
-            try:
-                reply = lab.read_observation(driver.invoke(tools[1], message, '-feature'), packaged=True)
-                result = projection(item['entry'], case, reply)
-                status = 'equal' if same(reference, result) else 'different'
-                reason = None if status == 'equal' else 'observation'
-            except Rejected as fault:
-                if fault.reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
-                    raise
-                result = None
-                reason = fault.reason
-                status = (
-                    'different' if reason in ('different_requests', 'different_cookie') else 'execution-error'
-                )
-            outcomes.append(dict(status=status, reason=reason, result=result))
+            outcomes.append(observe(tools[1], message, item['entry'], case, reference))
         results[rt] = outcomes
     return dict(
         conversion='generated',

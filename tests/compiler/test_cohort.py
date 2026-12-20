@@ -1,7 +1,10 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
+from http.server import HTTPServer
+import socket
+from threading import Thread
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -271,6 +274,59 @@ class Cohort(unittest.TestCase):
                     if edit in ('request', 'response', 'hash'):
                         self.assertEqual(cohort.batch.read(root / 'invalid-reference.json')['case'], 1)
                 self.assertFalse(list(root.glob('module.*')))
+
+    def test_bridge_evidence(self):
+        replay = features.replay
+        for raw in (
+            b'{"scalar":{"kind":"null","kind":"defect"}}',
+            b'{"scalar":null,"scalar":true}',
+            b'{"status":NaN}',
+        ):
+            self.assertRaises(ValueError, replay.read_record, raw)
+        with HTTPServer(('127.0.0.1', 0), replay.Replay) as server:
+            server.case = dict(job='feature', steps=[dict(path='/page', body='test', code=200)])
+            for request in [
+                'bad request with excess tokens\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: synthetic\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nAuthorization: synthetic\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nCookie: synthetic\r\n',
+                'GET /page HTTP/1.1\r\nHost: {host}\r\nHost: {host}\r\n',
+            ]:
+                server.events, server.responses = [], []
+                server.timeout = 3
+                thread = Thread(target=server.handle_request, daemon=True)
+                thread.start()
+                with socket.create_connection(server.server_address, timeout=3) as conn:
+                    conn.sendall((request.format(host=f'127.0.0.1:{server.server_port}') + '\r\n').encode())
+                    while conn.recv(4096):
+                        pass
+                thread.join(timeout=4)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(server.events, ['unexpected request'])
+                self.assertEqual(server.responses, [])
+
+    def test_observer_failures(self):
+        with patch(
+            'compiler.driver.invoke',
+            side_effect=[
+                FileNotFoundError(),
+                TimeoutExpired('test', 1),
+                b'{',
+                b'{"d":1,"d":2}',
+                b'{"result":{"plan":{}}}',
+            ],
+        ):
+            for status, reason in (
+                ('not-run', 'not-started'),
+                ('execution-error', 'runtime_timeout'),
+                ('execution-error', 'runtime_invalid_output'),
+                ('execution-error', 'runtime_invalid_output'),
+            ):
+                row = cohort.observe(None, {}, 'getURLTitle', {}, {})
+                self.assertEqual(row, dict(status=status, reason=reason, result=None))
+            self.assertRaisesRegex(
+                Rejected, 'runtime_unsafe_result', cohort.observe, None, {}, 'getURLTitle', {}, {}
+            )
 
     def test_replay_difference(self):
         item = dict(sample()[0]['entries'][0], source={})

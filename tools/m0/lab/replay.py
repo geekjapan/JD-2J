@@ -54,10 +54,25 @@ class Replay(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle_one_request(self):
+        before = len(self.server.events)
+        self.raw_requestline = b''
+        try:
+            super().handle_one_request()
+        finally:
+            if self.raw_requestline and len(self.server.events) == before:
+                self.server.events.append('unexpected request')
+
     def parse_request(self):
         if not super().parse_request():
             return False
-        if self.command != 'GET' or self.headers.get('Authorization') is not None:
+        if (
+            self.command != 'GET' or self.request_version not in ('HTTP/1.0', 'HTTP/1.1')
+            or self.headers.defects or len(self.headers.get_all('Host', [])) != 1
+            or len(self.headers.get_all('Cookie', [])) > 1
+            or any(k in self.headers for k in ('Authorization', 'Proxy-Authorization', 'Transfer-Encoding'))
+            or self.headers.get_all('Content-Length', ['0']) != ['0']
+        ):
             self.server.events.append('unexpected request')
             self.send_error(400)
             return False
@@ -95,6 +110,20 @@ class Replay(BaseHTTPRequestHandler):
             self.server.responses.append(dict(code=step['code'], sha256=sha256(body).hexdigest()))
 
 
+def read_record(raw):
+    def fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('duplicate field')
+        return result
+
+    def reject_number(_):
+        raise ValueError('expected integer')
+
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=fields,
+                      parse_constant=reject_number, parse_float=reject_number)
+
+
 def sidecar(record, port, timeout=30, *, feature=False):
     log = Path('/work/bridge.log')
     with log.open('wb') as out:
@@ -129,7 +158,7 @@ def sidecar(record, port, timeout=30, *, feature=False):
     results = [line[10:] for line in log.read_bytes().splitlines() if line.startswith(b'M0_RESULT ')]
     if len(results) != 1 or len(results[0]) > 4096:
         raise ValueError('missing or oversized response')
-    return json.loads(b64decode(results[0], validate=True))
+    return read_record(b64decode(results[0], validate=True))
 
 
 def run_java(case, server):
