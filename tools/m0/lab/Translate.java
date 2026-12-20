@@ -321,7 +321,9 @@ public final class Translate {
             String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
             String format = Boolean.getBoolean("jd2j.typed")
                     ? (Boolean.getBoolean("jd2j.features") ? "features/1" : "typed/1") : "m0.1";
-            System.out.println(json(List.of(format, args[2], args[3], digest, methods)));
+            String result = json(List.of(format, args[2], args[3], digest, methods));
+            System.out.write((result + "\n").getBytes(StandardCharsets.UTF_8));
+            if (System.out.checkError()) throw new java.io.IOException("output failure");
         }
     }
 }

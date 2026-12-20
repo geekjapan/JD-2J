@@ -161,10 +161,15 @@ class Feature(unittest.TestCase):
                 'String local = "K"; if (local.matches("(?i)k"))'.encode(),
             )
         )
-        tree = subprocess.check_output(
-            [*self.java, 'Translate', path, self.root, 'r1', 'fixture.Signals', 'getURLTitle'],
-            timeout=30,
-        )
+        args = [*self.java[1:], 'Translate', path, self.root, 'r1', 'fixture.Signals', 'getURLTitle']
+        tree = subprocess.check_output([self.java[0], *args], timeout=30)
+        self.assertIn('K'.encode(), tree)
+        for encoding in ('US-ASCII', 'windows-1252', 'UTF-8'):
+            with self.subTest(encoding=encoding):
+                self.assertEqual(
+                    subprocess.check_output([self.java[0], '-Dstdout.encoding=' + encoding, *args], timeout=30),
+                    tree,
+                )
         source = path.read_bytes()
         with self.assertRaisesRegex(Rejected, 'semantic_mismatch at 6:'):
             feature.translate(
