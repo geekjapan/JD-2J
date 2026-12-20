@@ -1,4 +1,3 @@
-import os
 import subprocess
 import sys
 import unittest
@@ -29,16 +28,40 @@ class ProcessMeasurement(unittest.TestCase):
             read.return_value = root.replace(b' 100 ', b' 0 ')
             with self.assertRaisesRegex(RuntimeError, 'creation time'):
                 native.memory(40)
+            read.return_value = b'44 40 0 101 helper.exe\n' + root
+            self.assertEqual(native.windows_processes()[44], (40, 0, 'helper.exe'))
+            with self.assertRaisesRegex(RuntimeError, 'child process'):
+                native.memory(40)
+            read.return_value = root.replace(b' 8192 ', b' 0 ')
+            with self.assertRaisesRegex(RuntimeError, 'measure RSS'):
+                native.memory(40)
             read.return_value = root + root
             with self.assertRaisesRegex(RuntimeError, 'duplicate'):
                 native.memory(40)
 
     def test_live_child_is_detected(self):
-        with subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE) as child:
+        # The sampler launches ps or PowerShell, so its own PID cannot be the subject.
+        script = """
+import subprocess, sys
+print('ready')
+if sys.stdin.readline():
+    with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE) as child:
+        print(child.pid)
+        sys.stdin.read()
+"""
+        with subprocess.Popen(
+            [sys.executable, '-u', '-c', script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        ) as worker:
             try:
+                self.assertEqual(worker.stdout.readline().strip(), 'ready')
+                self.assertGreater(native.memory(worker.pid), 0)
+                worker.stdin.write('start\n')
+                worker.stdin.flush()
+                child = int(worker.stdout.readline())
                 if sys.platform == 'win32':
-                    self.assertEqual(native.windows_processes(os.getpid())[child.pid][0], os.getpid())
+                    self.assertEqual(native.windows_processes(worker.pid)[child][0], worker.pid)
                 with self.assertRaisesRegex(RuntimeError, 'child process'):
-                    native.memory(os.getpid())
+                    native.memory(worker.pid)
             finally:
-                child.communicate(b'\n', timeout=10)
+                worker.communicate(timeout=10)
+        self.assertEqual(worker.returncode, 0)

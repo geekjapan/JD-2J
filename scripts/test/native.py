@@ -80,7 +80,7 @@ def windows_processes(worker=None):
     cmd = (
         "$ErrorActionPreference='Stop'; " + query + ' | ForEach-Object { '
         '$born = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }; '
-        '"$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize) $born $($_.Name)" }'
+        '"$($_.ProcessId) $($_.ParentProcessId) $([uint64]$_.WorkingSetSize) $born $($_.Name)" }'
     )
     output = subprocess.check_output(
         ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], timeout=30
