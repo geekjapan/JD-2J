@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/geekjapan/JD-2J/internal/broker"
 	"github.com/geekjapan/JD-2J/internal/download"
@@ -183,29 +184,61 @@ func (s *Server) resolve(ctx context.Context, actor, id, account, url string) (s
 	return principal, m, out, err
 }
 
-func (s *Server) enqueue(r *http.Request, actor string, raw []byte) (int, any) {
+type proposal struct {
+	ID       string `json:"id"`
+	Origin   string `json:"origin"`
+	Name     string `json:"name"`
+	SHA256   string `json:"sha256,omitempty"`
+	Size     *int64 `json:"size,omitempty"`
+	Plugin   string `json:"plugin,omitempty"`
+	Site     string `json:"site,omitempty"`
+	Parts    int    `json:"parts"`
+	Priority int    `json:"priority"`
+	Expires  int64  `json:"expires_ms"`
+
+	principal string
+	intent    download.Intent
+	spec      download.Spec
+}
+
+func (s *Server) propose(r *http.Request, key digest, actor string, raw []byte) (int, any) {
 	input := struct {
 		download.Spec
-		RequestedParts *int   `json:"parts"`
-		Plugin         string `json:"plugin"`
-		Site           string `json:"site"`
+		RequestedParts *int    `json:"parts"`
+		RequestedName  *string `json:"name"`
+		Plugin         string  `json:"plugin"`
+		Site           string  `json:"site"`
 	}{}
+	preview := r.URL.Path == "/v1/plan"
 	input.Priority = s.Settings.Priority
-	if !decode(raw, "url name", "parts priority sha256 size plugin site", &input) || input.Validate() != nil {
+	required, optional := "url name", "parts priority sha256 size plugin site"
+	if preview {
+		required, optional = "url", optional+" name"
+	}
+	if !decode(raw, required, optional, &input) {
 		return 400, nil
 	}
+	suggest := input.RequestedName == nil
+	if suggest {
+		input.Name = "download.bin"
+	} else {
+		input.Name = *input.RequestedName
+	}
 	if input.RequestedParts != nil {
-		if *input.RequestedParts < 1 || *input.RequestedParts > 16 {
+		if *input.RequestedParts < 1 {
 			return 400, nil
 		}
 		input.Parts = *input.RequestedParts
 	}
+	if input.Validate() != nil {
+		return 400, nil
+	}
+	input.SHA256 = strings.ToLower(input.SHA256)
 	u, _ := network.Parse(input.URL)
 	if s.policy.Check(u) != nil {
 		return 403, nil
 	}
-	var job download.Job
-	var err error
+	p := &proposal{Origin: network.Origin(u), Plugin: input.Plugin, Site: input.Site, Priority: input.Priority}
 	if input.Plugin == "" {
 		if input.Site != "" {
 			return 400, nil
@@ -213,20 +246,96 @@ func (s *Server) enqueue(r *http.Request, actor string, raw []byte) (int, any) {
 		if input.Parts == 0 {
 			input.Parts = s.Settings.Parts
 		}
-		job, err = s.db.Add(input.Spec)
 	} else {
-		if input.Parts > 1 || s.Origins[input.Plugin] == sampleOrigin {
+		if input.Parts > 1 || s.Origins[input.Plugin] == sampleOrigin || s.Origins[input.Plugin] != p.Origin {
 			return 403, nil
 		}
-		principal, m, out, e := s.resolve(r.Context(), actor, input.Plugin, input.Site, input.URL)
-		if e != nil || out.Plan == nil {
+		principal, m, out, err := s.resolve(r.Context(), actor, input.Plugin, input.Site, input.URL)
+		if err != nil || out.Plan == nil {
 			return 403, nil
 		}
-		plan := out.Plan
-		plan.Name = input.Name
-		plan.SHA256 = strings.ToLower(input.SHA256)
-		plan.Size = input.Size
-		job, err = s.db.AddPlan(principal, download.Intent{Manifest: m, Plan: plan}, input.Priority)
+		plan := *out.Plan
+		target, err := network.Parse(plan.URL)
+		if err != nil || network.Origin(target) != p.Origin || len(m.Permissions.Origins) != 1 || s.policy.Check(target) != nil {
+			return 403, nil
+		}
+		if plan.SHA256 != "" && input.SHA256 != "" && input.SHA256 != plan.SHA256 ||
+			plan.Size != nil && input.Size != nil && *plan.Size != *input.Size {
+			return 409, nil
+		}
+		if !suggest {
+			plan.Name = input.Name
+		}
+		if input.SHA256 != "" {
+			plan.SHA256 = input.SHA256
+		}
+		if input.Size != nil {
+			plan.Size = input.Size
+		}
+		g, ok := s.grant(principal, input.Plugin)
+		if !ok || g.Plan(m, plan, time.Now()) != nil {
+			return 403, nil
+		}
+		p.principal = principal
+		p.intent = download.Intent{Manifest: m, Plan: &plan}
+		input.URL, input.Name, input.Size, input.SHA256, input.Parts = plan.URL, plan.Name, plan.Size, plan.SHA256, plan.Connections
+	}
+	p.spec = input.Spec
+	if !preview {
+		return s.enqueue(p)
+	}
+	now := time.Now()
+	session, ok := s.active(key, now)
+	if !ok || r.Context().Err() != nil {
+		return 403, nil
+	}
+	p.ID = rand.Text()
+	p.Expires = min(now.Add(time.Minute).UnixMilli(), session.expires.UnixMilli())
+	if plan := p.intent.Plan; plan != nil {
+		p.Expires = min(p.Expires, plan.ExpiresMS)
+	}
+	p.Name, p.Size, p.SHA256, p.Parts = input.Name, input.Size, input.SHA256, input.Parts
+	session.pending = p
+	s.sessions[key] = session
+	return 200, p
+}
+
+// dispatch holds the session lock until the immutable proposal is consumed and committed.
+func (s *Server) confirm(key digest, raw []byte) (int, any) {
+	var answer struct {
+		ID      string
+		Approve bool
+	}
+	if !decode(raw, "id approve", "", &answer) {
+		return 400, nil
+	}
+	session := s.sessions[key]
+	p := session.pending
+	if p == nil || p.ID != answer.ID {
+		return 409, nil
+	}
+	session.pending = nil
+	s.sessions[key] = session
+	if !answer.Approve {
+		return 200, struct{}{}
+	}
+	u, err := network.Parse(p.spec.URL)
+	if err != nil || network.Origin(u) != p.Origin || s.policy.Check(u) != nil || time.Now().UnixMilli() >= p.Expires {
+		return 403, nil
+	}
+	return s.enqueue(p)
+}
+
+func (s *Server) enqueue(p *proposal) (int, any) {
+	var job download.Job
+	var err error
+	switch {
+	case p.intent.Plan != nil:
+		job, err = s.db.AddPlan(p.principal, p.intent, p.Priority)
+	case p.ID != "":
+		job, err = s.db.AddConfirmed(p.spec)
+	default:
+		job, err = s.db.Add(p.spec)
 	}
 	s.reportStorage(err)
 	if errors.Is(err, download.ErrCollision) || errors.Is(err, download.ErrName) {

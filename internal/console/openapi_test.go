@@ -114,6 +114,18 @@ func TestOpenAPI(t *testing.T) {
 	if err = json.Unmarshal(test("jobs", "operator", sample, 201), &job); err != nil {
 		t.Fatal(err)
 	}
+	for _, approve := range []bool{false, true} {
+		var plan proposal
+		if err := json.Unmarshal(test("plan", "operator", `{"url":"https://download.invalid/private"}`, 200), &plan); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(map[string]any{"id": plan.ID, "approve": approve})
+		status := 200
+		if approve {
+			status = 201
+		}
+		test("confirm", "operator", string(body), status)
+	}
 	test("control", "operator", `{"id":"`+job.ID+`","action":"pause"}`, 200)
 	test("jobs", "reader", "", 200)
 	test("events", "reader", "", 200)

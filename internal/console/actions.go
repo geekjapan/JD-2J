@@ -121,7 +121,7 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 		return 404, nil
 	}
 	switch path {
-	case "/v1/jobs", "/v1/control", "/v1/preview":
+	case "/v1/jobs", "/v1/control", "/v1/preview", "/v1/plan", "/v1/confirm":
 		ok = role == "operator" || role == "admin"
 	case "/v1/accounts", "/v1/sites", "/v1/plugins", "/v1/settings":
 		ok = role == "admin"
@@ -132,17 +132,19 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 		s.audit(actor, path[4:], 403)
 		return 403, nil
 	}
-	status, value := s.action(r, actor, raw)
+	status, value := s.action(r, key, actor, raw)
 	s.audit(actor, path[4:], status)
 	return status, value
 }
 
-func (s *Server) action(r *http.Request, actor string, raw []byte) (int, any) {
+func (s *Server) action(r *http.Request, key digest, actor string, raw []byte) (int, any) {
 	c := s.config
 	empty := struct{}{}
 	switch r.URL.Path {
-	case "/v1/jobs":
-		return s.enqueue(r, actor, raw)
+	case "/v1/jobs", "/v1/plan":
+		return s.propose(r, key, actor, raw)
+	case "/v1/confirm":
+		return s.confirm(key, raw)
 	case "/v1/control":
 		var input struct{ ID, Action string }
 		if !decode(raw, "id action", "", &input) || input.ID == "" || len(input.ID) > 96 ||

@@ -48,6 +48,7 @@ type session struct {
 	code, actor string
 	expires     time.Time
 	rate        rateWindow
+	pending     *proposal
 }
 
 type digest = [sha256.Size]byte
@@ -168,6 +169,12 @@ func (s *Server) save(c config) int {
 	}
 	s.config = c
 	s.live.Store(set)
+	for key, session := range s.sessions {
+		if session.pending != nil && session.pending.intent.Plan != nil {
+			session.pending = nil
+			s.sessions[key] = session
+		}
+	}
 	return 200
 }
 

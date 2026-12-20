@@ -64,6 +64,8 @@
   }
 
   function disconnect() {
+    resetProposal();
+    composer(false);
     token = "";
     approval = "";
     byId("revoke").textContent = "";
@@ -232,7 +234,9 @@
     if (page === "queue" || page === "done") render();
   }
 
+  let attempt = 0, proposal = "";
   function composer(open) {
+    attempt++;
     byId("composer").hidden = !open;
     byId("add").setAttribute("aria-expanded",String(open));
     if (open) {
@@ -296,11 +300,48 @@
     };
   }
 
-  submit("composer",async fields => {
-    await request("jobs",{url:fields.url.value,name:fields.name.value,sha256:fields.sha256.value,plugin:fields.plugin.value,site:fields.site.value});
-    composer(false);
+  function resetProposal() {
+    proposal = "";
+    byId("proposal").close();
+    byId("plan-details").replaceChildren();
+  }
+
+  function decide(approve) {
+    const id = proposal;
+    if (!id) return;
+    resetProposal();
     byId("add").focus();
-    announce("キューに追加しました。");
+    perform(byId("add"),async () => {
+      await request("confirm",{id,approve});
+      announce(approve ? "キューに追加しました。" : "ダウンロードを見送りました。");
+    });
+  }
+  byId("discard").onclick = () => decide(false);
+  byId("confirm").onclick = () => decide(true);
+  byId("proposal").oncancel = e => { e.preventDefault(); decide(false); };
+
+  byId("composer").oninput = () => { attempt++; };
+  submit("composer",async fields => {
+    const current = ++attempt;
+    const input = {url:fields.url.value,sha256:fields.sha256.value,plugin:fields.plugin.value,site:fields.site.value};
+    if (fields.name.value) input.name=fields.name.value;
+    if (fields.size.value) input.size=fields.size.valueAsNumber;
+    const p = await request("plan",input);
+    if (attempt !== current) {
+      await request("confirm",{id:p.id,approve:false});
+      return;
+    }
+    composer(false);
+    proposal=p.id;
+    const rows = [
+      ["保存名",p.name],["取得先",p.origin],["処理",p.plugin || "直接ダウンロード"],
+      ["参照名",p.site || "なし"],["サイズ",p.size===undefined ? "不明" : p.size.toLocaleString("ja-JP")+" バイト"],
+      ["SHA-256",p.sha256 || "指定なし"],["分割数",p.parts],["優先度",p.priority],
+      ["承認期限",new Date(p.expires_ms).toLocaleTimeString("ja-JP")]
+    ];
+    byId("plan-details").replaceChildren(...rows.flatMap(([key,value]) => [elem("dt",key),elem("dd",value)]));
+    byId("proposal").showModal();
+    byId("discard").focus();
   });
 
   function units(value) {
@@ -477,7 +518,7 @@
       byId("accounts").append(li);
     }
     const actions = {grant:"接続承認",revoke:"接続解除",rejected:"承認拒否",admin:"管理画面",jobs:"追加",
-      leave:"接続終了",control:"転送操作",settings:"設定変更",accounts:"アカウント管理",sites:"取得先の参照",plugins:"プラグイン設定",preview:"動作確認"};
+      leave:"接続終了",control:"転送操作",settings:"設定変更",accounts:"アカウント管理",sites:"取得先の参照",plugins:"プラグイン設定",preview:"動作確認",plan:"取得計画の作成",confirm:"取得計画への応答"};
     byId("log").replaceChildren(...data.log.reverse().map(item => {
       const li = elem("li");
       li.append(elem("small",new Date(item.time_ms).toLocaleString("ja-JP")),elem("span",item.actor),

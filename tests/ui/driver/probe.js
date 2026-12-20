@@ -39,7 +39,18 @@ async function page(name) {
   click(find('[data-page="'+name+'"]'));
   await until("navigate-"+name,()=>document.activeElement===id("main") && find('[aria-current="page"]').dataset.page===name);
 }
-function add(path,name) {
+async function review(name, approve, plugin=false) {
+  await until("proposal",()=>id("proposal").open);
+  check(document.activeElement===id("discard") && !id("composer").elements.url.value);
+  const text=id("plan-details").textContent;
+  check(text.includes(config.origin) && text.includes(name) && !text.includes("PRIVATE") && !text.includes("signed="));
+  check(plugin ? text.includes("example-hoster") && text.includes("library") : text.includes(config.digest));
+  check(id("proposal").scrollWidth<=id("proposal").clientWidth+1);
+  click(id(approve ? "confirm" : "discard"));
+  await until("decision",()=>!id("proposal").open && !id("add").hasAttribute("aria-busy"));
+}
+
+async function add(path,name,approve=true) {
   click(id("add"));
   const form = id("composer");
   check(document.activeElement===form.elements.url && form.elements.url.type==="password");
@@ -47,6 +58,7 @@ function add(path,name) {
   form.elements.name.value=name;
   form.elements.sha256.value=config.digest;
   click(form.querySelector(".primary"));
+  await review(name, approve);
 }
 async function run() {
   check(id("address").textContent===location.origin);
@@ -122,7 +134,9 @@ async function run() {
   check(!document.body.textContent.includes(code));
   await signal("configured");
   await page("queue");
-  add("/pause","check.bin");
+  await add("/pause","discard.bin",false);
+  check(!id("jobs").children.length && id("notice").textContent.includes("見送り"));
+  await add("/pause","check.bin");
   await until("add-reply",()=>id("composer").hidden);
   const row=()=>find("#jobs li");
   await until("progress",()=>row()?.dataset.state==="running" && row().querySelector("progress").value>0);
@@ -155,6 +169,7 @@ async function run() {
   mapped.site.value="library";
   check(mapped.site.value==="library" && !id("use-site").hidden);
   click(id("composer").querySelector(".primary"));
+  await review("alias.bin",true,true);
   await until("alias",()=>id("composer").hidden && id("finished").textContent==="2");
   await page("settings");
   const confirm=window.confirm;
@@ -168,7 +183,7 @@ async function run() {
   window.confirm=confirm;
   await signal("mapped");
   await page("queue");
-  add("/busy","background.bin");
+  await add("/busy","background.bin");
   await until("background",()=>id("composer").hidden && row()?.dataset.state==="running" && row().querySelector("progress").value>0);
   await signal("transferring");
   await page("history");

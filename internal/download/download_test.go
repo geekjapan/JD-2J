@@ -417,7 +417,30 @@ func TestResumeResponses(t *testing.T) {
 	}
 }
 
+func TestConfirmedOrigin(t *testing.T) {
+	const origin = "https://download.example.org"
+	opt := Options{Connections: 2}
+	first := httptest.NewRequest("GET", origin+"/a", nil)
+	client := opt.directClient([]string{origin})
+	for _, target := range []string{origin, "https://cdn.example.org", origin + ":8443", "http://download.example.org"} {
+		next := httptest.NewRequest("GET", target+"/b", nil)
+		err := client.CheckRedirect(next, []*http.Request{first})
+		if (err == nil) != (target == origin) {
+			t.Fatalf("redirect %q: %v", target, err)
+		}
+	}
+}
+
+func TestConfirmedRestart(t *testing.T) {
+	checkControls(t, true)
+}
+
 func TestControlsAndLock(t *testing.T) {
+	checkControls(t, false)
+}
+
+func checkControls(t *testing.T, confirmed bool) {
+	t.Helper()
 	gate := make(chan struct{})
 	var once sync.Once
 	var resumed atomic.Bool
@@ -433,7 +456,14 @@ func TestControlsAndLock(t *testing.T) {
 	dir := private(t)
 	e := openTest(t, dir, srv, Options{})
 	ctrl := openTest(t, dir, srv, Options{})
-	j := add(t, e, Spec{URL: srv.URL, Name: "out", Parts: 2})
+	enqueue := e.Add
+	if confirmed {
+		enqueue = e.AddConfirmed
+	}
+	j, err := enqueue(Spec{URL: srv.URL, Name: "out", Parts: 2, SHA256: hash(payload)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	result := make(chan error, 1)
@@ -456,6 +486,13 @@ func TestControlsAndLock(t *testing.T) {
 		t.Fatal("wrong pause")
 	}
 	absent(t, filepath.Join(dir, j.Name))
+	if confirmed {
+		if err := errors.Join(ctrl.Close(), e.Close()); err != nil {
+			t.Fatal(err)
+		}
+		ctrl = openTest(t, dir, srv, Options{})
+		e = ctrl
+	}
 	resumed.Store(true)
 	if _, err := ctrl.Control(j.ID, "resume"); err != nil {
 		t.Fatal(err)
