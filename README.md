@@ -25,7 +25,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 | 用途 | 入口と仕様 |
 |---|---|
 | 通常の転送 | [Runtime API](docs/PLUGIN_API.md) と [Plugin IR](docs/PLUGIN_IR.md) 1.0。自作の [Hoster・Crawler](plugins/examples/plugins.go) と [DSL の例](plugins/examples/direct.yaml) で確認できます |
-| Java との比較 | [開発用の変換試験](docs/COMPILER.md) は IR 1.1 と観測専用の実行環境を使います。通常版は上流の Java クラスを実行しません |
+| Java との比較 | [開発用の変換試験](docs/COMPILER.md) では IR 1.1 と [選定メソッドの比較用 IR 1.3](docs/adr/0011-feature-observations.md) を観測専用の環境で使います。通常版は上流の Java クラスを実行しません |
 | 選定機能の検査 | IR 1.2 で記述した自作の処理を [DSL](docs/DSL_SPEC.md) または [WASM](docs/WASM.md) で実行します |
 | 署名付きの更新 | [更新と配布準備](docs/UPDATES.md) では `pluginctl` でリンク変換を検証・導入し、問題が起きた場合に復旧できます。配布物は検証用です |
 
