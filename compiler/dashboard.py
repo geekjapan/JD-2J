@@ -1,6 +1,7 @@
 """Build a self-contained, local-only compatibility report from checked observations."""
 
 from base64 import b64encode
+from collections import Counter
 from hashlib import sha256
 from html import escape
 
@@ -44,26 +45,43 @@ td:nth-child(6){font-weight:600}tr[data-match] td:nth-child(6){color:#0d6846}
 
 
 def listing(records, entries, results):
-    selected = {item['owner']: item['entry'] for item in entries}
+    selected = {item['owner']: item for item in entries}
     for owner, r in sorted(records.items(), key=lambda pair: pair[1]['rank']):
         name = '—'
         n = 0
+        detail = ''
         matched = False
         status = '比較なし'
         if r['scope']:
             name = ', '.join(r['scope']['methods'])
             n = len(r['scope']['cases'])
             matched = all(r['variants'][rt]['status'] == 'equal' for rt in batch.RUNTIMES)
-            status = '要確認'
+            detail = f'DSL・WASM 各 {n} 件一致'
         elif owner in selected:
-            name = selected[owner]
+            name = selected[owner]['entry']
             value = results[owner]
-            n = len(value.get('java', []))
-            matched = n > 0 and all(
-                len(value['variants'][rt]) == n and all(x['status'] == 'equal' for x in value['variants'][rt])
-                for rt in batch.RUNTIMES
+            n = len(selected[owner]['cases'])
+            labels = {
+                'equal': '一致',
+                'different': '差分',
+                'execution-error': '実行エラー',
+                'not-run': '未実行',
+            }
+            reasons = [value['reason']] if value['conversion'] == 'refused' else []
+            counts = Counter()
+            for rt in batch.RUNTIMES:
+                trials = value['variants'][rt]
+                summary = Counter(t['status'] for t in trials)
+                counts.update(summary)
+                reasons.append(rt.upper() + ' ' + '、'.join(f'{labels[k]} {v}' for k, v in summary.items()))
+                reasons.extend(sorted({t['reason'] for t in trials if t.get('reason')}))
+            detail = ' / '.join(reasons)
+            matched = value['conversion'] == 'generated' and counts == {'equal': n * len(batch.RUNTIMES)}
+            status = (
+                '変換不可'
+                if value['conversion'] == 'refused'
+                else '・'.join(label for key, label in labels.items() if key != 'equal' and counts[key])
             )
-            status = '変換不可' if value['conversion'] == 'refused' else '要確認'
         elif not r['domains']:
             status = '登録なし'
         elif r['rights']['decision'] == 'rights-hold':
@@ -78,6 +96,7 @@ def listing(records, entries, results):
             name,
             status,
             n,
+            detail,
             len(r['api_surface']),
             len(set(r['parent_calls']) - set(r['api_surface'])),
         ]
@@ -85,7 +104,18 @@ def listing(records, entries, results):
 
 def render(records, entries=(), results=None):
     items = list(listing(records, entries, results or {}))
-    headings = ['順位', '候補', '分類', '種別', '比較したメソッド', '状態', '入力数', '直接 API', '親のみ']
+    headings = [
+        '順位',
+        '候補',
+        '分類',
+        '種別',
+        '対象メソッド',
+        '状態',
+        '予定入力数',
+        '内訳・理由',
+        '直接 API',
+        '親のみ',
+    ]
     options = []
     for i in (2, 3, 5):
         names = sorted({row[i] for row in items})
@@ -110,7 +140,7 @@ def render(records, entries=(), results=None):
 <h1>選定機能が一致した候補　{matched:,} / {len(items):,}</h1>
 <p>Java と DSL・WASM の両方で、指定した入力の結果が一致した件数です。
 全クラスの互換性と Java の必要性は未測定です。上流由来の全候補の再配布を保留しています。</p></header>
-<section><nav aria-label="絞り込み"><label>検索<input placeholder="クラス・メソッド" type="search" autocomplete="off"></label>
+<section><nav aria-label="絞り込み"><label>検索<input placeholder="クラス・メソッド・理由" type="search" autocomplete="off"></label>
 {''.join(options)}<output aria-live="polite"></output></nav>
 <div class="table" tabindex="0" role="region" aria-label="候補ごとの検証状況"><table>
 <thead><tr>{headings}</tr></thead><tbody>{''.join(rows)}</tbody></table></div></section>

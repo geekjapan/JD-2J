@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from compiler import batch, coverage, dashboard, driver, feature, lab, survey
 from compiler.lower import Rejected
+from tools.m0.lab import features
 from tools.m0.run_lab import launch
 
 
@@ -137,10 +138,9 @@ def restore(case, responses):
     return [dict(url=case['url'], code=responses[0]['code'], body=page['body'])]
 
 
-def packet(program, case, responses):
+def packet(program, case, steps):
     method = program['manifest']['methods'][0]
     text = {f'arg{i}': arg for i, arg in enumerate(case['args']) if arg is not None}
-    steps = restore(case, responses)
     return dict(
         request=dict(api='1.0', method=method, url=case['url']),
         input=dict(text=text),
@@ -179,24 +179,99 @@ def same(expected, actual):
     return json.dumps(expected, sort_keys=True) == json.dumps(actual, sort_keys=True)
 
 
-def compare(item, source, folder, tools):
-    java = [batch.read(folder / f'{i}.json') for i in range(len(item['cases']))]
-    responses = [r.pop('responses') for r in java]
-    if (folder / 'rejected').exists():
-        raise driver.diagnose((folder / 'rejected').read_bytes())
-    typed = (folder / 'method.typed').read_bytes()
-    registered = item['registered']
-    program, report = feature.translate(
-        typed,
-        source.read_bytes(),
-        item['source'],
-        item['origins'],
-        'method-check',
-        item['entry'],
-        item['kind'],
-        map(tuple, item['patterns']),
-        tuple(registered) if registered else None,
+def valid_reference(entry, record):
+    if entry == 'requestFileInformation':
+        flags = {'available', 'exclusive', 'follow'}
+        return record.keys() == flags | {'requests'} and all(type(record[k]) is bool for k in flags)
+    if entry == 'decryptIt':
+        if 'links' in record:
+            links = record['links']
+            return (
+                record.keys() == {'requests', 'links'}
+                and isinstance(links, list)
+                and all(isinstance(link, str) for link in links)
+            )
+        return record.keys() == {'requests', 'scalar'} and record['scalar'] == dict(kind='defect', value='')
+    if record.keys() != {'requests', 'scalar'}:
+        return False
+    value = record['scalar']
+    if entry in feature.PAGE:
+        return value in (dict(kind='bool', value='true'), dict(kind='bool', value='false'))
+    return value == dict(kind='null', value='') or (
+        value.keys() == {'kind', 'value'} and value['kind'] == 'text' and isinstance(value['value'], str)
     )
+
+
+def prepare(item, source, folder):
+    java, responses, steps = [], [], []
+    for i, case in enumerate(item['cases']):
+        record = lab.read_observation((folder / f'{i}.json').read_bytes())
+        receipt = record.pop('responses', None)
+        try:
+            if not valid_reference(item['entry'], record):
+                raise Rejected('invalid_reference')
+            expected = [['GET', '/page', False]] if case['page'] else []
+            if not same(dict(events=record['requests']), dict(events=expected)):
+                raise Rejected('changed_request')
+            steps.append(restore(case, receipt))
+        except Rejected as fault:
+            with (folder / 'invalid-reference.json').open('x') as out:
+                json.dump(dict(case=i, reason=fault.reason), out)
+            raise
+        java.append(record)
+        responses.append(receipt)
+    original = source.read_bytes()
+    if sha256(original).hexdigest() != item['source']['sha256']:
+        raise Rejected('source_mismatch')
+    refused, tree = folder / 'rejected', folder / 'method.typed'
+    if refused.exists() == tree.exists():
+        raise Rejected('invalid_translation_receipt')
+    if refused.exists():
+        data = refused.read_bytes()
+        if not features.DIAGNOSTIC.fullmatch(data):
+            raise Rejected('invalid_translation_receipt')
+        translation = driver.diagnose(data)
+    else:
+        translation = tree.read_bytes()
+    return original, translation, java, responses, steps
+
+
+def compare(item, prepared, folder, tools):
+    original, typed, java, responses, replay = prepared
+    registered = item['registered']
+    try:
+        if isinstance(typed, Rejected):
+            raise typed
+        program, report = feature.translate(
+            typed,
+            original,
+            item['source'],
+            item['origins'],
+            'method-check',
+            item['entry'],
+            item['kind'],
+            map(tuple, item['patterns']),
+            tuple(registered) if registered else None,
+        )
+    except Rejected as fault:
+        if fault.reason not in (
+            'unsupported_syntax',
+            'unsupported_api',
+            'unsupported_control_flow',
+            'unsupported_signature',
+            'semantic_mismatch',
+            'unresolved_dependency',
+            'unreachable',
+        ):
+            raise
+        return dict(
+            conversion='refused',
+            reason=fault.reason,
+            position=fault.position,
+            java=java,
+            responses=responses,
+            variants={rt: [dict(status='not-run') for _ in java] for rt in batch.RUNTIMES},
+        )
     raw, dsl, _ = driver.generate(tools[0], program)
     binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
     hashes = {}
@@ -207,19 +282,23 @@ def compare(item, source, folder, tools):
     results = {}
     for rt, artifact in binaries.items():
         outcomes = []
-        for case, reference, reply_steps in zip(item['cases'], java, responses, strict=True):
+        for case, reference, reply_steps in zip(item['cases'], java, replay, strict=True):
             message = packet(program, case, reply_steps)
             message[rt] = b64encode(artifact).decode()
             try:
                 reply = lab.read_observation(driver.invoke(tools[1], message, '-feature'), packaged=True)
                 result = projection(item['entry'], case, reply)
                 status = 'equal' if same(reference, result) else 'different'
+                reason = None if status == 'equal' else 'observation'
             except Rejected as fault:
                 if fault.reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
                     raise
                 result = None
-                status = 'execution-error:' + fault.reason
-            outcomes.append(dict(status=status, result=result))
+                reason = fault.reason
+                status = (
+                    'different' if reason in ('different_requests', 'different_cookie') else 'execution-error'
+                )
+            outcomes.append(dict(status=status, reason=reason, result=result))
         results[rt] = outcomes
     return dict(
         conversion='generated',
@@ -244,19 +323,26 @@ def finalize(study, outcomes):
         tests = record['variants']
         if tests.keys() != totals.keys():
             raise Rejected('missing_runtime')
-        equal = record['conversion'] == 'generated'
-        if not n or (equal and len(record['java']) != n):
+        generated = record['conversion'] == 'generated'
+        if not generated and (record['conversion'] != 'refused' or not record.get('reason')):
+            raise Rejected('invalid_conversion')
+        equal = generated
+        if not n or len(record['java']) != n:
             raise Rejected('missing_reference')
         for rt, cases in tests.items():
             if len(cases) != n:
                 raise Rejected('missing_outcome')
             for i, trial in enumerate(cases):
-                if trial['status'] == 'equal' and (
-                    record['conversion'] != 'generated' or not same(record['java'][i], trial['result'])
+                status = trial['status']
+                if status == 'equal':
+                    if not generated or not same(record['java'][i], trial['result']) or trial.get('reason'):
+                        raise Rejected('invalid_success')
+                elif status != 'not-run' and (
+                    not generated or status not in ('different', 'execution-error') or not trial.get('reason')
                 ):
-                    raise Rejected('invalid_success')
-                totals[rt][trial['status']] += 1
-                equal &= trial['status'] == 'equal'
+                    raise Rejected('invalid_failure')
+                totals[rt][status] += 1
+                equal &= status == 'equal'
         verified += int(equal)
     return dict(classes=len(outcomes), verified=verified, variants=totals)
 
@@ -283,26 +369,15 @@ def run(cache, inventory, ledger, edges, comparison, study, digest, destination,
         raise Rejected('changed_review')
     launch(cache, 'features', destination, study=(study, digest))
     coverage.private_input(cache, destination, tree=True)
-    outcomes = {}
+    entries = []
+    for i, item in enumerate(plan['entries']):
+        item = dict(item, source=approved[item['owner']])
+        folder = destination / str(i)
+        prepared = prepare(item, cache / 'full/trunk' / item['source']['file'], folder)
+        entries.append((item, prepared, folder))
     with TemporaryDirectory(dir=cache) as directory:
         tools = driver.build(Path(directory))
-        for i, item in enumerate(plan['entries']):
-            name = item['owner']
-            item = dict(item, source=approved[name])
-            try:
-                result = compare(
-                    item, cache / 'full/trunk' / item['source']['file'], destination / str(i), tools
-                )
-            except Rejected as fault:
-                if fault.reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
-                    raise
-                result = dict(
-                    conversion='refused',
-                    reason=fault.reason,
-                    position=fault.position,
-                    variants={rt: [dict(status='not-run') for _ in item['cases']] for rt in batch.RUNTIMES},
-                )
-            outcomes[name] = result
+        outcomes = {item['owner']: compare(item, data, folder, tools) for item, data, folder in entries}
     summary = finalize(plan, outcomes)
     with (destination / 'results.json').open('x') as out:
         json.dump(dict(review=digest, results=outcomes, summary=summary), out, sort_keys=True)

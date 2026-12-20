@@ -1,11 +1,14 @@
 from copy import deepcopy
+import json
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from compiler import cohort, dashboard, feature
 from compiler.lower import Rejected
+from tools.m0.lab import features
 
 
 def sample():
@@ -134,6 +137,24 @@ class Cohort(unittest.TestCase):
             self.assertRaises(Rejected, cohort.restore, case, responses)
         self.assertRaises(Rejected, cohort.restore, dict(page=None), [saved])
 
+    def test_reference_types(self):
+        self.assertFalse(
+            cohort.valid_reference(
+                'requestFileInformation',
+                dict(
+                    requests=[],
+                    available=True,
+                    exclusive=False,
+                    follow=1,
+                ),
+            )
+        )
+        for entry in ('isOffline', 'decryptIt', 'getURLTitle'):
+            self.assertFalse(
+                cohort.valid_reference(entry, dict(requests=[], scalar=dict(kind='bool', value='1')))
+            )
+        self.assertFalse(cohort.valid_reference('decryptIt', dict(requests=[], links=[None])))
+
     def test_outputs(self):
         raw = dict(
             result=dict(api='1.0', status='ok'),
@@ -167,8 +188,8 @@ class Cohort(unittest.TestCase):
         wrong = row['variants']['wasm'][0]
         wrong['result'] = {'requests': []}
         self.assertRaisesRegex(Rejected, 'invalid_success', cohort.finalize, plan, results)
-        for state in ('different', 'not-run', 'execution-error:unavailable'):
-            wrong['status'] = state
+        for state in ('different', 'not-run', 'execution-error'):
+            wrong.update(status=state, reason='unavailable')
             self.assertEqual(cohort.finalize(plan, results)['verified'], 9)
         records['<script>injection</script>'] = dict(next(iter(records.values())), rank=11)
         html = dashboard.render(records, plan['entries'], results)
@@ -176,7 +197,105 @@ class Cohort(unittest.TestCase):
         self.assertIn('Content-Security-Policy', html)
         self.assertNotIn('private-detail', html)
         self.assertNotIn('<script>injection', html)
+        self.assertIn('実行エラー 1', html)
+        self.assertIn('unavailable', html)
+        row.update(conversion='refused', reason='unsupported_api')
+        for variant in row['variants'].values():
+            variant[:] = [dict(status='not-run')] * 2
+        html = dashboard.render(records, plan['entries'], results)
+        self.assertIn('変換不可</td><td>2</td><td>unsupported_api', html)
+        self.assertIn('WASM 未実行 2', html)
         row['variants']['dsl'].pop()
         self.assertRaisesRegex(Rejected, 'missing_outcome', cohort.finalize, plan, results)
         del row['variants']['wasm']
         self.assertRaisesRegex(Rejected, 'missing_runtime', cohort.finalize, plan, results)
+
+    def test_tool_failure(self):
+        diag = b'JD2J_REJECT unsupported syntax TRY at 1:2\n'
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for code, stdout, stderr in [
+                (1, b'', diag),
+                (1, b'', b'manual review'),
+                (2, b'', diag * 2),
+                (2, b'', b''),
+                (2, b'', b'JD2J_REJECT unsupported garbage'),
+                (2, b'tree', diag),
+                (0, b'tree', diag),
+                (0, b'', b''),
+            ]:
+                with self.assertRaisesRegex(ValueError, 'converter failure'):
+                    features.save_translation(CompletedProcess([], code, stdout, stderr), root)
+                self.assertFalse(list(root.iterdir()))
+            features.save_translation(CompletedProcess([], 2, b'', diag), root)
+            self.assertEqual((root / 'rejected').read_bytes(), diag.strip())
+
+    def test_reference_integrity(self):
+        item = sample()[0]['entries'][7]
+        item['source'] = dict(sha256=cohort.sha256(b'original').hexdigest())
+        for edit in ('clean', 'request', 'response', 'hash', 'source', 'conflict', 'unknown'):
+            with self.subTest(edit=edit), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / 'Sample.java'
+                source.write_bytes(b'changed' if edit == 'source' else b'original')
+                (root / 'rejected').write_bytes(
+                    b'unknown' if edit == 'unknown' else b'JD2J_REJECT unsupported API at 1:2'
+                )
+                if edit == 'conflict':
+                    (root / 'method.typed').write_bytes(b'tree')
+                for i, case in enumerate(item['cases']):
+                    page = case['page']
+                    receipt = dict(code=page['code'], sha256=cohort.sha256(page['body'].encode()).hexdigest())
+                    raw = dict(
+                        requests=[['GET', '/page', False]],
+                        responses=[receipt],
+                        scalar=dict(kind='bool', value='false'),
+                    )
+                    if i == 1:
+                        if edit == 'request':
+                            raw['requests'][0][2] = 0
+                        if edit == 'response':
+                            receipt['code'] = 200
+                        if edit == 'hash':
+                            receipt['sha256'] = 'f' * 64
+                    (root / f'{i}.json').write_text(json.dumps(raw))
+                if edit == 'clean':
+                    result = cohort.compare(item, cohort.prepare(item, source, root), root, None)
+                    self.assertEqual(result['conversion'], 'refused')
+                    self.assertEqual(len(result['java']), 2)
+                    self.assertEqual(result['position'], '1:2')
+                    self.assertTrue(all(t['status'] == 'not-run' for t in result['variants']['dsl']))
+                else:
+                    with self.assertRaises(Rejected):
+                        cohort.prepare(item, source, root)
+                    if edit in ('request', 'response', 'hash'):
+                        self.assertEqual(cohort.batch.read(root / 'invalid-reference.json')['case'], 1)
+                self.assertFalse(list(root.glob('module.*')))
+
+    def test_replay_difference(self):
+        item = dict(sample()[0]['entries'][0], source={})
+        program = dict(manifest=dict(methods=['check_availability']))
+        prepared = b'original', b'tree', [{'requests': []}] * 2, [[], []], [[], []]
+        with (
+            TemporaryDirectory() as tmp,
+            patch('compiler.feature.translate', return_value=(program, {})) as translate,
+            patch('compiler.driver.generate', return_value=(b'ir', b'dsl', 0)),
+            patch('compiler.driver.wasm', return_value=b'wasm'),
+            patch(
+                'compiler.driver.invoke',
+                side_effect=[
+                    Rejected(k)
+                    for k in ('different_requests', 'different_cookie', 'runtime_limit', 'different_requests')
+                ],
+            ),
+        ):
+            result = cohort.compare(item, prepared, Path(tmp), ('compiler', 'executor'))
+            self.assertEqual(result['conversion'], 'generated')
+            self.assertEqual(len(result['hashes']), 4)
+            self.assertEqual([v['status'] for v in result['variants']['dsl']], ['different', 'different'])
+            self.assertEqual(result['variants']['dsl'][1]['reason'], 'different_cookie')
+            self.assertEqual(result['variants']['wasm'][0]['status'], 'execution-error')
+            translate.side_effect = Rejected('source_mismatch')
+            self.assertRaisesRegex(
+                Rejected, 'source_mismatch', cohort.compare, item, prepared, Path(tmp), None
+            )

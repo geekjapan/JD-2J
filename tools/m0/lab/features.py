@@ -33,6 +33,25 @@ def reference(item, case, server):
     return dict(record, requests=server.events, responses=server.responses)
 
 
+DIAGNOSTIC = re.compile(
+    rb'JD2J_REJECT (?:unresolved (?:input|type|dependency)'
+    rb'|semantic mismatch(?:: (?:regex|equality|string concatenation|multiplication|replace needle|replacement|unpaired surrogate))?'
+    rb'|unsupported (?:API|assignment|operator|class|property receiver|field|constant(?: qualifier)?|literal'
+    rb'|method (?:selection|modifiers)|syntax(?: [A-Z_]+|: uninitialized local|: no method body)?))'
+    rb'(?: at [1-9]\d*:[1-9]\d*)?'
+)
+
+
+def save_translation(result, folder):
+    errors = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_REJECT')]
+    if result.returncode == 2 and not result.stdout and len(errors) == 1 and DIAGNOSTIC.fullmatch(errors[0]):
+        (folder / 'rejected').write_bytes(errors[0])
+    elif result.returncode == 0 and result.stdout and not errors:
+        (folder / 'method.typed').write_bytes(result.stdout)
+    else:
+        raise ValueError('converter failure')
+
+
 def build(item, folder):
     owner, name = item['owner'], item['entry']
     if not re.fullmatch(r'jd\.plugins\.(?:hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII):
@@ -54,11 +73,7 @@ def build(item, folder):
         name,
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
-    if result.returncode:
-        reason = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_REJECT ')]
-        (folder / 'rejected').write_bytes(reason[-1] if reason else b'unknown')
-        return
-    (folder / 'method.typed').write_bytes(result.stdout)
+    save_translation(result, folder)
 
 
 def main():
