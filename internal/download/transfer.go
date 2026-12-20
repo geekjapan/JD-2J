@@ -118,7 +118,7 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 			return 0, "", err
 		}
 		t.raw = target
-		t.client = e.opt.directClient([]string{network.Origin(u)})
+		t.client = e.opt.directClient(u)
 		defer t.client.CloseIdleConnections()
 	}
 	f, err := e.openStage(j.ID, true)

@@ -173,10 +173,10 @@ func Open(dir string, opt Options) (*Engine, error) {
 	return &Engine{storage: s, db: db, opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}, nil
 }
 
-func (opt Options) directClient(origins []string) *http.Client {
+func (opt Options) directClient(confirmed *url.URL) *http.Client {
 	return network.Client(network.Policy{
 		FixtureOrigin: opt.FixtureOrigin, FixtureRoots: opt.FixtureRoots,
-		MaxConnections: opt.Connections, Origins: origins,
+		MaxConnections: opt.Connections, Confirmed: confirmed,
 	})
 }
 

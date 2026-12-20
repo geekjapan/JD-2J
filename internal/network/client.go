@@ -21,7 +21,9 @@ var ErrUnavailable = errors.New("connection failed")
 
 type Policy struct {
 	// Origins is nil for user-directed public transfers. An empty list grants nothing.
-	Origins        []string
+	Origins []string
+	// Confirmed binds a direct transfer to the effective origin the user approved.
+	Confirmed      *url.URL
 	FixtureOrigin  string
 	MaxConnections int
 	FixtureRoots   *x509.CertPool
@@ -53,12 +55,25 @@ func Parse(raw string) (*url.URL, error) {
 
 func Origin(u *url.URL) string { return u.Scheme + "://" + strings.ToLower(u.Host) }
 
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return strings.TrimLeft(port, "0")
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
 func (p Policy) Check(u *url.URL) error {
 	if u == nil {
 		return ErrDenied
 	}
 	v, err := Parse(u.String())
 	if err != nil || v.Host != u.Host || v.Scheme != u.Scheme || u.Opaque != "" {
+		return ErrDenied
+	}
+	if c := p.Confirmed; c != nil && (c.Scheme != u.Scheme || !strings.EqualFold(c.Hostname(), u.Hostname()) || effectivePort(c) != effectivePort(u)) {
 		return ErrDenied
 	}
 	origin := Origin(u)

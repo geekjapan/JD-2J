@@ -270,5 +270,10 @@ func (s *Server) Command(line string) bool {
 
 func (s *Server) active(key digest, now time.Time) (session, bool) {
 	record, ok := s.sessions[key]
+	if p := record.pending; p != nil && p.spec.URL != "" && now.UnixMilli() >= p.Expires {
+		// Retain only the ID and deadline for the first late confirmation.
+		record.pending = &proposal{ID: p.ID, Expires: p.Expires}
+		s.sessions[key] = record
+	}
 	return record, ok && now.Before(record.expires)
 }

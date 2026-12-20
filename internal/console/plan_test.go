@@ -66,6 +66,10 @@ func TestPlanSessionBoundary(t *testing.T) {
 	call(t, s, op.Token, "confirm", decision(p, true), 409)
 	key := sha256.Sum256([]byte(op.Token))
 	s.sessions[key].pending.Expires = time.Now().UnixMilli()
+	call(t, s, op.Token, "session", "", 200)
+	if stale := s.sessions[key].pending; stale == nil || stale.spec.URL != "" || stale.intent.Plan != nil {
+		t.Fatal("retained expired target")
+	}
 	call(t, s, op.Token, "confirm", decision(replacement, true), 403)
 	call(t, s, op.Token, "confirm", decision(replacement, true), 409)
 	p = preparePlan(t, s, op.Token, sample)

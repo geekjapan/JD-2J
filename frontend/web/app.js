@@ -289,7 +289,10 @@
   for (const button of document.querySelectorAll("nav button")) {
     button.onclick = () => perform(button,() => show(button.dataset.page));
   }
-  byId("add").onclick = () => composer(byId("composer").hidden);
+  const add = byId("add");
+  add.onclick = () => {
+    if (!add.hasAttribute("aria-busy")) composer(byId("composer").hidden);
+  };
   byId("dismiss").onclick = () => { composer(false);byId("add").focus(); };
 
   function submit(id, fn) {
@@ -309,9 +312,9 @@
   function decide(approve) {
     const id = proposal;
     if (!id) return;
-    resetProposal();
-    byId("add").focus();
-    perform(byId("add"),async () => {
+    perform(add,async () => {
+      resetProposal();
+      add.focus();
       await request("confirm",{id,approve});
       announce(approve ? "キューに追加しました。" : "ダウンロードを見送りました。");
     });
@@ -322,6 +325,7 @@
 
   byId("composer").oninput = () => { attempt++; };
   submit("composer",async fields => {
+    if (add.hasAttribute("aria-busy") || byId("composer").hidden) return;
     const current = ++attempt;
     const input = {url:fields.url.value,sha256:fields.sha256.value,plugin:fields.plugin.value,site:fields.site.value};
     if (fields.name.value) input.name=fields.name.value;

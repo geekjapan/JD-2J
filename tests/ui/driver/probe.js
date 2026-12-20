@@ -134,7 +134,21 @@ async function run() {
   check(!document.body.textContent.includes(code));
   await signal("configured");
   await page("queue");
+  let checkedBusy = false;
+  window.fetch = async (url, options) => {
+    const result = await fetchAPI(url, options);
+    if (url === "/v1/confirm" && result.ok) {
+      stage = "pending-decision";
+      check(id("add").getAttribute("aria-disabled")==="true");
+      id("add").click();
+      check(id("composer").hidden && !id("proposal").open);
+      checkedBusy = true;
+    }
+    return result;
+  };
   await add("/pause","discard.bin",false);
+  window.fetch = fetchAPI;
+  check(checkedBusy);
   check(!id("jobs").children.length && id("notice").textContent.includes("見送り"));
   await add("/pause","check.bin");
   await until("add-reply",()=>id("composer").hidden);

@@ -418,15 +418,28 @@ func TestResumeResponses(t *testing.T) {
 }
 
 func TestConfirmedOrigin(t *testing.T) {
-	const origin = "https://download.example.org"
 	opt := Options{Connections: 2}
-	first := httptest.NewRequest("GET", origin+"/a", nil)
-	client := opt.directClient([]string{origin})
-	for _, target := range []string{origin, "https://cdn.example.org", origin + ":8443", "http://download.example.org"} {
-		next := httptest.NewRequest("GET", target+"/b", nil)
+	for _, tc := range []struct {
+		from, to string
+		allow    bool
+	}{
+		{"https://download.example.org", "https://download.example.org:443", true},
+		{"https://download.example.org:443", "https://DOWNLOAD.example.org", true},
+		{"http://download.example.org:80", "http://download.example.org", true},
+		{"http://download.example.org", "http://download.example.org:80", true},
+		{"https://download.example.org:8443", "https://download.example.org:8443", true},
+		{"https://download.example.org", "https://cdn.example.org", false},
+		{"https://download.example.org", "https://download.example.org:8443", false},
+		{"https://download.example.org:8443", "https://download.example.org", false},
+		{"http://download.example.org:443", "https://download.example.org", false},
+		{"https://download.example.org", "http://download.example.org", false},
+	} {
+		first := httptest.NewRequest("GET", tc.from+"/a", nil)
+		next := httptest.NewRequest("GET", tc.to+"/b", nil)
+		client := opt.directClient(first.URL)
 		err := client.CheckRedirect(next, []*http.Request{first})
-		if (err == nil) != (target == origin) {
-			t.Fatalf("redirect %q: %v", target, err)
+		if (err == nil) != tc.allow {
+			t.Errorf("redirect %q -> %q: %v", tc.from, tc.to, err)
 		}
 	}
 }
