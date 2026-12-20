@@ -246,16 +246,26 @@ public final class Translate {
         return node;
     }
 
+    private String selection(MethodTree method) {
+        var element = trees.getElement(TreePath.getPath(unit, method));
+        return position(method) + "|" + types.erasure(element.asType());
+    }
+
     private List<Object> methods(String owner, List<String> names) {
         var output = new ArrayList<Object>();
+        String selected = System.getProperty("jd2j.entry");
+        if (selected != null && (!features || names.size() != 1)) throw new IllegalArgumentException();
         for (Tree declaration : unit.getTypeDecls()) {
             if (!(declaration instanceof ClassTree type)
                     || !(unit.getPackageName() + "." + type.getSimpleName()).equals(owner)) continue;
             for (String name : names) {
                 var matches = type.getMembers().stream().filter(t -> t instanceof MethodTree m
-                        && m.getName().contentEquals(name)).toList();
+                        && m.getName().contentEquals(name)
+                        && (selected == null || selected.equals(selection(m)))).toList();
+                if (selected != null && matches.size() != 1) throw new IllegalArgumentException();
                 if (matches.size() != 1) throw reject(type, "unsupported method selection");
                 var method = (MethodTree)matches.getFirst();
+                if (selected != null) System.err.println("JD2J_ENTRY " + selection(method));
                 if (method.getBody() == null) throw reject(method, "unsupported syntax: no method body");
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
                 var path = TreePath.getPath(unit, method);

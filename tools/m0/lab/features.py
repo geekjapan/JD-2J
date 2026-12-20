@@ -41,7 +41,14 @@ DIAGNOSTIC = re.compile(
 )
 
 
-def save_translation(result, folder):
+def selection(item):
+    return item['position'] + '|' + item['signature']
+
+
+def save_translation(result, folder, item=None):
+    selected = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_ENTRY ')]
+    if selected != ([('JD2J_ENTRY ' + selection(item)).encode()] if item else []):
+        raise ValueError('declaration mismatch')
     errors = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_REJECT')]
     if result.returncode == 2 and not result.stdout and len(errors) == 1 and DIAGNOSTIC.fullmatch(errors[0]):
         (folder / 'rejected').write_bytes(errors[0])
@@ -62,6 +69,7 @@ def build(item, folder):
         'java',
         '-Djd2j.typed=true',
         '-Djd2j.features=true',
+        *(['-Djd2j.entry=' + selection(item)] if 'signature' in item else []),
         '-cp',
         '/work/classes',
         'Translate',
@@ -72,13 +80,22 @@ def build(item, folder):
         name,
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
-    save_translation(result, folder)
+    save_translation(result, folder, item if 'signature' in item else None)
 
 
 def receipt(item, case, observed):
     fields = [item['owner'], item['sha256'], item['entry'], case, observed]
     data = json.dumps(fields, sort_keys=True, separators=(',', ':')).encode()
     return sha256(data).hexdigest()
+
+
+def entry_receipt(item, folder):
+    output = 'rejected' if (folder / 'rejected').exists() else 'method.typed'
+    return receipt(
+        item,
+        [item['signature'], item['position']],
+        [output, sha256((folder / output).read_bytes()).hexdigest()],
+    )
 
 
 def main():
@@ -92,6 +109,8 @@ def main():
         folder = Path('/out', str(i))
         folder.mkdir()
         build(item, folder)
+        if doc.get('purpose') == 'translation-only':
+            (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
         for j, case in enumerate(item['cases']):
             observed = reference(item, case)
             observed['receipt'] = receipt(item, case, observed)

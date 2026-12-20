@@ -40,7 +40,7 @@ def check_runtime(cache, approved_digest):
     return build
 
 
-def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None, study=None):
+def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None, study=None, entry_owners=None):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -135,7 +135,14 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
         command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])
+    if job == 'entries' and (not entry_owners or len(entry_owners) > 1782
+            or entry_owners != sorted(set(entry_owners))
+            or not all(re.fullmatch(r'jd\.plugins\.(?:hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII)
+                       for owner in entry_owners)):
+        raise ValueError('invalid entry owners')
     out.mkdir(mode=0o700)
+    if job == 'entries':
+        (out / 'owners.txt').write_bytes(('\n'.join(entry_owners) + '\n').encode('ascii'))
     command += [
         image,
         '-k',
