@@ -134,6 +134,12 @@ class Feature(unittest.TestCase):
             raise diagnose(proc.stderr)
         return proc.stdout
 
+    def test_regex_semantics(self):
+        for pattern in ('x$', r'x\v', r'x\V', r'x\h', r'\R', r'\Z'):
+            translator = feature.Feature(None, {(pattern, 34)})
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(Rejected, 'semantic_mismatch at 3:8'):
+                translator.regex(['STRING_LITERAL', '3:8'], pattern, 34)
+
     def test_unsupported_java_regex(self):
         path = self.root / 'Signals.java'
         path.write_bytes(self.file.read_bytes().replace(b'doc-[0-9]{2}', b'doc-[0-9]++'))

@@ -23,7 +23,7 @@ func validFixture(f Exchange) bool {
 }
 
 // RecordSynthetic consumes loopback response bodies. The caller provides the
-// reviewed fixtures independently and retains responsibility for closing bodies.
+// reviewed URLs and responses independently and retains responsibility for closing bodies.
 func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]byte, error) {
 	u, err := network.Parse(origin)
 	if err != nil || !net.ParseIP(u.Hostname()).IsLoopback() || len(samples) != len(fixtures) || len(samples) > 64 {
@@ -32,6 +32,10 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]by
 	copies := make([]Sample, len(samples))
 	for i, s := range samples {
 		res := s.Response
+		if s.Request == nil || s.Request.URL == nil || s.Request.URL.String() != fixtures[i].URL ||
+			res != nil && res.Request != nil && (res.Request.URL == nil || res.Request.URL.String() != fixtures[i].URL || res.Request.Method != s.Request.Method) {
+			return nil, api.Denied
+		}
 		if !validFixture(fixtures[i]) || s.Err != nil || res == nil || res.Body == nil || res.ContentLength != int64(len(fixtures[i].Body)) ||
 			res.StatusCode != fixtures[i].Code || !headers(res.Header, "Content-Length", "Date", "Content-Type") ||
 			res.Header.Get("Content-Length") != "" && res.Header.Get("Content-Length") != strconv.Itoa(len(fixtures[i].Body)) {
@@ -55,6 +59,7 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]by
 	for i, expected := range fixtures {
 		res := samples[i].Response
 		step := &record.Replay.Steps[i]
+		expected.URL = step.URL
 		step.HeaderBytes = headerBytes(res.Header)
 		body, err := io.ReadAll(io.LimitReader(res.Body, int64(len(expected.Body))+1))
 		step.Body = string(body)
@@ -81,7 +86,9 @@ func OpenSynthetic(raw []byte, fixtures []Exchange) (Replay, error) {
 	if err != nil || len(replay.Steps) != len(fixtures) {
 		return Replay{}, api.Invalid
 	}
+	aliases := map[string]string{}
 	for i, expected := range fixtures {
+		expected.URL = replace(aliases, expected.URL, fixtureOrigin+"/item/")
 		s := &replay.Steps[i]
 		s.Body = expected.Body
 		if !validFixture(expected) || *s != expected || doc.SHA256[i] != api.Sum([]byte(expected.Body)) {

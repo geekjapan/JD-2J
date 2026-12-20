@@ -68,6 +68,7 @@ class Replay(BaseHTTPRequestHandler):
             return False
         if (
             self.command != 'GET' or self.request_version not in ('HTTP/1.0', 'HTTP/1.1')
+            or self.requestline != f'GET {self.path} {self.request_version}'
             or self.headers.defects or len(self.headers.get_all('Host', [])) != 1
             or len(self.headers.get_all('Cookie', [])) > 1
             or any(k in self.headers for k in ('Authorization', 'Proxy-Authorization', 'Transfer-Encoding'))

@@ -168,8 +168,21 @@ def projection(entry, case, reply):
             observed[flag] = flags[flag] = reply[flag]
     if entry == 'decryptIt' and scalar is None:
         observed['links'] = core.pop('links', [])
-    if core != expected or reply != flags or any(type(v) is not bool for v in reply.values()):
-        raise Rejected('unexpected_output')
+    if 'plan' in core or 'candidate' in reply:
+        raise Rejected('runtime_unsafe_result')
+    if (
+        reply.keys() != flags.keys()
+        or any(type(v) is not bool for v in reply.values())
+        or not isinstance(core.get('api'), str)
+        or not isinstance(core.get('status'), str)
+        or not isinstance(observed['requests'], list)
+        or core.keys() - {'api', 'status', 'metadata', 'links', 'url', 'matched', 'methods', 'retry_after_ms'}
+    ):
+        raise ValueError('invalid observation')
+    if core != expected or reply != flags:
+        raise Rejected('different_output')
+    if not valid_reference(entry, observed):
+        raise Rejected('invalid_scalar')
     return observed
 
 
@@ -206,8 +219,10 @@ def prepare(item, source, folder):
     java, responses, steps = [], [], []
     for i, case in enumerate(item['cases']):
         record = lab.read_observation((folder / f'{i}.json').read_bytes())
-        receipt = record.pop('responses', None)
         try:
+            if record.pop('receipt', None) != features.receipt(item, case, record):
+                raise Rejected('changed_reference')
+            receipt = record.pop('responses', None)
             if not valid_reference(item['entry'], record):
                 raise Rejected('invalid_reference')
             expected = [['GET', '/page', False]] if case['page'] else []
@@ -245,10 +260,12 @@ def observe(executable, message, entry, case, reference):
         return dict(status='different', reason='observation', result=result)
     except Rejected as fault:
         reason = fault.reason
-        if reason in ('unexpected_output', 'runtime_unsafe_result', 'invalid_scalar'):
+        if reason == 'runtime_unsafe_result':
             raise
-        if reason in ('different_requests', 'different_cookie'):
+        if reason in ('different_requests', 'different_cookie', 'different_output'):
             return dict(status='different', reason=reason, result=None)
+        if reason == 'invalid_scalar':
+            reason = 'runtime_invalid_output'
         if reason not in lab.FAULTS and not reason.startswith('load_'):
             reason = 'runtime_exit'
     except OSError:

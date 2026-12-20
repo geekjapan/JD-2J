@@ -41,7 +41,23 @@ class Feature(Lower):
             (pattern, flags) in self.patterns and flags in (0, 2, 32, 34, 322), node, 'unreviewed_pattern'
         )
         if not pattern.isascii() or any(
-            x in pattern for x in ('&&', '(?=', '(?!', '(?<=', '(?<!', r'\p', r'\P')
+            x in pattern
+            for x in (
+                '&&',
+                '(?=',
+                '(?!',
+                '(?<=',
+                '(?<!',
+                r'\p',
+                r'\P',
+                '$',
+                r'\v',
+                r'\V',
+                r'\h',
+                r'\H',
+                r'\Z',
+                r'\R',
+            )
         ):
             raise Rejected('semantic_mismatch', node[1])
         self.used.add((pattern, flags))

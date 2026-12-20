@@ -233,6 +233,21 @@ class Cohort(unittest.TestCase):
             features.save_translation(CompletedProcess([], 2, b'', diag), root)
             self.assertEqual((root / 'rejected').read_bytes(), diag.strip())
 
+    def test_swapped_references(self):
+        item = sample()[0]['entries'][0]
+        item['source'] = dict(sha256=cohort.sha256(b'original').hexdigest())
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / 'Sample.java'
+            source.write_bytes(b'original')
+            (folder / 'method.typed').write_bytes(b'tree')
+            for i, case in enumerate(item['cases']):
+                row = dict(requests=[], responses=[], scalar=dict(kind='text', value=str(i)))
+                row['receipt'] = features.receipt(item, case, row)
+                (folder / f'{1 - i}.json').write_text(json.dumps(row))
+            with self.assertRaisesRegex(Rejected, 'changed_reference'):
+                cohort.prepare(item, source, folder)
+
     def test_reference_integrity(self):
         item = sample()[0]['entries'][7]
         item['source'] = dict(sha256=cohort.sha256(b'original').hexdigest())
@@ -261,6 +276,7 @@ class Cohort(unittest.TestCase):
                             receipt['code'] = 200
                         if edit == 'hash':
                             receipt['sha256'] = 'f' * 64
+                    raw['receipt'] = features.receipt(item, case, raw)
                     (root / f'{i}.json').write_text(json.dumps(raw))
                 if edit == 'clean':
                     result = cohort.compare(item, cohort.prepare(item, source, root), root, None)
@@ -287,6 +303,7 @@ class Cohort(unittest.TestCase):
             server.case = dict(job='feature', steps=[dict(path='/page', body='test', code=200)])
             for request in [
                 'bad request with excess tokens\r\n',
+                'GET //page HTTP/1.1\r\nHost: {host}\r\n',
                 'GET /page HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: synthetic\r\n',
                 'GET /page HTTP/1.1\r\nHost: {host}\r\nAuthorization: synthetic\r\n',
                 'GET /page HTTP/1.1\r\nHost: {host}\r\nCookie: synthetic\r\n',
@@ -327,6 +344,27 @@ class Cohort(unittest.TestCase):
             self.assertRaisesRegex(
                 Rejected, 'runtime_unsafe_result', cohort.observe, None, {}, 'getURLTitle', {}, {}
             )
+
+    def test_runtime_outcomes(self):
+        reply = dict(
+            requests=[],
+            result=dict(api='1.0', status='ok'),
+            scalar=dict(kind='text', value='x'),
+            follow=False,
+            available=False,
+            cookie=False,
+            exclusive=False,
+        )
+        for update, state, reason in [
+            (dict(scalar=dict(kind='garbage', value='')), 'execution-error', 'runtime_invalid_output'),
+            (dict(scalar=dict(kind='null', value='bad')), 'execution-error', 'runtime_invalid_output'),
+            (dict(result=dict(api='1.0', status='unavailable')), 'different', 'different_output'),
+            (dict(result=dict(api='1.0', status='ok', metadata={})), 'different', 'different_output'),
+            (dict(exclusive=True), 'different', 'different_output'),
+        ]:
+            with patch('compiler.driver.invoke', return_value=json.dumps(dict(reply, **update)).encode()):
+                result = cohort.observe(None, {}, 'getURLTitle', {}, {})
+                self.assertEqual((result['status'], result['reason']), (state, reason))
 
     def test_replay_difference(self):
         item = dict(sample()[0]['entries'][0], source={})

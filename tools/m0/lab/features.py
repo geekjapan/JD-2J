@@ -76,6 +76,12 @@ def build(item, folder):
     save_translation(result, folder)
 
 
+def receipt(item, case, observed):
+    fields = [item['owner'], item['sha256'], item['entry'], case, observed]
+    data = json.dumps(fields, sort_keys=True, separators=(',', ':')).encode()
+    return sha256(data).hexdigest()
+
+
 def main():
     environment = guard.verify()
     Path('/out/guard.json').write_text(json.dumps(environment, sort_keys=True))
@@ -93,6 +99,7 @@ def main():
                 build(item, folder)
                 for j, case in enumerate(item['cases']):
                     observed = reference(item, case, server)
+                    observed['receipt'] = receipt(item, case, observed)
                     (folder / f'{j}.json').write_text(json.dumps(observed, sort_keys=True))
         finally:
             server.shutdown()

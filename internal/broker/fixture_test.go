@@ -38,7 +38,7 @@ func TestSyntheticBodies(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		samples = append(samples, Sample{Request: req, Response: resp})
-		fixtures = append(fixtures, Exchange{URL: fixtureOrigin + "/item/" + strconv.Itoa(i+1), Code: []int{200, 404}[i], Body: bodies[i], HeaderBytes: headerBytes(resp.Header)})
+		fixtures = append(fixtures, Exchange{URL: ts.URL + "/" + strconv.Itoa(i) + "?secret=" + marker, Code: []int{200, 404}[i], Body: bodies[i], HeaderBytes: headerBytes(resp.Header)})
 	}
 	if raw, err := Record(ts.URL, samples); err == nil || raw != nil {
 		t.Fatal("raw body permitted")
@@ -102,7 +102,7 @@ func TestSyntheticRejection(t *testing.T) {
 			req.Header.Set(x.header, marker)
 		}
 		resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(x.body)), ContentLength: int64(x.size)}
-		if raw, err := RecordSynthetic(x.origin, []Sample{{Request: req, Response: resp}}, []Exchange{{URL: fixtureOrigin + "/item/1", Code: 200, Body: x.want}}); raw != nil || err == nil {
+		if raw, err := RecordSynthetic(x.origin, []Sample{{Request: req, Response: resp}}, []Exchange{{URL: x.origin + "/test", Code: 200, Body: x.want}}); raw != nil || err == nil {
 			t.Fatal("accepted unsafe fixture")
 		}
 	}
@@ -116,7 +116,7 @@ func TestSyntheticSequence(t *testing.T) {
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/"+strconv.Itoa(i/2), nil)
 		res := &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
 		samples = append(samples, Sample{Request: req, Response: res})
-		expected = append(expected, Exchange{URL: fixtureOrigin + "/item/" + strconv.Itoa(i/2+1), Code: status, Body: "same"})
+		expected = append(expected, Exchange{URL: origin + "/" + strconv.Itoa(i/2), Code: status, Body: "same"})
 	}
 	raw, err := RecordSynthetic(origin, samples, expected)
 	if err != nil {
@@ -154,6 +154,22 @@ func TestSyntheticSequence(t *testing.T) {
 		}
 		if _, err := OpenSynthetic(changed, expected); err != api.Denied {
 			t.Fatal("accepted changed sequence", err)
+		}
+	}
+}
+
+func TestSyntheticLiveOrder(t *testing.T) {
+	const origin = "https://127.0.0.1"
+	expected := []Exchange{{URL: origin + "/one", Code: 200, Body: "same"}, {URL: origin + "/two", Code: 200, Body: "same"}}
+	for _, paths := range [][]string{{"/two", "/one"}, {"/one", "/three"}} {
+		var samples []Sample
+		for _, path := range paths {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+path, nil)
+			res := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
+			samples = append(samples, Sample{Request: req, Response: res})
+		}
+		if _, err := RecordSynthetic(origin, samples, expected); err != api.Denied {
+			t.Fatal("unexpected live request", err)
 		}
 	}
 }
