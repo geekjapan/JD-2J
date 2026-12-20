@@ -55,6 +55,13 @@ h2 { font-size:18px; line-height:1.5 }
 #totals { border-bottom:1px solid var(--line); padding-bottom:13px; margin-bottom:18px; font-size:14px; font-weight:550; color:var(--muted) }
 .card { background:white; border:1px solid var(--line); border-radius:15px; padding:24px; margin-bottom:14px; box-shadow:0 2px 4px #19253305; overflow-wrap:anywhere }
 #composer { margin-bottom:28px }
+#proposal { width:min(32rem,94vw); padding:22px; border:1px solid var(--line); border-radius:15px; color:var(--ink); overflow-wrap:anywhere }
+#proposal::backdrop { background:#19253370 }
+#proposal p { margin-top:10px; color:var(--muted) }
+#plan-details { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 16px; padding:16px 0; border-block:1px solid var(--line) }
+#plan-details dt { color:var(--muted) }
+#plan-details dd { margin:0; font-variant-numeric:tabular-nums }
+#plan-details dd:first-of-type { font-weight:650 }
 form { display:grid; gap:17px }
 label { font-size:14px; font-weight:600; display:grid; gap:5px; min-width:0 }
 input,select { min-width:0; width:100%; font-size:16px; font-weight:400 }

@@ -48,6 +48,7 @@ type session struct {
 	code, actor string
 	expires     time.Time
 	rate        rateWindow
+	pending     *proposal
 }
 
 type digest = [sha256.Size]byte
@@ -168,6 +169,12 @@ func (s *Server) save(c config) int {
 	}
 	s.config = c
 	s.live.Store(set)
+	for key, session := range s.sessions {
+		if session.pending != nil && session.pending.intent.Plan != nil {
+			session.pending = nil
+			s.sessions[key] = session
+		}
+	}
 	return 200
 }
 
@@ -263,5 +270,10 @@ func (s *Server) Command(line string) bool {
 
 func (s *Server) active(key digest, now time.Time) (session, bool) {
 	record, ok := s.sessions[key]
+	if p := record.pending; p != nil && p.spec.URL != "" && now.UnixMilli() >= p.Expires {
+		// Retain only the ID and deadline for the first late confirmation.
+		record.pending = &proposal{ID: p.ID, Expires: p.Expires}
+		s.sessions[key] = record
+	}
 	return record, ok && now.Before(record.expires)
 }

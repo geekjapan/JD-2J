@@ -417,7 +417,43 @@ func TestResumeResponses(t *testing.T) {
 	}
 }
 
+func TestConfirmedOrigin(t *testing.T) {
+	opt := Options{Connections: 2}
+	for _, tc := range []struct {
+		from, to string
+		allow    bool
+	}{
+		{"https://download.example.org", "https://download.example.org:443", true},
+		{"https://download.example.org:443", "https://DOWNLOAD.example.org", true},
+		{"http://download.example.org:80", "http://download.example.org", true},
+		{"http://download.example.org", "http://download.example.org:80", true},
+		{"https://download.example.org:8443", "https://download.example.org:8443", true},
+		{"https://download.example.org", "https://cdn.example.org", false},
+		{"https://download.example.org", "https://download.example.org:8443", false},
+		{"https://download.example.org:8443", "https://download.example.org", false},
+		{"http://download.example.org:443", "https://download.example.org", false},
+		{"https://download.example.org", "http://download.example.org", false},
+	} {
+		first := httptest.NewRequest("GET", tc.from+"/a", nil)
+		next := httptest.NewRequest("GET", tc.to+"/b", nil)
+		client := opt.directClient(first.URL)
+		err := client.CheckRedirect(next, []*http.Request{first})
+		if (err == nil) != tc.allow {
+			t.Errorf("redirect %q -> %q: %v", tc.from, tc.to, err)
+		}
+	}
+}
+
+func TestConfirmedRestart(t *testing.T) {
+	checkControls(t, true)
+}
+
 func TestControlsAndLock(t *testing.T) {
+	checkControls(t, false)
+}
+
+func checkControls(t *testing.T, confirmed bool) {
+	t.Helper()
 	gate := make(chan struct{})
 	var once sync.Once
 	var resumed atomic.Bool
@@ -433,7 +469,14 @@ func TestControlsAndLock(t *testing.T) {
 	dir := private(t)
 	e := openTest(t, dir, srv, Options{})
 	ctrl := openTest(t, dir, srv, Options{})
-	j := add(t, e, Spec{URL: srv.URL, Name: "out", Parts: 2})
+	enqueue := e.Add
+	if confirmed {
+		enqueue = e.AddConfirmed
+	}
+	j, err := enqueue(Spec{URL: srv.URL, Name: "out", Parts: 2, SHA256: hash(payload)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	result := make(chan error, 1)
@@ -456,6 +499,13 @@ func TestControlsAndLock(t *testing.T) {
 		t.Fatal("wrong pause")
 	}
 	absent(t, filepath.Join(dir, j.Name))
+	if confirmed {
+		if err := errors.Join(ctrl.Close(), e.Close()); err != nil {
+			t.Fatal(err)
+		}
+		ctrl = openTest(t, dir, srv, Options{})
+		e = ctrl
+	}
 	resumed.Store(true)
 	if _, err := ctrl.Control(j.ID, "resume"); err != nil {
 		t.Fatal(err)

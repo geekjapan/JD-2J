@@ -170,8 +170,14 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrName
 	}
 	ok = true
-	policy := network.Policy{FixtureOrigin: opt.FixtureOrigin, FixtureRoots: opt.FixtureRoots, MaxConnections: opt.Connections}
-	return &Engine{storage: s, db: db, opt: opt, client: network.Client(policy), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}, nil
+	return &Engine{storage: s, db: db, opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}, nil
+}
+
+func (opt Options) directClient(confirmed *url.URL) *http.Client {
+	return network.Client(network.Policy{
+		FixtureOrigin: opt.FixtureOrigin, FixtureRoots: opt.FixtureRoots,
+		MaxConnections: opt.Connections, Confirmed: confirmed,
+	})
 }
 
 func (e *Engine) Close() error {
@@ -179,7 +185,18 @@ func (e *Engine) Close() error {
 	return errors.Join(e.db.Close(), e.root.Close())
 }
 
+// A confirmed direct transfer remains origin-bound across process restarts.
+const confirmedURL = "jd2j:confirmed:"
+
 func (e *Engine) Add(spec Spec) (Job, error) {
+	return e.add(spec, false)
+}
+
+func (e *Engine) AddConfirmed(spec Spec) (Job, error) {
+	return e.add(spec, true)
+}
+
+func (e *Engine) add(spec Spec, confirmed bool) (Job, error) {
 	if err := spec.Validate(); err != nil {
 		return Job{}, err
 	}
@@ -188,6 +205,9 @@ func (e *Engine) Add(spec Spec) (Job, error) {
 	}
 	if spec.Parts == 0 {
 		spec.Parts = 1
+	}
+	if confirmed {
+		spec.URL = confirmedURL + spec.URL
 	}
 	id := rand.Text()
 	if err := enqueue(e.db, id, spec); err != nil {

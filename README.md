@@ -12,7 +12,7 @@ mkdir -m 700 downloads
 ./jd2j get -dir downloads -parts 4 https://example.org/data.bin
 ```
 
-画面から操作する場合は [接続と操作のガイド](docs/CONSOLE.md) を参照してください。デーモンを起動して端末で接続を承認すると、画面を閉じた後も転送を続けられます。
+[デーモンに接続](docs/CONSOLE.md) すると、Web・デスクトップの「リンクを追加」や CLI の `remote` で、保存名と取得先を確認してからキューに登録できます。画面を閉じても転送は続きます。上の `get` はすぐに取得を開始します。
 
 Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登録、別プロセスからの停止・再開、保存先と通信の制限は [CLI ガイド](docs/CLI.md) にまとめています。
 
@@ -34,7 +34,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 - [M1 転送](docs/verification/M1.md) ・ [M2 契約](docs/verification/M2.md) ・ [M3 Java 互換試験](docs/verification/M3.md)
 - [M4 DSL 実行](docs/verification/M4.md) ・ [M5 変換と比較](docs/verification/M5.md) ・ [M6 WASM](docs/verification/M6.md) ・ [M7 一括検証](docs/verification/M7.md)
 - [M8 操作画面](docs/verification/M8.md) ・ [M9 署名付き更新](docs/verification/M9.md) ・ [M10 Java なしでの実行](docs/verification/M10.md)
-- [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md)
+- [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md)
 
 ## M0 で分かったこと
 

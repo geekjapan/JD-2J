@@ -86,6 +86,8 @@ class Pipe:
         self.proc.stdin.flush()
 
     def command(self, command):
+        # Leave room for pairing, the SSE reader and logout within the session's 30 requests/s.
+        time.sleep(0.05)
         self.send(command)
         return json.loads(self.line())
 
@@ -141,7 +143,17 @@ def check_cli(cli, url, daemon, folder, runner):
                 )
             )
 
-        job = add('check.bin', '/pause')
+        details = dict(name='check.bin', url=runner.origin + '/pause?signed=PRIVATE', size=TOTAL, sha256=DIGEST)
+        for answer in ('discard', 'confirm'):
+            plan = peer.command('plan ' + json.dumps(details))
+            require(
+                plan['origin'] == runner.origin and plan['name'] == 'check.bin' and plan['size'] == TOTAL
+                and plan['sha256'] == DIGEST and 'id' not in plan and 'url' not in plan
+                and peer.command('list') == [] and not runner.server.events, 'plan before approval',
+            )
+            job = peer.command(answer)
+            if answer == 'discard':
+                require(job == {} and not runner.server.events and peer.command('list') == [],'discarded plan')
         require(
             job['priority'] == 4 and runner.server.blocked.wait(20),
             'did not reach pause checkpoint',
@@ -157,8 +169,8 @@ def check_cli(cli, url, daemon, folder, runner):
         runner.check(folder, 'check.bin')
         peer.command('plugin ' + json.dumps(dict(id='example-hoster', origin=runner.origin, enabled=True)))
         peer.command('site {"name":"library","plugin":"example-hoster"}')
-        peer.command(
-            'add '
+        mapped = peer.command(
+            'plan '
             + json.dumps(
                 dict(
                     url=runner.origin + '/item/alpha',
@@ -168,6 +180,10 @@ def check_cli(cli, url, daemon, folder, runner):
                 )
             )
         )
+
+        require(mapped['plugin'] == 'example-hoster' and mapped['origin'] == runner.origin
+                and mapped['site'] == 'library' and len(peer.command('list')) == 1, 'plugin confirmation')
+        peer.command('confirm')
 
         def plan_done():
             current = peer.command('list')[1]
@@ -470,7 +486,7 @@ def main():
                 print(
                     'interface-pass',
                     mode,
-                    'pause resume digest background preferences plugin account audit',
+                    'pause resume digest background preferences plugin account audit plan confirm discard',
                     flush=True,
                 )
             result = dict(

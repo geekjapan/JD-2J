@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/geekjapan/JD-2J/internal/network"
 )
 
 const blockSize = int64(1 << 20)
@@ -110,6 +112,14 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, expires)
 		defer cancel()
+	} else if target, ok := strings.CutPrefix(t.raw, confirmedURL); ok {
+		u, err := network.Parse(target)
+		if err != nil {
+			return 0, "", err
+		}
+		t.raw = target
+		t.client = e.opt.directClient(u)
+		defer t.client.CloseIdleConnections()
 	}
 	f, err := e.openStage(j.ID, true)
 	if err != nil {

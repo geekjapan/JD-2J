@@ -162,6 +162,7 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (r
 	end()
 	wait.Stop()
 	scan := bufio.NewScanner(input)
+	var planID string
 	for {
 		if ok, err := readCommand(ctx, scan); !ok {
 			return err
@@ -188,6 +189,17 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (r
 			}
 			b, _ := json.Marshal(data)
 			body = string(b)
+		case "plan":
+			if arg == "" {
+				return errors.New("expected JSON object")
+			}
+			path, body = "plan", arg
+		case "confirm", "discard":
+			if planID == "" || arg != "" {
+				return errors.New("expected a pending plan and no arguments")
+			}
+			data, _ := json.Marshal(map[string]any{"id": planID, "approve": action == "confirm"})
+			path, body, planID = "confirm", string(data), ""
 		case "add", "plugin", "account", "site", "settings":
 			path = map[string]string{"add": "jobs", "plugin": "plugins", "account": "accounts", "site": "sites", "settings": "settings"}[action]
 			body = arg
@@ -197,11 +209,23 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (r
 		case "admin":
 			path = "admin"
 		default:
-			return errors.New("expected list, next, watch, add, pause, resume, cancel, settings, account, site, plugin, preview, admin or quit")
+			return errors.New("expected list, next, watch, plan, confirm, discard, add, pause, resume, cancel, settings, account, site, plugin, preview, admin or quit")
 		}
 		raw, err = p.call(ctx, path, body)
 		if err != nil {
 			return err
+		}
+		if action == "plan" {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(fields["id"], &planID) != nil || len(planID) < 26 || !safeText(planID) {
+				return errRemote
+			}
+			delete(fields, "id")
+			raw, err = json.Marshal(fields)
+			if err != nil {
+				return errRemote
+			}
+			raw = append(raw, '\n')
 		}
 		if _, err = w.Write(raw); err != nil {
 			return err

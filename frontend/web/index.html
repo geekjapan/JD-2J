@@ -67,10 +67,20 @@
         <label>リンク先（入力内容は非表示）<input name="url" type="password" autocomplete="off" inputmode="url" maxlength="8192" placeholder="https://example.com/file.zip" required spellcheck="false"></label>
         <label>リンクの処理<select name="plugin"><option value="">直接ダウンロード</option></select></label>
         <label id="use-site" hidden>取得先のアカウント参照<select name="site"></select></label>
-        <label>保存するファイル名 <input name="name" maxlength="240" placeholder="file.zip" required spellcheck="false"></label>
+        <label>保存名（省略時は候補を表示）<input name="name" maxlength="240" placeholder="download.bin" spellcheck="false"></label>
+        <label>ファイルサイズ（任意・バイト）<input type="number" name="size" min="0" max="9007199254740991" step="1" inputmode="numeric" placeholder="不明"></label>
         <label>SHA-256（任意）<input name="sha256" pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false" placeholder="64桁のハッシュ"></label>
-        <div class="actions"><button type="button" id="dismiss">閉じる</button><button class="primary" type="submit">キューに追加</button></div>
+        <div class="actions"><button type="button" id="dismiss">閉じる</button><button class="primary" type="submit">取得計画を確認</button></div>
       </form>
+      <dialog id="proposal" aria-labelledby="plan-title">
+        <h2 id="plan-title">ダウンロードの確認</h2>
+        <p>取得先と同じオリジンへの転送だけを許可します。URL のパスとクエリは非表示です。</p>
+        <dl id="plan-details"></dl>
+        <div class="actions">
+          <button type="button" id="discard" autofocus>中止</button>
+          <button type="button" class="primary" id="confirm">承認してキューに追加</button>
+        </div>
+      </dialog>
       <section id="transfers" aria-label="転送一覧">
         <div id="totals"></div>
         <div class="empty" id="empty">
