@@ -1080,5 +1080,44 @@
       "main": "8a1b09fd0b598c955d9c1e360bf87e20c8c29a96",
       "main_run": 50665620582
     }
-  ]
+  ],
+  "local_checks": {
+    "macOS_rebuild": {
+      "commit": "b5c6a2d86aa80d5c71e0e1c4c5c2c3ae00b9be18",
+      "go": "go1.26.12",
+      "separate_git_dir": true,
+      "shallow_checkout": true,
+      "empty_build_cache": true,
+      "fetch_modules": false,
+      "bytes": 62691674,
+      "archive": "dd0dca043ae01a6974ed049479baf145bba461c3dc9da6b77d88d14bc293d0a8",
+      "match": true
+    },
+    "alpine_headless": {
+      "programs": [
+        "daemon",
+        "jd2j",
+        "pluginctl"
+      ],
+      "common_settings": {
+        "CGO_ENABLED": "0",
+        "GOARCH": "arm64",
+        "GOOS": "linux",
+        "go": "go1.26.12",
+        "vcs.modified": "false",
+        "vcs.revision": "b5c6a2d86aa80d5c71e0e1c4c5c2c3ae00b9be18"
+      },
+      "network": "loopback-only",
+      "java": false,
+      "http": 4,
+      "https": 4,
+      "inspection": {
+        "dsl": 8,
+        "wasm": 8
+      },
+      "reader_list_logout": true,
+      "desktop": false,
+      "packaged": false
+    }
+  }
 }
