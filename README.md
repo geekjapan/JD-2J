@@ -2,6 +2,8 @@
 
 JD-2J は Windows、macOS、Linux で動く開発中のダウンロードマネージャーです。Go 製の転送エンジンを CLI、Web ブラウザー、デスクトップから操作できます。一般の HTTP/HTTPS 転送と下記の検査は Java や外部 LLM を使わずに実行できます。
 
+検証用の[ベータ版候補](docs/BETA.md)を3 OS で試験しました。一般配布は保留中です。小型 Wails のアイドル時メモリは3 OS の全30試行で150 MB の設計目標を超えました。[測定結果と既知の制限](docs/verification/M15.md)を参照してください。
+
 ## ファイルをダウンロードする
 
 Go 1.26 でビルドし、自分だけが書き込める既存のディレクトリを指定してください。Java は不要です。以下の URL は例示用です。取得を許可されたファイルの URL に置き換えてください。
@@ -20,7 +22,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 
 [検査ガイド](docs/NATIVE.md) の JSON を使うと、`pluginctl inspect` でメタデータ、リンク抽出、可用性を通信せずに試せます。検査結果を自動で転送キューに入れることはありません。
 
-固定版の1,782候補のうち、[M14](docs/verification/M14.md) までに累計19クラスの21メソッドを合成入力67件で検証しました。残り1,763件には審査済みの比較ケースがありません。クラス全体の互換性と Java の必要性は全件が未測定です。上流由来の変換物は同梱していません。GUI を含むメモリは M10 の3 OS 測定で150 MB の設計目標を超えています。
+固定版の1,782候補のうち、[M14](docs/verification/M14.md) までに累計19クラスの21メソッドを合成入力67件で検証しました。残り1,763件は未試験です。主な理由別に、権利保留が123件、未登録が1件、審査済みの比較ケースがないものが1,639件です。クラス全体の互換性と Java の必要性は全件が未測定です。上流由来の変換物は同梱していません。
 
 | 用途 | 入口と仕様 |
 |---|---|
@@ -34,7 +36,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 - [M1 転送](docs/verification/M1.md) ・ [M2 契約](docs/verification/M2.md) ・ [M3 Java 互換試験](docs/verification/M3.md)
 - [M4 DSL 実行](docs/verification/M4.md) ・ [M5 変換と比較](docs/verification/M5.md) ・ [M6 WASM](docs/verification/M6.md) ・ [M7 一括検証](docs/verification/M7.md)
 - [M8 操作画面](docs/verification/M8.md) ・ [M9 署名付き更新](docs/verification/M9.md) ・ [M10 Java なしでの実行](docs/verification/M10.md)
-- [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md) ・ [M13 L1 の入口調査](docs/verification/M13.md) ・ [M14 L2 と全候補の集計](docs/verification/M14.md)
+- [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md) ・ [M13 L1 の入口調査](docs/verification/M13.md) ・ [M14 L2 と全候補の集計](docs/verification/M14.md) ・ [M15 ベータ版候補の判定](docs/verification/M15.md)
 
 ## M0 で分かったこと
 
