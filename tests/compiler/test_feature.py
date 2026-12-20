@@ -135,7 +135,20 @@ class Feature(unittest.TestCase):
         return proc.stdout
 
     def test_regex_semantics(self):
-        for pattern in ('x$', r'x\v', r'x\V', r'x\h', r'\R', r'\Z'):
+        for pattern in (
+            'x$',
+            r'x\v',
+            r'x\V',
+            r'x\h',
+            r'\R',
+            r'\Z',
+            '[a[b]]',
+            '[a&&b]',
+            '(?U)a+',
+            r'(a)\1',
+            r'\123',
+            r'\Qabc',
+        ):
             translator = feature.Feature(None, {(pattern, 34)})
             with self.subTest(pattern=pattern), self.assertRaisesRegex(Rejected, 'semantic_mismatch at 3:8'):
                 translator.regex(['STRING_LITERAL', '3:8'], pattern, 34)

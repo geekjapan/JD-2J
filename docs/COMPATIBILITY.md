@@ -83,4 +83,4 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 
 ### 合成 HTTPS 本文の記録
 
-[RecordSynthetic と OpenSynthetic](../internal/broker/fixture.go) は TLS のループバックに限り、呼出し側で別途用意した URL と受信した要求の URL を置換前に照合し、合成本文と受信した本文を比較する。200 または404の本文を各1〜65,536バイトの UTF-8 に限定する。記録は従来の置換済み要求列と本文の SHA-256 列を含む。再生では期待する URL を同じ規則で置き換えて照合し、同じ順序のステータス、待ち時間、ヘッダー長、合成本文が必要。既存の `Record` は引き続き本文を受け取らない。署名や送信元の真正性の確認には使わない。[往復試験](../internal/broker/fixture_test.go) は Java の模擬サーバー試験と独立している。
+[RecordSynthetic と OpenSynthetic](../internal/broker/fixture.go) は TLS のループバックに限り、呼出し側で別途用意した URL と受信した要求の URL を置換前に照合し、合成本文と受信した本文を比較する。200 または404の本文を各1〜65,536バイトの UTF-8 に限定する。記録には従来の置換済み要求列と、順番・置換前の合成 URL・本文を結び付けた SHA-256 列を含める。総当たり可能な秘密の保護には使えないので、審査した合成値だけを使用する。再生では期待する URL を同じ規則で置き換えて照合し、同じ順序のステータス、待ち時間、ヘッダー長、合成本文が必要。既存の `Record` は引き続き本文を受け取らない。署名や送信元の真正性の確認には使わない。[往復試験](../internal/broker/fixture_test.go) は Java の模擬サーバー試験と独立している。

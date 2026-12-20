@@ -122,6 +122,7 @@ def validate_case(item, case):
             or p['code'] not in (200, 404)
             or not 0 < len(p['body'].encode()) <= 65536
             or not p['body'].isascii()
+            or not p['body'].isprintable()
         ):
             raise Rejected('invalid_page')
 

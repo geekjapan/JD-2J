@@ -161,15 +161,32 @@ func TestSyntheticSequence(t *testing.T) {
 func TestSyntheticLiveOrder(t *testing.T) {
 	const origin = "https://127.0.0.1"
 	expected := []Exchange{{URL: origin + "/one", Code: 200, Body: "same"}, {URL: origin + "/two", Code: 200, Body: "same"}}
-	for _, paths := range [][]string{{"/two", "/one"}, {"/one", "/three"}} {
+	for _, paths := range [][]string{{"/two", "/one"}, {"/one", "/three"}, {"/one", "/two"}} {
 		var samples []Sample
 		for _, path := range paths {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+path, nil)
 			res := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("same")), ContentLength: 4}
 			samples = append(samples, Sample{Request: req, Response: res})
 		}
-		if _, err := RecordSynthetic(origin, samples, expected); err != api.Denied {
-			t.Fatal("unexpected live request", err)
+		raw, err := RecordSynthetic(origin, samples, expected)
+		if paths[0] != "/one" || paths[1] != "/two" {
+			if err != api.Denied {
+				t.Fatal("unexpected live request", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = OpenSynthetic(raw, expected); err != nil {
+			t.Fatal(err)
+		}
+		wrong := expected[1]
+		wrong.URL = origin + "/extra"
+		for _, sequence := range [][]Exchange{{expected[1], expected[0]}, {expected[0], wrong}} {
+			if _, err := OpenSynthetic(raw, sequence); err != api.Denied {
+				t.Fatal("unexpected replay identity", err)
+			}
 		}
 	}
 }

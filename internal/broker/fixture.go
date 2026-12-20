@@ -17,6 +17,12 @@ type fixtureRecording struct {
 	SHA256  []string        `json:"sha256"`
 }
 
+// Only pre-reviewed, synthetic URLs and bodies belong here. Bind the original
+// request before sanitization, including its position among identical responses.
+func fixtureDigest(index int, f Exchange) string {
+	return api.Sum([]byte(strconv.Itoa(index) + "\x00" + f.URL + "\x00" + f.Body))
+}
+
 func validFixture(f Exchange) bool {
 	return len(f.Body) > 0 && len(f.Body) <= 65536 && utf8.ValidString(f.Body) &&
 		(f.Code == 200 || f.Code == 404) && f.Location == "" && f.SetCookie == "" && f.Cookie == "" && f.Failure == ""
@@ -66,7 +72,7 @@ func RecordSynthetic(origin string, samples []Sample, fixtures []Exchange) ([]by
 		if err != nil || *step != expected {
 			return nil, api.Denied
 		}
-		hashes[i] = api.Sum(body)
+		hashes[i] = fixtureDigest(i, fixtures[i])
 		step.Body = ""
 	}
 	encoded, err = json.Marshal(record)
@@ -91,7 +97,7 @@ func OpenSynthetic(raw []byte, fixtures []Exchange) (Replay, error) {
 		expected.URL = replace(aliases, expected.URL, fixtureOrigin+"/item/")
 		s := &replay.Steps[i]
 		s.Body = expected.Body
-		if !validFixture(expected) || *s != expected || doc.SHA256[i] != api.Sum([]byte(expected.Body)) {
+		if !validFixture(expected) || *s != expected || doc.SHA256[i] != fixtureDigest(i, fixtures[i]) {
 			return Replay{}, api.Denied
 		}
 	}

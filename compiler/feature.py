@@ -16,6 +16,41 @@ SIGNALS = {
 PAGE = {'isOffline', 'isSelfhosted'}
 
 
+def common_pattern(pattern):
+    # The reviewed subset uses flat classes, literal quoting and printable ASCII subjects.
+    if not pattern.isascii() or not pattern.isprintable() or len(pattern) > 1024:
+        return False
+    i, inside = 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if not inside and pattern.startswith(r'\Q', i):
+            end = pattern.find(r'\E', i + 2)
+            if end < 0:
+                return False
+            i = end + 2
+            continue
+        if c == '\\':
+            i += 1
+            if i == len(pattern) or pattern[i].isalnum() and pattern[i] not in 'dDsSwW':
+                return False
+        elif c == '[':
+            if inside:
+                return False
+            inside = True
+        elif c == ']':
+            if not inside:
+                return False
+            inside = False
+        elif inside and pattern.startswith('&&', i):
+            return False
+        elif not inside and (
+            c == '$' or pattern.startswith('(?', i) and not pattern.startswith(('(?:', '(?i)'), i)
+        ):
+            return False
+        i += 1
+    return not inside
+
+
 class Feature(Lower):
     signatures = SIGNALS
     features = True
@@ -40,26 +75,7 @@ class Feature(Lower):
         require(
             (pattern, flags) in self.patterns and flags in (0, 2, 32, 34, 322), node, 'unreviewed_pattern'
         )
-        if not pattern.isascii() or any(
-            x in pattern
-            for x in (
-                '&&',
-                '(?=',
-                '(?!',
-                '(?<=',
-                '(?<!',
-                r'\p',
-                r'\P',
-                '$',
-                r'\v',
-                r'\V',
-                r'\h',
-                r'\H',
-                r'\Z',
-                r'\R',
-            )
-        ):
-            raise Rejected('semantic_mismatch', node[1])
+        require(common_pattern(pattern), node)
         self.used.add((pattern, flags))
         if full:
             pattern = r'\A(?:' + pattern + r')\z'

@@ -36,8 +36,15 @@ def invoke(exe, payload, *options):
     )
     if len(data) > 2 << 20:
         raise Rejected('limit')
-    result = subprocess.run([str(exe), *options], input=data, capture_output=True, timeout=15)
+    try:
+        result = subprocess.run([str(exe), *options], input=data, capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired as error:
+        if options == ('-feature',) and error.stdout:
+            raise Rejected('runtime_unsafe_result') from None
+        raise
     if result.returncode:
+        if options == ('-feature',) and result.stdout:
+            raise Rejected('runtime_unsafe_result')
         match = re.fullmatch(rb'(?:(\d+:\d+) )?([a-z_]+)\s*', result.stderr)
         if result.returncode == 1 and not result.stdout and match:
             raise Rejected(match[2].decode(), match[1].decode() if match[1] else None)

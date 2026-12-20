@@ -322,6 +322,20 @@ class Cohort(unittest.TestCase):
                 self.assertEqual(server.events, ['unexpected request'])
                 self.assertEqual(server.responses, [])
 
+    def test_interrupted_output(self):
+        body = b'{"result":{"plan":{}}}'
+        with patch(
+            'compiler.driver.subprocess.run',
+            side_effect=[
+                CompletedProcess([], 1, body, b'failed'),
+                TimeoutExpired('compat', 1, output=body),
+            ],
+        ):
+            for _ in range(2):
+                self.assertRaisesRegex(
+                    Rejected, 'runtime_unsafe_result', cohort.observe, 'compat', {}, 'getURLTitle', {}, {}
+                )
+
     def test_observer_failures(self):
         with patch(
             'compiler.driver.invoke',
