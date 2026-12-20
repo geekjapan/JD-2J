@@ -55,25 +55,35 @@ func (h *scoped) bind(caller context.Context) (context.Context, context.CancelFu
 	return ctx, func() { stop(); cancel(nil) }
 }
 
-// A caller deadline can reach the merged context before its parent timer fires.
+// A timer can deliver a host result before a concurrent deadline callback runs.
+func contextFault(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		if context.Cause(ctx) == context.DeadlineExceeded {
+			return api.Limit
+		}
+		return api.Public(err)
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 0 {
+		return api.Limit
+	}
+	return nil
+}
+
 func hostError(ctx context.Context, err error) error {
 	var fault api.Fault
 	if err != nil && (errors.As(err, &fault) || !errors.Is(err, context.Canceled)) {
 		return api.Public(err)
 	}
-	if ctx.Err() != nil {
-		if context.Cause(ctx) == context.DeadlineExceeded {
-			return api.Limit
-		}
-		return api.Public(ctx.Err())
+	if stopped := contextFault(ctx); stopped != nil {
+		return stopped
 	}
 	return api.Public(err)
 }
 
 func (h *scoped) NowMS() int64 { return h.host.NowMS() }
 func (h *scoped) Sleep(ctx context.Context, millis int64) error {
-	if h.invocation.Err() != nil {
-		return api.Public(h.invocation.Err())
+	if err := contextFault(h.invocation); err != nil {
+		return err
 	}
 	if h.grant().Check(h.m) != nil || !slices.Contains(h.m.Permissions.Features, "sleep") {
 		return api.Denied
@@ -83,15 +93,15 @@ func (h *scoped) Sleep(ctx context.Context, millis int64) error {
 	}
 	ctx, done := h.bind(ctx)
 	defer done()
-	if ctx.Err() != nil {
-		return hostError(ctx, nil)
+	if err := contextFault(ctx); err != nil {
+		return err
 	}
 	return hostError(ctx, h.host.Sleep(ctx, millis))
 }
 
 func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
-	if h.invocation.Err() != nil {
-		return api.Response{}, api.Public(h.invocation.Err())
+	if err := contextFault(h.invocation); err != nil {
+		return api.Response{}, err
 	}
 	p := h.m.Permissions
 	if h.grant().Check(h.m) != nil || !p.Allows(r.URL, "http") || r.Session && !slices.Contains(p.Features, "session") {
@@ -102,8 +112,8 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 	}
 	ctx, done := h.bind(ctx)
 	defer done()
-	if ctx.Err() != nil {
-		return api.Response{}, hostError(ctx, nil)
+	if err := contextFault(ctx); err != nil {
+		return api.Response{}, err
 	}
 	if h.requests.Add(1) > int64(h.m.Limits.Requests) {
 		return api.Response{}, api.Limit
@@ -121,8 +131,8 @@ func (h *scoped) Fetch(ctx context.Context, r api.Fetch) (api.Response, error) {
 	if len(out.Location) > 8192 || !utf8.ValidString(out.Location) {
 		return api.Response{}, api.Invalid
 	}
-	if ctx.Err() != nil {
-		return api.Response{}, hostError(ctx, nil)
+	if err := contextFault(ctx); err != nil {
+		return api.Response{}, err
 	}
 	return out, nil
 }
@@ -139,8 +149,8 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	if r.Method == api.Authenticate || r.Method == api.RefreshSession {
 		return empty, api.Unsupported
 	}
-	if err := ctx.Err(); err != nil {
-		return empty, api.Public(err)
+	if err := contextFault(ctx); err != nil {
+		return empty, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(m.Limits.Millis)*time.Millisecond)
 	defer cancel()
@@ -150,8 +160,8 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	if err != nil {
 		return empty, api.Public(err)
 	}
-	if ctx.Err() != nil {
-		return empty, api.Public(ctx.Err())
+	if err := contextFault(ctx); err != nil {
+		return empty, err
 	}
 	if out.API != api.Version {
 		return empty, api.UnknownVersion
@@ -182,8 +192,8 @@ func Execute(ctx context.Context, p api.Plugin, r api.Request, host api.Host, cu
 	if out.Metadata != nil && !slices.Contains(m.Permissions.Features, "metadata") {
 		return empty, api.Denied
 	}
-	if err := ctx.Err(); err != nil {
-		return empty, api.Public(err)
+	if err := contextFault(ctx); err != nil {
+		return empty, err
 	}
 	return out, nil
 }

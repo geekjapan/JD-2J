@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 	"github.com/geekjapan/JD-2J/pkg/sdk"
@@ -122,7 +124,7 @@ func (p expired) Invoke(parent context.Context, r api.Request, h api.Host) (api.
 type interruptedHost struct {
 	fixture
 	stop  context.CancelFunc
-	fault api.Fault
+	fault error
 }
 
 func (h interruptedHost) Sleep(context.Context, int64) error { h.stop(); return h.fault }
@@ -137,11 +139,16 @@ type interruptedCall struct {
 }
 
 func (p interruptedCall) Invoke(ctx context.Context, r api.Request, h api.Host) (api.Result, error) {
+	var err error
 	if p.fetch {
-		_, err := h.Fetch(ctx, api.Fetch{Method: "GET", URL: r.URL})
-		return api.Result{}, err
+		_, err = h.Fetch(ctx, api.Fetch{Method: "GET", URL: r.URL})
+	} else {
+		err = h.Sleep(ctx, 1)
 	}
-	return api.Result{}, h.Sleep(ctx, 1)
+	if err == nil {
+		return api.Result{}, api.Invalid
+	}
+	return api.Result{}, err
 }
 
 func TestInterruptedFault(t *testing.T) {
@@ -157,6 +164,35 @@ func TestInterruptedFault(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Model a timer whose cancellation callback has not run yet.
+type pendingDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (c pendingDeadline) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestDeadlineBeforeNotification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := api.Request{API: api.Version, Method: api.PrepareDownload, URL: origin + "/item/a"}
+		for _, fetch := range []bool{false, true} {
+			p := interruptedCall{&retained{Hoster: examples.Hoster{Origin: origin}}, fetch}
+			ctx := pendingDeadline{t.Context(), time.Now().Add(100 * time.Millisecond)}
+			calls := 0
+			host := interruptedHost{stop: func() {
+				calls++
+				time.Sleep(100 * time.Millisecond)
+			}}
+			for i := 0; i < 2; i++ {
+				_, err := sdk.Execute(ctx, p, r, host, grant(p.Manifest()))
+				if err != api.Limit || calls != 1 {
+					t.Errorf("fetch=%v attempt=%d calls=%d err=%v", fetch, i, calls, err)
+				}
+			}
+		}
+	})
 }
 
 func TestHostDeadline(t *testing.T) {
