@@ -1,5 +1,6 @@
 """Exercise real local archive bytes and an isolated, synthetic three-platform release rehearsal."""
 
+import argparse
 from base64 import b64decode, b64encode
 from hashlib import sha256
 import json
@@ -26,6 +27,8 @@ from tools.distribution import (
     RECORDS,
     notice,
     build,
+    checkout,
+    release_inputs,
     cgo,
     draft,
     encoded,
@@ -70,7 +73,7 @@ def approve_test_set(folder, tag, head, key, license_id='Apache-2.0', scope='ori
     return reviewer, sigs[0] + raw
 
 
-def inert_materials(compiler, modules, target, arch, binaries, linked):
+def inert_materials(compiler, modules, target, arch, binaries, linked, native):
     # Only the command-planning fixtures use this independent two-module source inventory.
     require({m for m, _ in modules} == {'github.com/dustin/go-humanize', 'golang.org/x/net'}, 'fixture dependencies')
     catalogue = json.loads((ROOT / 'tools/candidate-dependencies.json').read_bytes())
@@ -78,7 +81,7 @@ def inert_materials(compiler, modules, target, arch, binaries, linked):
     return {
         'LICENSE.txt': (ROOT / 'LICENSE').read_bytes(),
         'THIRD-PARTY.txt': b'Inert command test only.\n',
-        'inventory.json': encoded(dict(target=target, arch=arch, compiler=compiler, files=sorted(binaries))),
+        'inventory.json': encoded(dict(target=target, arch=arch, compiler=compiler, files=sorted(binaries), native=native)),
     }, records
 
 
@@ -137,7 +140,7 @@ def rehearsal(folder, verifier):
                 timeout=240,
             )
             binaries[key] = exe
-        data, arch = inspect_binaries(binaries, head, platform, version='v0.0.0')
+        data, arch = inspect_binaries(binaries, head, platform, static={}, version='v0.0.0')
         require(arch == 'amd64', 'wrong architecture')
         samples_by_os[platform] = data
 
@@ -157,6 +160,8 @@ def rehearsal(folder, verifier):
     dirty = alternative('uncommitted')
     git('commit', '-am', 'Other revision', '--quiet')
     different = alternative('other-revision')
+
+    reports = {}
 
     def samples(other, omit=None):
         checks = []
@@ -200,6 +205,8 @@ def rehearsal(folder, verifier):
             write_zip(item, entries, mode='w')
             receipt = item.with_name(item.name + '.sha256')
             receipt.write_bytes((sha256(item.read_bytes()).hexdigest() + '  ' + item.name + '\n').encode())
+            reports[platform] = dict(commit=head, candidate='v0.0.0', host_tested=True, repeat=True,
+                                     name=item.name, sha256=receipt.read_text().split()[0])
             checks.append(receipt)
         return sign(checks)
 
@@ -208,7 +215,7 @@ def rehearsal(folder, verifier):
 
     def simulate(key, record, tag='v0.0.0'):
         reviewer, signed = record
-        return draft(folder, signed, tag, head, verifier=verifier, public=key, reviewer=reviewer)
+        return draft(folder, signed, tag, head, verifier=verifier, public=key, reviewer=reviewer, reports=reports)
 
     def rejects(*args):
         try:
@@ -243,6 +250,10 @@ def rehearsal(folder, verifier):
     rejects(key, approve_test_set(folder, 'v0.0.0', head, key, scope='all'))
     record = review(key)
     cmd = simulate(key, record)
+    for field, bad in [('commit', '0' * 40), ('sha256', '0' * 64), ('host_tested', False), ('repeat', False),
+                       ('candidate', CANDIDATE), ('name', reports['linux']['name'])]:
+        with patch.dict(reports['darwin'], {field: bad}):
+            rejects(key, record)
     rejects(key, record, 'v0.0.1')
     rejects(key, (record[0], bytes(64) + record[1][64:]))
     rejects(key, (key, record[1]))
@@ -300,7 +311,7 @@ def check_updates(binaries):
     require(result.wasSuccessful() and result.testsRun == 1 and not result.skipped, 'candidate update failed')
 
 
-def unpack(root, archive, head):
+def unpack(root, archive, head, version):
     folder = root / 'extracted'
     folder.mkdir(mode=0o700)
     executables = {Path(p).name + EXE for p in PROGRAMS.values()}
@@ -309,27 +320,28 @@ def unpack(root, archive, head):
             sorted(z.namelist()) == sorted(executables | RECORDS),
             'unknown archive member',
         )
-        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
+        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], version=version)
         try:
-            verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], version='v0.1.0')
+            other = CANDIDATE if version != CANDIDATE else 'v0.1.0'
+            verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], version=other)
         except ValueError:
             pass
         else:
-            raise RuntimeError('candidate accepted as a release build')
+            raise RuntimeError('incorrect version accepted')
         provenance = json.loads(z.read('provenance.json'))
         predicate = provenance['predicate']['buildDefinition']
         require(predicate['resolvedDependencies'][0]['digest']['gitCommit'] == head, 'wrong source commit')
         require(
-            z.read('NOTICE.txt') == notice(CANDIDATE) and b'No redistribution approval' in notice(CANDIDATE)
+            z.read('NOTICE.txt') == notice(version) and (b'No redistribution approval' in notice(version)) == (version == CANDIDATE)
             and z.read('LICENSE.txt') == (ROOT / 'LICENSE').read_bytes(),
             'missing notice',
         )
         sbom = json.loads(z.read('sbom.json'))
         require(
             sbom['metadata']['component']['version']
-            == predicate['externalParameters']['candidate']
-            == CANDIDATE
-            and CANDIDATE.encode() in z.read('NOTICE.txt'),
+            == predicate['externalParameters']['candidate' if version == CANDIDATE else 'release']
+            == version
+            and version.encode() in z.read('NOTICE.txt'),
             'inconsistent candidate version',
         )
         docs = {c['name']: c['hashes'][0]['content'] for c in sbom['components'] if c['type'] == 'file'}
@@ -413,27 +425,40 @@ def measurements(archive):
         members = {name: [z.getinfo(name).file_size, sha256(z.read(name)).hexdigest()] for name in z.namelist()}
         result = dict(members=members, packages=len(inputs['packages']), generated=len(inputs['generated']),
                       embedded=len(inputs['embedded']), present=sum(map(bool, inventory['present'].values())),
-                      notices=len(inventory['notices']), modules=len(inputs['modules']))
+                      notices=len(inventory['notices']), modules=len(inputs['modules']),
+                      native=sha256(encoded(inventory['native'])).hexdigest())
     if PLATFORM == 'darwin':
         result['sdk'] = subprocess.check_output(['xcrun', '--show-sdk-version'], text=True).strip()
         result['clang'] = subprocess.check_output(['xcrun', 'clang', '--version'], text=True).splitlines()[0]
     return result
 
 
-def test(root):
+def test(root, tag, keep):
     os.chdir(ROOT)
     os.environ.update(CGO_ENABLED='0', GOWORK='off')
-    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    head = checkout(tag)
+    version = tag or CANDIDATE
+    if keep and (keep.exists() or keep.resolve().is_relative_to(ROOT)):
+        raise ValueError('use a new external destination')
 
     def candidate(label):
         binaries = root / label
         binaries.mkdir(mode=0o700)
-        programs = build(binaries)
-        archive, receipt = package(programs, root / (label + '-out'), head)
+        programs, static = build(binaries)
+        if label == 'original':
+            imports = release_inputs.imports(ROOT, programs, PLATFORM)
+            profile = sha256(encoded(dict(static=static, imports=imports))).hexdigest()
+            libraries = sorted({Path(lib).name for values in imports.values() for lib in values})
+            print('native-inputs', profile, sorted({name for row in static.values() for name in row}), libraries, flush=True)
+            if not tag:
+                trial, _ = package(programs, root / 'version-test', head, static=static, version='v0.0.0')
+                with ZipFile(trial) as z:
+                    verify_records(z, head, PLATFORM, trial.stem.split('-')[-1], version='v0.0.0')
+        archive, receipt = package(programs, root / (label + '-out'), head, static=static, version=version)
         return programs['pluginctl'], archive, receipt
 
     verifier, archive, receipt = candidate('original')
-    _, _, second = candidate('repeat')
+    _, repeated, second = candidate('repeat')
     require(receipt.read_bytes() == second.read_bytes(), 'different archive hashes')
     public = sign([receipt])
     cmd = [verifier, 'verify', '-key', public, archive]
@@ -453,34 +478,29 @@ def test(root):
         pass
     else:
         raise RuntimeError('unreviewed distribution allowed')
-    components = unpack(root, archive, head)
+    components = unpack(root, archive, head, version)
     audit = measurements(archive)
     size = archive.stat().st_size
     with archive.open('ab') as output:
         output.write(b'x')
     require(subprocess.run(cmd, timeout=30, capture_output=True).returncode == 1, 'tampering accepted')
     rehearsal(root / 'rehearsal', verifier)
-    print(
-        'release-dry-run '
-        + json.dumps(
-            dict(
-                name=archive.name,
-                candidate=CANDIDATE,
-                commit=head,
-                bytes=size,
-                components=components,
-                sha256=receipt.read_text().split()[0],
-                binaries=len(PROGRAMS),
-                audit=audit,
-                repeat=True,
-                denied=True,
-                uploaded=0,
-            ),
-            separators=(',', ':'),
-        )
-    )
+    report = dict(name=archive.name, candidate=version, commit=head, bytes=size, components=components,
+                  sha256=receipt.read_text().split()[0], binaries=len(PROGRAMS), audit=audit,
+                  repeat=True, host_tested=True, denied=True, uploaded=0)
+    if keep:
+        keep.mkdir(mode=0o700)
+        require(sha256(repeated.read_bytes()).hexdigest() == report['sha256'], 'changed repeat')
+        shutil.copyfile(repeated, keep / repeated.name)
+        shutil.copyfile(second, keep / second.name)
+        (keep / (PLATFORM + '.json')).write_bytes(encoded(report))
+    print('release-dry-run ' + json.dumps(report, separators=(',', ':')))
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tag')
+    parser.add_argument('--keep', type=Path, help='retain the verified unsigned pair and its host report')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        test(Path(tmp))
+        test(Path(tmp), args.tag, args.keep.absolute() if args.keep else None)

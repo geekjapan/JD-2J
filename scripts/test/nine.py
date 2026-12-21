@@ -11,10 +11,10 @@ import tempfile
 from zipfile import ZipFile
 
 from releases import CANDIDATE, ROOT, approve_test_set, draft, require, sign, verify_records
-from tools.distribution import check_set
+from tools.distribution import build_reports, check_build, check_set
 
 
-def rehearse(source, work):
+def rehearse(source, work, reports, assembly_only):
     os.chdir(ROOT)
     if (source.is_symlink() or source.resolve().is_relative_to(ROOT)
             or subprocess.check_output(['git', 'status', '--porcelain'])):
@@ -39,6 +39,9 @@ def rehearse(source, work):
             digest = file_digest(stream, 'sha256').hexdigest()
         receipt = folder / (name + '.sha256')
         require(receipt.read_bytes() == f'{digest}  {name}\n'.encode(), 'wrong checksum')
+        check_build(reports[target], name, digest, CANDIDATE, head)
+        if not assembly_only:
+            require(reports[target]['host_tested'], 'host test required')
         with ZipFile(archive) as z:
             verify_records(z, head, target, arch)
         receipts.append(receipt)
@@ -49,7 +52,7 @@ def rehearse(source, work):
                    env=dict(os.environ, CGO_ENABLED='0'), check=True, timeout=240)
     public = sign(receipts)
     reviewer, signed = approve_test_set(folder, CANDIDATE, head, public)
-    anchors = dict(verifier=verifier, public=public, reviewer=reviewer)
+    anchors = dict(verifier=verifier, public=public, reviewer=reviewer, reports=reports)
     assets = check_set(folder, signed, CANDIDATE, head, **anchors)
     require(len(assets) == 9, 'incomplete set')
     try:
@@ -73,14 +76,17 @@ def rehearse(source, work):
     (work / 'held').rename(stamp)
     first.write_bytes(second.read_bytes())
     refused()
-    print('offline-set ' + json.dumps(dict(head=head, hashes=hashes, assets=9, verified=3, missing='denied',
+    hosts = sorted(k for k, v in reports.items() if v['host_tested'])
+    print('offline-set ' + json.dumps(dict(head=head, hashes=hashes, assets=9, verified=3, host_tested=hosts, missing='denied',
                                           mixed='denied', publication='denied', uploaded=0), sort_keys=True))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
+    parser.add_argument('--reports', type=Path, required=True)
+    parser.add_argument('--assembly-only', action='store_true', help='allow cross-build records for internal tests only')
     args = parser.parse_args()
     os.environ.update(GOWORK='off', GOPROXY='off', GOTOOLCHAIN='local')
     with tempfile.TemporaryDirectory() as tmp:
-        rehearse(args.source.absolute(), Path(tmp))
+        rehearse(args.source.absolute(), Path(tmp), build_reports(args.reports), args.assembly_only)

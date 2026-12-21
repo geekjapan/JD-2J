@@ -49,25 +49,29 @@ set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://f
 
 ### オフラインの予行
 
-検証した同じコミットの3 OS 分の ZIP とそれぞれの `.sha256` の計6ファイルだけを、リポジトリ外の空のディレクトリに集めます。macOS arm64 の変更のない同じ clone で、依存ファイルと Go モジュールを準備してから次を実行します。macOS の対象版の確認に Xcode の `vtool` を使います。
+同一コミットで、各 OS の担当者が `python3 scripts/test/releases.py --keep "$NEW_HOST_DIR"` を実行します。Linux は `xvfb-run -a` を付けます。出力先は checkout 外の新しいディレクトリです。2回のビルドが一致し、展開、通常起動、合成転送、復旧と拒否の試験を通った場合に、同じハッシュの未署名 ZIP、`.sha256`、OS 名の JSON を残します。CI は保存先を指定せず、集計 `release-dry-run` だけを残します。
+
+3 OS 分の ZIP と各 `.sha256` の計6ファイルだけをリポジトリ外の空のディレクトリに集めます。信頼した試験担当者から別経路で受け取った `darwin.json`、`linux.json`、`windows.json` は専用の別ディレクトリに保管します。macOS arm64 の変更のない同じ clone で、依存ファイルと Go モジュールを準備してから次を実行します。macOS の対象版の確認に Xcode の `vtool` を使います。
 
 ```sh
-python3 scripts/test/nine.py "$SIX_FILES"
+python3 scripts/test/nine.py "$SIX_FILES" --reports "$REPORTS"
 ```
 
-[予行](../scripts/test/nine.py)は入力の複製を検査し、一時的なビルド用試験鍵で3個のチェックサムを署名します。別の試験鍵で9資産の一覧を署名し、独立してビルドした検証ツールで再照合します。欠落、取り違え、内部候補の掲載要求を拒否します。入力は変更しません。両方の鍵を試験が用意します。実運用で必要な独立承認や公開の権限は発生しません。
+[予行](../scripts/test/nine.py)は入力の複製を検査し、各報告の `commit`、`candidate`、`name`、`sha256` を現物と照合します。`repeat` と `host_tested` の両方が真であることを求めます。内部版の組合せだけを調べる場合は `--assembly-only` を付けます。このときも別途2回ビルドして一致した記録が必要で、実機試験をしていない組は `host_tested` を偽にします。通常の予行や正式版の審査では受け付けません。
+
+照合後に一時的なビルド用試験鍵で3個のチェックサムを署名します。別の試験鍵で9資産の一覧を署名し、独立してビルドした検証ツールで再照合します。欠落、取り違え、内部候補の掲載要求を拒否します。入力は変更しません。両方の鍵を試験が用意します。実運用で必要な独立承認や公開の権限は発生しません。
 
 ### 公開前に必要な確認
 
 将来、公開が許可された場合も以下の審査を経る必要があります。
 
-1. 依存関係と ZIP 内の全ファイルを審査し、公開条件を満たす別ビルドに切り替えます。内部検証用の ZIP は公開用の審査で拒否します。ビルド署名者は `ZIP.sha256` に用途を付けて署名し、64バイトの `ZIP.sha256.sig` を作ります。別経路で信頼した検証ツールで `pluginctl verify -key "$BUILD_PUBLIC_HEX" "$ZIP"` を実行してから展開します。
-2. 独立した審査者は、タグ、コミット、ビルド公開鍵、3 OS の ZIP・チェックサム・署名の計9ファイルを照合します。承認記録は `tag`、`head`、`key`、`files` を含み、各ファイル名に `sha256`、`review_commit`、`license`、`license_scope`、`decision` を対応付けます。ライセンスの識別子は `Apache-2.0`、範囲は `original-work` で、[権利者の自作部分](LICENSE_POLICY.md#自作部分のライセンス)に限ります。第三者物の条件は ZIP 内の表示で確認します。[実装](../tools/distribution.py)の `encoded` による JSON の前に、審査専用の64バイトの署名を付けます。
+1. 承認済みの正式タグを指す変更のない checkout を用意し、各 OS で `python3 scripts/test/releases.py --tag "$TAG" --keep "$NEW_HOST_DIR"` を実行します。独立した環境でも同じタグとツールチェーンで再ビルドし、別経路で渡された試験記録と ZIP の全バイトのハッシュを照合します。依存関係と ZIP 内の全ファイルを審査します。内部検証用の ZIP は公開用の審査で拒否します。ビルド署名者は ASCII の `JD-2J archive v1` と LF 1個に、`ZIP.sha256` の全バイトを続けて Ed25519 で署名します。チェックサムは小文字16進の SHA-256、半角空白2個、ZIP のファイル名、LF 1個です。生の64バイトが `ZIP.sha256.sig` です。別経路で信頼した検証ツールで `pluginctl verify -key "$BUILD_PUBLIC_HEX" "$ZIP"` を実行してから展開します。
+2. 独立した審査者は、タグ、コミット、ビルド公開鍵、3 OS の ZIP・チェックサム・署名の計9ファイルを照合します。承認記録は `tag`、`head`、`key`、`files` を含み、各ファイル名に `sha256`、`review_commit`、`license`、`license_scope`、`decision` を対応付けます。ライセンスの識別子は `Apache-2.0`、範囲は `original-work` で、[権利者の自作部分](LICENSE_POLICY.md#自作部分のライセンス)に限ります。第三者物の条件は ZIP 内の表示で確認します。`decision` は承認時のみ `ALLOW` とします。ASCII の `JD-2J review v1` と LF 1個に、[実装](../tools/distribution.py)の `encoded` による末尾 LF 付き UTF-8 JSON を続けて、独立した審査鍵で Ed25519 署名します。承認記録のファイルは生の64バイトの署名とその JSON を連結したものです。
 3. ローカルで審査対象タグを確認し、下記で [GitHub CLI](https://cli.github.com/manual/gh_release_create) の引数案だけを出力します。タグ作成、登録、アップロードは実行しません。実行前には、リモートタグが審査済みコミットを指すこと、専用ディレクトリが不変であることを確認します。実際の掲載は別途承認を受け、非公開の下書きの資産を照合してから行います。
 
 ```sh
 python3 -m tools.distribution "$ASSETS" --draft-plan "$REVIEW" --verifier "$TRUSTED_PLUGINCTL" \
-  --tag "$TAG" --public "$BUILD_PUBLIC_HEX" --reviewer "$REVIEW_PUBLIC_HEX"
+  --tag "$TAG" --public "$BUILD_PUBLIC_HEX" --reviewer "$REVIEW_PUBLIC_HEX" --reports "$REPORTS"
 ```
 
 4. ビルド用と審査用の公開鍵の指紋を、配布先と異なる信頼経路で責任者に照合します。ダウンロードした ZIP 内の検証器や一緒に届いた鍵は信頼の起点にしません。署名付きタグの場合は署名者も確認し、ローカルの `git rev-parse "refs/tags/$TAG^{commit}"` と `git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}"` の指すコミットを照合します。注釈付きタグは参照先のコミットで照合します。差異・欠落・審査後の変更があれば停止します。

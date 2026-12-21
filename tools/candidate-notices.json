@@ -165,5 +165,12 @@
       10,
       11
     ]
+  },
+  "LLVM compiler-rt": {
+    "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-21.1.0/compiler-rt/LICENSE.TXT",
+    "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+    "targets": [
+      "darwin"
+    ]
   }
 }

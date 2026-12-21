@@ -17,6 +17,7 @@ cd JD-2J
 python3 scripts/test/core.py --bench
 python3 scripts/test/check.py
 python3 scripts/test/interface.py
+python3 -m tools.notices --prepare
 python3 scripts/test/releases.py
 ```
 

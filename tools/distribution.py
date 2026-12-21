@@ -70,7 +70,7 @@ def verify_modules():
             subprocess.run(
                 ['go', 'mod', action],
                 cwd=project,
-                env=dict(os.environ, GOWORK='off'),
+                env=release_inputs.build_environment(),
                 check=True,
                 timeout=600,
             )
@@ -78,33 +78,32 @@ def verify_modules():
 
 def build(folder):
     verify_modules()
-    binaries = {}
+    binaries, static = {}, {}
     for key, path in PROGRAMS.items():
         target = folder / (Path(path).name + EXE)
         desktop = key == 'desktop'
-        extra = (
-            [
-                '-tags',
-                DESKTOP_TAGS + (',gtk3' if PLATFORM == 'linux' else ''),
-                '-ldflags',
-                '-s -w' + (' -H windowsgui' if os.name == 'nt' else ''),
-            ]
-            if desktop
-            else []
-        )
-        if key == 'native':
-            extra = ['-ldflags', '-s -w' + (' -H windowsgui' if EXE else '')]
-        env = gui_environment() if desktop or key == 'native' else os.environ.copy()
-        env.update(CGO_ENABLED=cgo(key, PLATFORM), GOWORK='off')
-        subprocess.run(
+        env = release_inputs.build_environment()
+        env['CGO_ENABLED'] = cgo(key, PLATFORM)
+        extra = []
+        if desktop:
+            extra = ['-tags', DESKTOP_TAGS + (',gtk3' if PLATFORM == 'linux' else '')]
+        if desktop or key == 'native':
+            flags = '-s -w' + (' -H windowsgui' if EXE else '')
+            if env['CGO_ENABLED'] == '1':
+                flags += ' -v -linkmode external -extldflags=-Wl,-t'
+                if PLATFORM == 'darwin':
+                    settings = gui_environment()
+                    for name in ('CGO_CFLAGS', 'CGO_LDFLAGS'):
+                        env[name] = settings[name]
+            extra += ['-ldflags', flags]
+        trace = subprocess.check_output(
             [*BASE, *extra, '-o', target, '.' if desktop else './' + path],
-            cwd=ROOT / path if desktop else ROOT,
-            env=env,
-            check=True,
-            timeout=600,
+            cwd=ROOT / path if desktop else ROOT, env=env, stderr=subprocess.STDOUT, timeout=600,
         )
+        if env['CGO_ENABLED'] == '1':
+            static[key] = release_inputs.link_inputs(trace.decode())
         binaries[key] = target
-    return binaries
+    return binaries, static
 
 
 def encoded(obj):
@@ -144,7 +143,7 @@ def source_inventory(target, arch):
     return release_inputs.selected(ROOT, PROJECT, builds, target, arch)
 
 
-def materials(compiler, modules, target, arch, binaries, linked):
+def materials(compiler, modules, target, arch, binaries, linked, native):
     reviewed = candidate_dependencies(compiler, modules, target)
     graph, assets = source_inventory(target, arch)
     pin = json.loads((ROOT / 'tools/candidate-inputs.json').read_bytes())[target]
@@ -160,11 +159,15 @@ def materials(compiler, modules, target, arch, binaries, linked):
     retained = {name: sorted(exe for exe, body in binaries.items() if data in body) for name, data in assets.items()}
     if sha256(encoded(retained)).hexdigest() != pin['retained']:
         raise ValueError('embedded bytes differ from review')
-    files['inventory.json'] = encoded(dict(schema='jd2j/inputs/1', inputs=graph, notices=sources, present=retained))
+    profile = sha256(encoded(native)).hexdigest()
+    if profile not in pin['native'] or not set(pin['runtime_notices']).issubset(sources):
+        raise ValueError('unreviewed native inputs or missing notices: ' + profile)
+    files['inventory.json'] = encoded(dict(schema='jd2j/inputs/1', inputs=graph, notices=sources, present=retained,
+                                           native=native, runtime_notices=pin['runtime_notices']))
     return files, reviewed
 
 
-def records(head, binaries, compiler, modules, target, arch, version, linked):
+def records(head, binaries, compiler, modules, target, arch, version, linked, native):
     if not re.fullmatch(r'go[0-9]+\.[0-9]+\.[0-9]+', compiler) or not modules:
         raise ValueError('unidentified build dependencies')
     if not all(
@@ -172,7 +175,7 @@ def records(head, binaries, compiler, modules, target, arch, version, linked):
         for (name, version), checksum in modules.items()
     ):
         raise ValueError('missing Go checksum')
-    files, reviewed = materials(compiler, modules, target, arch, binaries, linked)
+    files, reviewed = materials(compiler, modules, target, arch, binaries, linked, native)
     files['NOTICE.txt'] = notice(version)
     subjects, components, settings = [], [], {}
     for name, body in sorted(binaries.items()):
@@ -229,7 +232,7 @@ def records(head, binaries, compiler, modules, target, arch, version, linked):
     return files
 
 
-def inspect_binaries(binaries, head, target, *, version=CANDIDATE):
+def inspect_binaries(binaries, head, target, *, static, version=CANDIDATE):
     files = {}
     suffix = '.exe' if target == 'windows' else ''
     toolchains = set()
@@ -286,7 +289,8 @@ def inspect_binaries(binaries, head, target, *, version=CANDIDATE):
     if len(toolchains) != 1 or not modules:
         raise ValueError('unexpected toolchain mix')
     compiler, arch = toolchains.pop()
-    files.update(records(head, files, compiler, modules, target, arch, version, linked))
+    native = dict(static=static, imports=release_inputs.imports(ROOT, binaries, target))
+    files.update(records(head, files, compiler, modules, target, arch, version, linked, native))
     return files, arch
 
 
@@ -305,7 +309,11 @@ def verify_records(archive, head, target, arch, *, version=CANDIDATE):
             exe = Path(tmp) / (Path(path).name + suffix)
             exe.write_bytes(archive.read(exe.name))
             binaries[key] = exe
-        files, actual = inspect_binaries(binaries, head, target, version=version)
+        try:
+            static = json.loads(archive.read('inventory.json'))['native']['static']
+        except (KeyError, TypeError) as error:
+            raise ValueError('missing native inventory') from error
+        files, actual = inspect_binaries(binaries, head, target, static=static, version=version)
         if arch != actual or any(archive.read(name) != files[name] for name in RECORDS):
             raise ValueError('inconsistent build records')
         # Re-encode to reject hidden data, alternate local headers, unsafe modes and trailing bytes.
@@ -328,12 +336,14 @@ def write_zip(archive, files, *, mode='x'):
             z.writestr(entry, content)
 
 
-def package(binaries, output, head):
+def package(binaries, output, head, *, static, version=CANDIDATE):
+    if version != CANDIDATE and not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise ValueError('invalid release tag')
     if ROOT in output.resolve().parents or output.resolve() == ROOT or not re.fullmatch('[a-f0-9]{40}', head):
         raise ValueError('invalid destination or build revision')
     if output.exists():
         raise FileExistsError('use a new output directory')
-    files, arch = inspect_binaries(binaries, head, PLATFORM)
+    files, arch = inspect_binaries(binaries, head, PLATFORM, static=static, version=version)
     filename = f'jd2j-{PLATFORM}-{arch}.zip'
     output.mkdir(mode=0o700)
     archive = output / filename
@@ -343,7 +353,44 @@ def package(binaries, output, head):
     return archive, receipt
 
 
-def check_set(directory, signed, tag, head, *, verifier, public, reviewer):
+def checkout(tag=None):
+    if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT):
+        raise ValueError('build from a clean checkout')
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    if tag is not None:
+        if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+            raise ValueError('invalid release tag')
+        revision = subprocess.check_output(
+            ['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], cwd=ROOT, text=True
+        ).strip()
+        if head != revision:
+            raise ValueError('review the exact tag checkout')
+    return head
+
+
+def build_reports(directory):
+    """Obtain the independent rebuild records separately from the signed files."""
+    names = {osname + '.json' for osname in ('darwin', 'linux', 'windows')}
+    if directory.is_symlink() or {f.name for f in directory.iterdir()} != names:
+        raise ValueError('expected three trusted build reports')
+    reports = {}
+    for name in names:
+        source = directory / name
+        if source.is_symlink() or not source.is_file() or source.stat().st_size > 65536:
+            raise ValueError('invalid build report')
+        reports[source.stem] = json.loads(source.read_bytes())
+    return reports
+
+
+def check_build(record, name, digest, tag, head):
+    if (record.get('name') != name or record.get('sha256') != digest
+            or record.get('commit') != head or record.get('candidate') != tag
+            or record.get('repeat') is not True or type(record.get('host_tested')) is not bool
+            or tag != CANDIDATE and not record['host_tested']):
+        raise ValueError('archive differs from independent build or lacks host verification')
+
+
+def check_set(directory, signed, tag, head, *, verifier, public, reviewer, reports):
     """Check all nine files offline, with explicit approval scoped to this candidate or release."""
     if tag != CANDIDATE and not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
         raise ValueError('invalid release tag')
@@ -371,6 +418,8 @@ def check_set(directory, signed, tag, head, *, verifier, public, reviewer):
     if any(row['license'] != 'Apache-2.0' or row.get('license_scope') != 'original-work' for row in approvals.values()):
         raise ValueError('unsupported distribution license')
     assets = []
+    if set(reports) != {'darwin', 'linux', 'windows'}:
+        raise ValueError('missing build report')
     for target in ('darwin', 'linux', 'windows'):
         names = list(directory.glob(f'jd2j-{target}-*.zip'))
         if len(names) != 1 or not re.fullmatch(r'jd2j-[a-z]+-(amd64|arm64)\.zip', names[0].name):
@@ -380,6 +429,7 @@ def check_set(directory, signed, tag, head, *, verifier, public, reviewer):
         signature = receipt.with_name(receipt.name + '.sig')
         with archive.open('rb') as stream:
             digest = file_digest(stream, 'sha256').hexdigest()
+        check_build(reports[target], archive.name, digest, tag, head)
         if (
             receipt.read_bytes() != (digest + '  ' + archive.name + '\n').encode()
             or signature.stat().st_size != 64
@@ -394,11 +444,11 @@ def check_set(directory, signed, tag, head, *, verifier, public, reviewer):
     return assets
 
 
-def draft(directory, signed, tag, head, *, verifier, public, reviewer):
+def draft(directory, signed, tag, head, *, verifier, public, reviewer, reports):
     """Return a proposed draft command after exact asset review. Never execute it."""
     if tag == CANDIDATE:
         raise ValueError('internal build')
-    assets = check_set(directory, signed, tag, head, verifier=verifier, public=public, reviewer=reviewer)
+    assets = check_set(directory, signed, tag, head, verifier=verifier, public=public, reviewer=reviewer, reports=reports)
     return [
         'gh',
         'release',
@@ -421,21 +471,15 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--draft-plan', metavar='SIGNED_REVIEW', type=Path)
     parser.add_argument('--verifier', type=Path)
+    parser.add_argument('--reports', type=Path)
     parser.add_argument('--tag')
     parser.add_argument('--public')
     parser.add_argument('--reviewer')
     args = parser.parse_args()
+    head = checkout(args.tag)
     if args.draft_plan:
-        if not all((args.verifier, args.public, args.reviewer, args.tag)) or not re.fullmatch(
-            r'v[0-9]+\.[0-9]+\.[0-9]+', args.tag
-        ):
-            parser.error('supply verifier, independent public keys and a reviewed tag')
-        head = subprocess.check_output(
-            ['git', 'rev-parse', '--verify', f'refs/tags/{args.tag}^{{commit}}'], cwd=ROOT, text=True
-        ).strip()
-        if (subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT)
-                or subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip() != head):
-            raise ValueError('review the exact clean tag checkout')
+        if not all((args.verifier, args.public, args.reviewer, args.tag, args.reports)):
+            parser.error('supply verifier, independent public keys, rebuild reports and a reviewed tag')
         cmd = draft(
             args.output,
             args.draft_plan.read_bytes(),
@@ -444,14 +488,15 @@ def main():
             verifier=args.verifier.resolve(strict=True),
             public=args.public,
             reviewer=args.reviewer,
+            reports=build_reports(args.reports),
         )
         print(json.dumps(cmd))
         return
-    if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT):
-        raise ValueError('build from a clean checkout')
-    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    if any((args.verifier, args.public, args.reviewer, args.reports)):
+        parser.error('review arguments require --draft-plan')
     with tempfile.TemporaryDirectory() as tmp:
-        archive, _ = package(build(Path(tmp)), args.output, head)
+        programs, static = build(Path(tmp))
+        archive, _ = package(programs, args.output, head, static=static, version=args.tag or CANDIDATE)
         print(archive.name, 'local only, unsigned, distribution blocked')
 
 

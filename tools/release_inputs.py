@@ -30,7 +30,7 @@ def selected(root, project, builds, target, arch):
     packages_by_program, inputs, generated, embedded, modules = {}, {}, {}, {}, {}
     origins, assets = {}, {}
     for program, (directory, args, cgo) in builds.items():
-        env = dict(os.environ, GOWORK='off', GOOS=target, GOARCH=arch, CGO_ENABLED=cgo, GOPROXY='off')
+        env = dict(build_environment(), GOOS=target, GOARCH=arch, CGO_ENABLED=cgo, GOPROXY='off')
         names = []
         for row in packages(directory, args, env):
             pkg, folder = row['ImportPath'], Path(row['Dir'])
@@ -70,3 +70,42 @@ def selected(root, project, builds, target, arch):
                      sha256=sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()) for k, v in inputs.items()}
     return dict(os=target, arch=arch, packages=files, programs=packages_by_program, modules=modules,
                 generated=generated, embedded=embedded), assets
+
+
+def build_environment():
+    # Keep package search and linker options out of the ambient Go and C tool configuration.
+    options = {'CC', 'CXX', 'LD', 'AR', 'GOFLAGS', 'GOEXPERIMENT', 'GOFIPS140', 'GCC_EXEC_PREFIX',
+               'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH',
+               'OBJC_INCLUDE_PATH', 'LIBRARY_PATH', 'COMPILER_PATH', 'MACOSX_DEPLOYMENT_TARGET'}
+    for name, value in os.environ.items():
+        if value and (name in options or name.startswith(('PKG_CONFIG', 'CGO_')) and name != 'CGO_ENABLED'):
+            raise ValueError('unreviewed build setting ' + name)
+    return dict(os.environ, GOENV='off', GOWORK='off', GOTOOLCHAIN='local', LC_ALL='C')
+
+
+def link_inputs(trace):
+    """Record static inputs read by the system linker, outside Go's generated object directory."""
+    objects = {}
+    for line in trace.splitlines():
+        path = line.strip().replace('\\', '/')
+        if not re.match(r'^(?:[A-Za-z]:)?/', path):
+            continue
+        if re.search(r'/go-link-\d+/(?:go\.o|\d+\.o|export_file\.def)$', path):
+            continue
+        if re.search(r'(?:\.tbd|\.so(?:\.\d+)*)$', path):
+            continue
+        source = Path(re.sub(r'(?<=\.a)\([^()]+\)$', '', path))
+        if not re.fullmatch(r'[\w.+-]+\.(a|o)', source.name) or not source.is_file():
+            raise ValueError('unknown linker input')
+        objects[source] = source.name
+    result = {name: sha256(path.read_bytes()).hexdigest() for path, name in objects.items()}
+    if not result or len(result) != len(objects):
+        raise ValueError('missing or ambiguous linker input')
+    return result
+
+
+def imports(root, binaries, target):
+    return json.loads(subprocess.check_output(
+        ['go', 'run', '-trimpath', '-mod=readonly', './tools/imports', target, *binaries.values()],
+        cwd=root, env=dict(build_environment(), CGO_ENABLED='0', GOPROXY='off'), timeout=120,
+    ))
