@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"strconv"
 )
 
 // Registry rows share the queue's private directory and synchronous SQLite commits.
@@ -16,12 +17,6 @@ type Installed struct {
 }
 
 func (e *Engine) Installed(ctx context.Context, slot string) (Installed, error) {
-	if _, err := e.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS installed(
-		slot TEXT PRIMARY KEY, sequence INTEGER NOT NULL CHECK(sequence>0),
-		highest INTEGER NOT NULL CHECK(highest>0), previous TEXT NOT NULL,
-		signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1048704))`); err != nil {
-		return Installed{}, ErrDisk
-	}
 	return installed(ctx, e.db, slot)
 }
 
@@ -42,8 +37,55 @@ func installed(ctx context.Context, db registryReader, slot string) (Installed, 
 	return i, nil
 }
 
+// Admission describes only the candidate for this transaction, not the current package.
+type Admission struct {
+	Revision       int
+	Signer, Retire string
+}
+
+func withheld(ctx context.Context, db registryReader, slot string, a Admission) error {
+	if a.Revision < 1 || a.Signer == "" || a.Signer == a.Retire {
+		return ErrState
+	}
+	var blocked bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM withheld WHERE slot=? AND item IN (?,?))`,
+		slot, "r:"+strconv.Itoa(a.Revision), "k:"+a.Signer).Scan(&blocked); err != nil {
+		return ErrDisk
+	}
+	if blocked {
+		return ErrState
+	}
+	return nil
+}
+
+// CheckAdmission avoids running the probe for a previously rejected candidate.
+func (e *Engine) CheckAdmission(ctx context.Context, slot string, a Admission) error {
+	return withheld(ctx, e.db, slot, a)
+}
+
+// WithholdRevision only records a decision against the version of the registry that was inspected.
+func (e *Engine) WithholdRevision(ctx context.Context, slot string, prior int64, revision int) error {
+	if prior < 1 || revision < 1 {
+		return ErrState
+	}
+	result, err := e.db.ExecContext(ctx, `INSERT INTO withheld(slot,item)
+		SELECT slot,? FROM installed WHERE slot=? AND sequence=?
+		ON CONFLICT(slot,item) DO UPDATE SET item=excluded.item`, "r:"+strconv.Itoa(revision), slot, prior)
+	if err != nil {
+		return ErrDisk
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return ErrDisk
+	}
+	if n != 1 {
+		return ErrState
+	}
+	return nil
+}
+
 // Activate never overwrites a newer decision made while the candidate was being checked.
-func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next Installed, authorize func() error) error {
+func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next Installed, admission Admission, authorize func() error) error {
 	if next.Sequence <= prior || prior < 0 || authorize == nil {
 		return ErrState
 	}
@@ -67,6 +109,14 @@ func (e *Engine) Activate(ctx context.Context, slot string, prior int64, next In
 	}()
 	if err := authorize(); err != nil {
 		return err
+	}
+	if err := withheld(ctx, tx, slot, admission); err != nil {
+		return err
+	}
+	if admission.Retire != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO withheld(slot,item) VALUES(?,?)`, slot, "k:"+admission.Retire); err != nil {
+			return ErrDisk
+		}
 	}
 	var result sql.Result
 	if prior == 0 {

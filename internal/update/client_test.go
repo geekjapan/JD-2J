@@ -94,7 +94,7 @@ func TestRegistryFetch(t *testing.T) {
 		return db
 	}
 	sender, db := open(), open()
-	if err := p.Install(ctx, sender, signed); err != nil {
+	if err := p.Install(ctx, sender, signed, ReleaseTrust{SHA256: api.Sum(signed)}); err != nil {
 		t.Fatal(err)
 	}
 	site := filepath.Join(t.TempDir(), "registry")
@@ -132,7 +132,7 @@ func TestRegistryFetch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Install(ctx, db, raw); err != nil {
+	if err := p.Install(ctx, db, raw, ReleaseTrust{SHA256: api.Sum(signed)}); err != nil {
 		t.Fatal(err)
 	}
 	for n := int32(1); n <= 3; n++ {
@@ -172,7 +172,7 @@ func TestRegistryFetch(t *testing.T) {
 			t.Error("accepted trust change", field)
 		}
 	}
-	if err := p.Install(ctx, db, raw); !errors.Is(err, api.Conflict) {
+	if err := p.Install(ctx, db, raw, ReleaseTrust{SHA256: api.Sum(signed)}); !errors.Is(err, api.Conflict) {
 		t.Fatal("accepted replay", err)
 	}
 }

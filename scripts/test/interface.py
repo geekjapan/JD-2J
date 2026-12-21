@@ -104,9 +104,10 @@ class Pipe:
 
 
 @contextmanager
-def channel(args, folder, env):
+def channel(args, folder, env, *, stderr=None):
     proc = subprocess.Popen(
         args,
+        stderr=stderr,
         cwd=folder,
         env=env,
         stdin=subprocess.PIPE,

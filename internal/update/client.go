@@ -1,7 +1,9 @@
 package update
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"io"
 	"net/http"
 	"os"
@@ -76,8 +78,33 @@ func (policy Policy) active(state download.Installed) (Draft, api.Plugin, error)
 	return d, p, nil
 }
 
+// ReleaseTrust comes from the operator, separately from the package and its registry.
+type ReleaseTrust struct {
+	SHA256      string
+	PreviousKey ed25519.PublicKey
+}
+
+// RejectRevision records an explicit local decision. Failed downloads or probes cannot revoke a version.
+func (policy Policy) RejectRevision(ctx context.Context, db *download.Engine, revision int) error {
+	if !policy.Valid() || revision < 1 || revision > 999999999 {
+		return api.Invalid
+	}
+	old, err := db.Installed(ctx, policy.Slot())
+	if err != nil {
+		return err
+	}
+	current, _, err := policy.active(old)
+	if err != nil || current.Revision == revision {
+		return api.Denied
+	}
+	return db.WithholdRevision(ctx, policy.Slot(), old.Sequence, revision)
+}
+
 // Install checks the exact runtime and a known answer before one atomic compare-and-swap.
-func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byte) error {
+func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byte, trust ReleaseTrust) error {
+	if trust.SHA256 != "" && trust.SHA256 != api.Sum(raw) {
+		return api.Denied
+	}
 	d, p, err := policy.open(raw)
 	if err != nil {
 		return err
@@ -96,12 +123,21 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 		return api.Conflict
 	}
 	next := download.Installed{Sequence: d.Sequence, Highest: max(old.Highest, d.Revision, d.RollbackOf), Signed: raw}
+	admission := download.Admission{Revision: d.Revision, Signer: api.Sum(policy.Key)}
 	if old.Sequence == 0 {
-		if d.RollbackOf != 0 {
+		if d.RollbackOf != 0 || trust.SHA256 == "" || trust.PreviousKey != nil {
 			return api.Denied
 		}
 	} else {
-		current, _, err := policy.active(old)
+		prior := policy
+		if trust.PreviousKey != nil {
+			if trust.SHA256 == "" || bytes.Equal(trust.PreviousKey, policy.Key) {
+				return api.Denied
+			}
+			prior.Key = trust.PreviousKey
+			admission.Retire = api.Sum(prior.Key)
+		}
+		current, _, err := prior.active(old)
 		if err != nil {
 			return err
 		}
@@ -118,10 +154,13 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 			next.Previous = current.Digest
 		}
 	}
+	if err := db.CheckAdmission(ctx, policy.Slot(), admission); err != nil {
+		return err
+	}
 	if output, err := Invoke(ctx, p, d.Input); err != nil || output != d.Expected {
 		return api.Denied
 	}
-	return db.Activate(ctx, policy.Slot(), old.Sequence, next, func() error {
+	return db.Activate(ctx, policy.Slot(), old.Sequence, next, admission, func() error {
 		if !d.current(time.Now().Unix()) {
 			return api.Expired
 		}

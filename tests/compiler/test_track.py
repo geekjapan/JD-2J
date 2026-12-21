@@ -1,6 +1,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -64,7 +65,7 @@ def snapshot(root, revision, source):
     return Snapshot(source, copy, pin)
 
 
-def approved(root, tree, version, owner=MAPPER, parent_version=None):
+def approved(root, tree, version, owner=MAPPER, parent_version=None, origin=ORIGIN):
     # Only this self-authored fixture is executed. The production collector never runs Java from a snapshot.
     classes = root / f'oracle-{version}-{owner}'
     source = fixture(classes, version, parent_version)
@@ -81,7 +82,7 @@ def approved(root, tree, version, owner=MAPPER, parent_version=None):
         timeout=30,
         check=True,
     )
-    urls = [ORIGIN + '/old/a', ORIGIN + '/old/%E3%81%82/old/b']
+    urls = [origin + '/old/a', origin + '/old/%E3%81%82/old/b']
     java = (
         subprocess.check_output(['java', '-cp', classes, 'Oracle', *urls], timeout=15).decode().splitlines()
     )
@@ -89,8 +90,8 @@ def approved(root, tree, version, owner=MAPPER, parent_version=None):
     return Recipe(
         tree,
         'fixture-mapper',
-        ORIGIN,
-        r'https://files\.example/old/.*',
+        origin,
+        re.escape(origin) + '/old/.*',
         'LicenseRef-Project',
         'JD-2J contributors',
         'Self-authored CI fixture <local> & test\u2028use only. No third-party redistribution grant.',
@@ -111,6 +112,11 @@ class Tracking(unittest.TestCase):
         cls.recipe = approved(root, cls.new.pin['sha256'], 2)
         cls.builder = Crawlers(root, {MAPPER: cls.recipe})
 
+    def test_unmeasured_attempt(self):
+        report = synchronize(self.old, self.new, self.store, lambda *_: dict(status='unmeasured'))
+        self.assertEqual(report['outcomes'], {'unmeasured': 4})
+        self.assertGreater(report['rebuild_ns']['unmeasured'], 0)
+
     def test_affected_and_held(self):
         report = synchronize(self.old, self.new, self.store, self.builder)
         self.assertEqual(report['added'], ['jd.plugins.decrypter.New'])
@@ -130,7 +136,10 @@ class Tracking(unittest.TestCase):
                 'jd.plugins.hoster.Pending',
             },
         )
-        self.assertGreater(report['elapsed_ns'], 0)
+        self.assertEqual(report['outcomes'], {'tested': 1, 'manual_review': 3})
+        self.assertEqual(report['rebuild_ns'].keys(), report['outcomes'].keys())
+        self.assertGreater(min(report['rebuild_ns'].values()), 0)
+        self.assertLessEqual(sum(report['rebuild_ns'].values()), report['elapsed_ns'])
         for owner, result in report['results'].items():
             if owner == MAPPER:
                 self.assertEqual(result['status'], 'tested')

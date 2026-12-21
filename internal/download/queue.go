@@ -76,7 +76,15 @@ CREATE TABLE IF NOT EXISTS operations(
  principal TEXT NOT NULL, ticket TEXT NOT NULL, id TEXT NOT NULL UNIQUE, intent BLOB NOT NULL,
  state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(principal,ticket)
 );
-PRAGMA user_version=2;`
+CREATE TABLE IF NOT EXISTS installed(
+ slot TEXT PRIMARY KEY, sequence INTEGER NOT NULL CHECK(sequence>0),
+ highest INTEGER NOT NULL CHECK(highest>0), previous TEXT NOT NULL,
+ signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1048704));
+CREATE TABLE IF NOT EXISTS withheld(
+ slot TEXT NOT NULL, item TEXT NOT NULL,
+ PRIMARY KEY(slot,item)
+);
+PRAGMA user_version=3;`
 
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
@@ -155,10 +163,10 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if db.QueryRow("PRAGMA user_version").Scan(&v) != nil {
 		return nil, ErrDisk
 	}
-	if v < 0 || v > 2 {
+	if v < 0 || v > 3 {
 		return nil, ErrState
 	}
-	if v < 2 {
+	if v < 3 {
 		if _, err = db.Exec("BEGIN IMMEDIATE;" + schema + "COMMIT;"); err != nil {
 			return nil, ErrDisk
 		}
