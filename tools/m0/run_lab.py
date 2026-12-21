@@ -138,7 +138,7 @@ def launch(
                 or not re.fullmatch(r'[0-9a-f]{64}',expected)):
             raise ValueError('invalid review')
         command.extend(['--mount',f'type=bind,src={path},dst=/study.json,readonly','-e','REVIEW='+expected])
-        policy = expected in (accepted['resume-policy'], accepted['chunk-policy'])
+        policy = expected in (accepted['resume-policy'], accepted['chunk-policy'], accepted['inherited-capture'])
         if policy:
             command.extend(['-e', 'JD2J_POLICY_RECEIPT=1'])
         if policy_mask is not None:

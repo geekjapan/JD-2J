@@ -254,7 +254,7 @@ class Progress(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             args = [sys.executable, '-B', '-m', 'compiler.progress', *([tmp] * 8), str(Path(tmp) / 'out')]
             for flag in ('--identifiers', '--extended-identifiers', '--crawler-status', '--end-anchors',
-                         '--resume-policy', '--chunk-policy'):
+                         '--resume-policy', '--chunk-policy', '--inherited-capture'):
                 count = 2 if flag == '--extended-identifiers' else 1
                 with self.subTest(flag=flag):
                     result = subprocess.run(

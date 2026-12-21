@@ -75,6 +75,41 @@ def sample():
 
 
 class Cohort(unittest.TestCase):
+    def test_inherited_scope(self):
+        plan, rows, rights = sample()
+        item = plan['entries'][7]
+        owner = item['owner']
+        parent = plan['entries'][8]
+        declaration = dict(owner=parent['owner'], sha256=parent['sha256'], entry='label',
+                           signature='(jd.http.Browser)java.lang.String', position='4:5')
+        cases = [dict(url='https://fixture.invalid/page', args=[], page=dict(code=200, body=body))
+                 for body in ('number=1', 'number=2', 'Number=3', 'empty', 'number=')]
+        item.update(entry=feature.CAPTURE, declaration=declaration, patterns=[['number=([0-9])', 34]], cases=cases)
+        plan['entries'] = [item]
+        row = rows[owner]
+        row.update(parents=[parent['owner']], unresolved=[])
+        approved = cohort.check_scope(plan, rows, rights, cohort.INHERITED)
+        self.assertEqual(approved[owner]['sha256'], parent['sha256'])
+        self.assertEqual(approved[owner]['file'], 'src/' + parent['owner'].replace('.', '/') + '.java')
+        for target, field, value in (
+            (row, 'parents', [owner, parent['owner']]), (row, 'unresolved', ['unknown']),
+            (declaration, 'signature', '()java.lang.String'), (declaration, 'position', '0:3'),
+            (declaration, 'sha256', item['sha256']), (item, 'sha256', parent['sha256']),
+            (item, 'patterns', [['number=([0-9])', 0]]), (cases[0]['page'], 'code', 404),
+        ):
+            with patch.dict(target, {field: value}), self.assertRaises(Rejected):
+                cohort.check_scope(plan, rows, rights, cohort.INHERITED)
+        for name in (owner, parent['owner']):
+            with patch.dict(rights['src/' + name.replace('.', '/') + '.java'], markers=[]), self.assertRaisesRegex(
+                Rejected, 'license_restriction'
+            ):
+                cohort.check_scope(plan, rows, rights, cohort.INHERITED)
+        receipt = features.receipt(item, cases[0], {})
+        with patch.dict(declaration, entry='other'):
+            self.assertNotEqual(receipt, features.receipt(item, cases[0], {}))
+        with self.assertRaises(Rejected):
+            cohort.check_scope(plan, rows, rights, 'L1')
+
     def test_scope(self):
         self.assertEqual(len(cohort.check_scope(*sample(), 'L1')), 10)
         for edit in (

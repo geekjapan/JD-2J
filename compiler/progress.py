@@ -27,6 +27,7 @@ def combine(records, groups, entry_map):
     for latest in (
         ('L2',), (cohort.IDENTIFIERS,), cohort.EXTENDED_IDENTIFIERS,
         (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,), (cohort.RESUME_POLICY,), (cohort.CHUNK_POLICY,),
+        (cohort.INHERITED,),
     ):
         required.update(latest)
         if groups.keys() == required:
@@ -138,17 +139,25 @@ def combine(records, groups, entry_map):
             java_required='unmeasured',
             redistribution='HOLD',
         )
+        if owner in selected and 'declaration' in selected[owner]:
+            details[owner]['declaration'] = selected[owner]['declaration']
     total = Counter()
     for group in counts.values():
         total.update(group)
     summary = dict(levels=counts, total=total, full_class_verified=0, redistribution=0)
+    if cohort.INHERITED in groups:
+        inherited = [r for r in details.values() if 'declaration' in r]
+        summary['inherited'] = dict(
+            receivers=len(inherited), cases=sum(r['inputs'] for r in inherited),
+            declarations=len({tuple(sorted(r['declaration'].items())) for r in inherited}),
+        )
     return summary, details, dashboard.render(records, list(selected.values()), outcomes)
 
 
 def run(
     cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
     identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None, resume_policy=None,
-    chunk_policy=None,
+    chunk_policy=None, inherited_capture=None,
 ):
     plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
     if extended_identifiers is not None:
@@ -171,6 +180,10 @@ def run(
         if resume_policy is None:
             raise Rejected('incomplete_comparison')
         plans[cohort.CHUNK_POLICY] = chunk_policy
+    if inherited_capture is not None:
+        if chunk_policy is None:
+            raise Rejected('incomplete_comparison')
+        plans[cohort.INHERITED] = inherited_capture
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -213,7 +226,7 @@ def run(
     reviews = {'entries': mapped['review']}
     for key, (digest, plan), path, expected in runs:
         coverage.private_input(cache, path, tree=True)
-        if key in cohort.POLICIES:
+        if key in cohort.DEFERRED:
             report = cohort.policy_report(path, receipts[key])
         else:
             report = batch.read(path / 'results.json')
@@ -276,6 +289,8 @@ if __name__ == '__main__':
                         help='add offline resume decisions by synthetic category after --end-anchors')
     parser.add_argument('--chunk-policy', type=Path, action=StudyPath,
                         help='add signed chunk values by synthetic category after --resume-policy')
+    parser.add_argument('--inherited-capture', type=Path, action=StudyPath,
+                        help='compare a reviewed parent method on each approved child after --chunk-policy')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:
