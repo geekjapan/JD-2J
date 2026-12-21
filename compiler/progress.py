@@ -23,17 +23,14 @@ def repeat_baseline(cache, inventory, ledger, comparison, fresh):
 def combine(records, groups, entry_map):
     counts = {level: Counter() for level in {r['level'] for r in records.values()}}
     selected, outcomes = {}, {}
-    base = {'L1', 'L2'}
-    with_identifiers = base | {cohort.IDENTIFIERS}
-    extended = with_identifiers.union(cohort.EXTENDED_IDENTIFIERS)
-    if groups.keys() == base:
-        latest = ('L2',)
-    elif groups.keys() == with_identifiers:
-        latest = (cohort.IDENTIFIERS,)
-    elif groups.keys() == extended:
-        latest = cohort.EXTENDED_IDENTIFIERS
-    elif groups.keys() == extended | {cohort.CRAWLER_STATUS}:
-        latest = (cohort.CRAWLER_STATUS,)
+    required = {'L1'}
+    for latest in (
+        ('L2',), (cohort.IDENTIFIERS,), cohort.EXTENDED_IDENTIFIERS,
+        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,),
+    ):
+        required.update(latest)
+        if groups.keys() == required:
+            break
     else:
         raise Rejected('incomplete_comparison')
     added = {owner for key in latest for owner in groups[key][1]['results']}
@@ -49,7 +46,7 @@ def combine(records, groups, entry_map):
             row = records.get(owner)
             if (
                 not row
-                or not cohort.assigned(key, row, item['entry'])
+                or not cohort.assigned(key, row, item)
                 or row['scope']
                 or owner in selected
                 or row['rights']['decision'] != 'needs-method-review'
@@ -150,7 +147,7 @@ def combine(records, groups, entry_map):
 
 def run(
     cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
-    identifiers=None, extended_identifiers=None, crawler_status=None,
+    identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None,
 ):
     plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
     if extended_identifiers is not None:
@@ -161,6 +158,10 @@ def run(
         if extended_identifiers is None:
             raise Rejected('incomplete_comparison')
         plans[cohort.CRAWLER_STATUS] = crawler_status
+    if end_anchors is not None:
+        if crawler_status is None:
+            raise Rejected('incomplete_comparison')
+        plans[cohort.END_ANCHORS] = end_anchors
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -244,6 +245,8 @@ if __name__ == '__main__':
                         help='add the reviewed L3 and L4 getFID studies after --identifiers')
     parser.add_argument('--crawler-status', type=Path,
                         help='add the reviewed Crawler isOffline study after --extended-identifiers')
+    parser.add_argument('--end-anchors', type=Path,
+                        help='add the reviewed end-anchored getFID study after --crawler-status')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:

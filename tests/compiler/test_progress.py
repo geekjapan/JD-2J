@@ -118,7 +118,7 @@ class Progress(unittest.TestCase):
     def add_identifiers(self, rank, level):
         owner = f'owner{rank}'
         plan, report = self.studies['L2']
-        item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='getFID')
+        item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='getFID', patterns=[])
         self.records[owner] = dict(
             self.records['owner2'], source=dict(sha256=owner), level=level, priority=level, rank=rank
         )
@@ -177,6 +177,8 @@ class Progress(unittest.TestCase):
                 progress.run(*([None] * 9), identifiers=previous, extended_identifiers=extra)
         with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
             progress.run(*([None] * 9), identifiers='L2', crawler_status='status')
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.run(*([None] * 9), identifiers='L2', extended_identifiers=['L3', 'L4'], end_anchors='anchor')
 
     def test_repeated_owner_stops_before_replay(self):
         def review(cache, path, key):
@@ -198,7 +200,7 @@ class Progress(unittest.TestCase):
                 progress.run(*([root] * 9), identifiers=root, extended_identifiers=[root, root], crawler_status=root)
             replay.assert_not_called()
 
-    def test_crawler_status_is_separate_from_l1_history(self):
+    def add_status_study(self):
         self.add_identifiers(4, 'L2')
         self.add_identifiers(5, 'L3')
         self.add_identifiers(6, 'L4')
@@ -209,6 +211,41 @@ class Progress(unittest.TestCase):
         plan, report = self.studies['L1']
         item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='isOffline')
         self.studies['crawler-status'] = dict(entries=[item]), dict(report, results={owner: report['results']['owner1']})
+        return owner, item
+
+    def test_end_anchor_progress(self):
+        self.add_status_study()
+        owner = 'owner8'
+        self.records[owner] = dict(self.records['owner5'], source=dict(sha256=owner), rank=8)
+        item = dict(
+            owner=owner, entry='getFID', sha256=owner, patterns=[['/u/([0-9]+)$', 34]],
+            cases=['/u/1', '/u/23', '/u/1x', '/other'],
+        )
+        java = [
+            dict(requests=[], scalar=dict(kind='text' if value else 'null', value=value))
+            for value in ('1', '23', '', '')
+        ]
+        trials = [dict(status='equal', result=event) for event in java]
+        plan = dict(entries=[item])
+        results = {owner: dict(conversion='generated', java=java, variants=dict(dsl=trials, wasm=trials))}
+        self.studies['end-anchors'] = plan, dict(results=results, summary=cohort.finalize(plan, results))
+        summary, details, _ = progress.combine(self.records, self.studies, self.prior)
+        self.assertEqual((summary['total']['before'], summary['total']['verified']), (7, 8))
+        self.assertTrue(details['owner7']['before'])
+        self.assertFalse(details[owner]['before'])
+        self.assertEqual(details[owner]['methods'], ['getFID'])
+        with patch.dict(item, patterns=[]), self.assertRaisesRegex(Rejected, 'invalid_assignment'):
+            progress.combine(self.records, self.studies, self.prior)
+        with patch.dict(java[0], scalar=dict(kind='null', value='')), self.assertRaisesRegex(
+            Rejected, 'invalid_anchor_cases'
+        ):
+            progress.combine(self.records, self.studies, self.prior)
+        del self.studies['crawler-status']
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.combine(self.records, self.studies, self.prior)
+
+    def test_crawler_status_is_separate_from_l1_history(self):
+        owner, item = self.add_status_study()
         summary, details, _ = progress.combine(self.records, self.studies, self.prior)
         self.assertEqual((summary['total']['before'], summary['total']['verified']), (6, 7))
         self.assertTrue(details['owner6']['before'])

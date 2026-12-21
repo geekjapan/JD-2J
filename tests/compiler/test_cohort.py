@@ -145,6 +145,66 @@ class Cohort(unittest.TestCase):
         with self.assertRaises(Rejected):
             cohort.check_scope(plan, records, rights, 'L5')
 
+    def test_end_anchor_scope(self):
+        plan, records, rights = sample()
+        item = plan['entries'][0]
+        owner = item['owner']
+        cases = [
+            dict(url='https://fixture.invalid/' + path, args=[], page=None)
+            for path in ('u/1', 'u/23', 'u/1/extra', 'other')
+        ]
+        item.update(entry='getFID', patterns=[['/u/([0-9]+)$', 34]], cases=cases)
+
+        def check(key='end-anchors', **changes):
+            return cohort.check_scope(dict(plan, entries=[dict(item, **changes)]), records, rights, key)
+
+        for level in ('L2', 'L3', 'L4'):
+            records[owner]['level'] = level
+            self.assertIn(owner, check())
+            with self.assertRaises(Rejected):
+                check(level)
+        for change in (
+            dict(entry='getURLTitle'), dict(kind='crawler'), dict(registered=item['patterns'][0]),
+            dict(patterns=[]), dict(patterns=[[r'/u/([0-9]+)\$', 34]]), dict(cases=cases[:-1]),
+            dict(cases=cases[::-1]),
+        ):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                check(**change)
+        for invalid in (' ', '\n', '\r', '\u0085', '\u2028', '\u2029', '?q=1', '#x'):
+            with self.subTest(invalid=invalid), self.assertRaises(Rejected):
+                check(cases=[*cases[:-1], dict(cases[-1], url=cases[-1]['url'] + invalid)])
+        for level in ('L1', 'L5'):
+            records[owner]['level'] = level
+            with self.assertRaises(Rejected):
+                check()
+
+    def test_end_anchor_references(self):
+        item = sample()[0]['entries'][0]
+        item.update(entry='getFID', patterns=[['/u/([0-9]+)$', 34]])
+        for suffix, other in (('1x', 'other'), ('12', 'other'), ('1x', '3'), ('12', '3')):
+            with self.subTest(suffix=suffix, other=other), TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                cases, java = [], []
+                for i, path in enumerate(('1', '23', suffix, other)):
+                    case = dict(url='https://fixture.invalid/u/' + path, args=[], page=None)
+                    scalar = dict(kind='text', value=path) if path.isdigit() else dict(kind='null', value='')
+                    event = dict(requests=[], scalar=scalar)
+                    raw = dict(event, responses=[])
+                    raw['receipt'] = features.receipt(item, case, raw)
+                    (folder / f'{i}.json').write_text(json.dumps(raw))
+                    cases.append(case)
+                    java.append(event)
+                item['cases'] = cases
+                trials = [dict(status='equal', result=event) for event in java]
+                result = dict(conversion='generated', java=java, variants=dict(dsl=trials, wasm=trials))
+                args = dict(entries=[item]), {item['owner']: result}
+                if (suffix, other) == ('1x', 'other'):
+                    self.assertEqual(cohort.read_references(item, folder)[0], java)
+                    self.assertEqual(cohort.finalize(*args)['verified'], 1)
+                else:
+                    self.assertRaisesRegex(Rejected, 'invalid_anchor_cases', cohort.read_references, item, folder)
+                    self.assertRaisesRegex(Rejected, 'invalid_anchor_cases', cohort.finalize, *args)
+
     def test_crawler_status_scope(self):
         plan, records, rights = sample()
         item = next(e for e in plan['entries'] if e['entry'] == 'isOffline')
@@ -206,7 +266,10 @@ class Cohort(unittest.TestCase):
             study = root / 'identifiers'
             study.write_bytes(b'{"entries":[]}')
             digest = cohort.batch.digest(study)
-            pins = {'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest, 'crawler-status': 'c' * 64}
+            pins = {
+                'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest,
+                'crawler-status': 'c' * 64, 'end-anchors': 'd' * 64,
+            }
             args = root, root, root, root, root, study, digest, root / 'new'
             with patch.object(cohort.batch, 'read', return_value=pins):
                 for key in pins:
