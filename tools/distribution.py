@@ -38,7 +38,7 @@ NOTICE = (
     'The native window uses Cocoa on macOS, Win32 on Windows, or GTK 3 on Linux.\n'
     'Linux GUI builds using Ubuntu amd64v3 packages require an x86-64-v3 CPU.\n'
     'Windows builds using MinGW-Builds require the Universal CRT from Windows.\n'
-    'The MinGW-Builds libiconv COPYING file matches the GPLv3 text under GCC runtime terms.\n'
+    'On Windows, MinGW-Builds libiconv COPYING matches the GNU GPL version 3 text (GCC COPYING3) in THIRD-PARTY.txt.\n'
     'The GCC Runtime Library Exception concerns only files covered by that exception.\n'
     'The desktop requires WebView2 on Windows, WebKit on macOS, or GTK 3 and WebKitGTK 4.1 on Linux.\n'
 )
