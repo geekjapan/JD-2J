@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "-verify-package" {
+		key, err := hex.DecodeString(os.Args[2])
+		data, readErr := update.Read(os.Stdin)
+		if err != nil || readErr != nil || !update.VerifySignature(key, data) {
+			fmt.Fprintln(os.Stderr, api.Denied)
+			os.Exit(1)
+		}
+		return
+	}
 	data, err := io.ReadAll(io.LimitReader(os.Stdin, api.MaxDocument+1))
 	if err != nil || len(data) > api.MaxDocument {
 		fmt.Fprintln(os.Stderr, api.Limit)

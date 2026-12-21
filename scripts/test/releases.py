@@ -241,17 +241,22 @@ def check_updates(binaries):
 
         def exercise(self, runtime):
             super().exercise(runtime)
-            folder = self.root / ('queue-' + runtime)
+            self.check_plan(runtime, 'stable-', self.public, '3')
+            self.check_plan(runtime, 'queue-', self.next_key, '5')
+            print(f'packaged-plan {runtime} rollback=3 discard=ok jobs=0 rotated=5', flush=True)
+
+        def check_plan(self, runtime, prefix, public, sequence):
+            folder = self.root / (prefix + runtime)
             slot = 'fixture-mapper.' + runtime
             env = dict(os.environ, PATH='', JAVA_HOME='')
-            args = [binaries['daemon'], '-dir', folder, '-crawler', f'{slot},{ORIGIN},{self.public}']
+            args = [binaries['daemon'], '-dir', folder, '-crawler', f'{slot},{ORIGIN},{public}']
             with channel(args, folder, env) as daemon:
                 with channel([binaries['cli'], 'remote', daemon.line()], folder, env) as peer:
                     daemon.grant(json.loads(peer.line())['code'])
                     self.assertEqual(json.loads(peer.line()), {'role': 'admin'})
                     self.assertEqual(peer.command('settings')['crawlers'], {slot: ORIGIN})
                     plan = peer.command('plan ' + json.dumps(dict(url=ORIGIN + '/old/check', plugin=slot)))
-                    self.assertEqual((plan['origin'], plan['plugin'], plan['sequence']), (ORIGIN, slot, '3'))
+                    self.assertEqual((plan['origin'], plan['plugin'], plan['sequence']), (ORIGIN, slot, sequence))
                     self.assertEqual((plan['method'], plan['parts'], plan['resume']), ('GET', 1, False))
                     self.assertNotIn('url', plan)
                     self.assertEqual(peer.command('discard'), {})
@@ -260,7 +265,6 @@ def check_updates(binaries):
                     self.assertEqual(peer.proc.wait(timeout=10), 0)
                 daemon.send('stop')
                 self.assertEqual(daemon.proc.wait(timeout=15), 0)
-            print(f'packaged-plan {runtime} rollback=3 discard=ok jobs=0', flush=True)
 
     suite = unittest.TestSuite([Extracted('test_crawler_registry')])
     result = unittest.TextTestRunner().run(suite)

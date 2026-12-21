@@ -41,6 +41,8 @@ func installedTransfer(t *testing.T, runtime string) {
 			path = "/v3/alpha"
 		} else if n == 4 {
 			path = "/v4/alpha"
+		} else if n == 5 {
+			path = "/v6/alpha"
 		}
 		if r.URL.Path != path || r.Method != "GET" || r.Header.Get("Range") != "" || r.Header.Get("Cookie") != "" {
 			t.Error("unapproved request")
@@ -124,7 +126,8 @@ func installedTransfer(t *testing.T, runtime string) {
 		return raw
 	}
 	install := func(seq, rev, rollback int) {
-		if err := p.Install(ctx, s.db, signed(seq, rev, rollback)); err != nil {
+		raw := signed(seq, rev, rollback)
+		if err := p.Install(ctx, s.db, raw, update.ReleaseTrust{SHA256: api.Sum(raw)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -151,11 +154,11 @@ func installedTransfer(t *testing.T, runtime string) {
 	call(t, s, token, "confirm", decision(plan, true), 403)
 	bad := signed(4, 3, 0)
 	bad[0] ^= 1
-	if p.Install(ctx, s.db, bad) == nil {
+	if p.Install(ctx, s.db, bad, update.ReleaseTrust{}) == nil {
 		t.Fatal("bad signature")
 	}
 	expired, err := linkfixture.Sign(p, key, 4, 3, 0, -1)
-	if err != nil || p.Install(ctx, s.db, expired) != api.Expired {
+	if err != nil || p.Install(ctx, s.db, expired, update.ReleaseTrust{}) != api.Expired {
 		t.Fatal("expired package accepted")
 	}
 	plan = preparePlan(t, s, token, input)
@@ -265,7 +268,7 @@ func installedTransfer(t *testing.T, runtime string) {
 	}
 	if runtime == "dsl" {
 		short, err := linkfixture.Sign(p, key, 6, 5, 0, 2)
-		if err != nil || p.Install(ctx, s.db, short) != nil {
+		if err != nil || p.Install(ctx, s.db, short, update.ReleaseTrust{}) != nil {
 			t.Fatal("short-lived package")
 		}
 		approved := confirm(preparePlan(t, s, token, strings.Replace(input, "result.bin", "queued.bin", 1)))
@@ -276,6 +279,42 @@ func installedTransfer(t *testing.T, runtime string) {
 		if s.db.Run(ctx, approved.ID) == nil || requests.Load() != 4 {
 			t.Fatal("expired package sent")
 		}
+	}
+
+	// A key change preserves the payload, but consumes a new sequence and trust epoch.
+	install(7, 6, 0)
+	queued := confirm(preparePlan(t, s, token, strings.Replace(input, "result.bin", "old-key.bin", 1)))
+	pending := preparePlan(t, s, token, strings.Replace(input, "result.bin", "old-pending.bin", 1))
+	next := p
+	nextPub, nextKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Key = nextPub
+	rotated, err := linkfixture.Sign(next, nextKey, 8, 6, 0, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = next.Install(ctx, s.db, rotated, update.ReleaseTrust{SHA256: api.Sum(rotated), PreviousKey: p.Key}); err != nil {
+		t.Fatal(err)
+	}
+	call(t, s, token, "confirm", decision(pending, true), 403)
+	call(t, s, token, "plan", input, 403)
+	if err = s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(fmt.Sprintf("%s,%s,%x", next.Slot(), next.Origin, next.Key))
+	if s.db.Run(ctx, queued.ID) == nil || requests.Load() != 4 {
+		t.Fatal("stale key sent a request")
+	}
+	token = pair(t, s, "operator").Token
+	fresh := confirm(preparePlan(t, s, token, strings.Replace(input, "result.bin", "new-key.bin", 1)))
+	if err = s.db.Run(ctx, fresh.ID); err != nil || requests.Load() != 5 {
+		t.Fatal("new key transfer", err)
+	}
+	data, err = os.ReadFile(filepath.Join(dir, "new-key.bin"))
+	if err != nil || string(data) != "ready" {
+		t.Fatal("rotated output", err)
 	}
 }
 

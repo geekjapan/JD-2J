@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
@@ -52,6 +53,17 @@ def head(pin):
     if current < pin['revision']:
         raise Rejected('revision_regression')
     return current
+
+
+def poll(pin):
+    start = time.monotonic_ns()
+    current = head(pin)
+    return dict(
+        pinned=pin['revision'],
+        current=current,
+        requires_review=current != pin['revision'],
+        poll_ns=time.monotonic_ns() - start,
+    )
 
 
 @dataclass(frozen=True)
@@ -250,13 +262,26 @@ def synchronize(old, new, store, rebuild, *, lab=None, changed_at=None):
     started = time.monotonic_ns()
     report = compare(old, new, store, lab=lab)
     results = {}
+    outcomes, rebuild_ns = Counter(), Counter()
     for owner, name in report['rebuild'].items():
+        attempt = time.monotonic_ns()
         try:
             results[owner] = rebuild(owner, name, new)
         except Rejected as failure:
             results[owner] = dict(status='held', reason=failure.reason)
+        row = results[owner]
+        reason = row.get('status')
+        if reason == 'held':
+            reason = row.get('reason', 'unmeasured')
+        elif reason != 'tested':
+            reason = 'unmeasured'
+        outcomes[reason] += 1
+        rebuild_ns[reason] += time.monotonic_ns() - attempt
     new.checked_files()
-    report.update(results=results, elapsed_ns=time.monotonic_ns() - started)
+    report.update(
+        results=results, elapsed_ns=time.monotonic_ns() - started,
+        outcomes=dict(outcomes), rebuild_ns=dict(rebuild_ns),
+    )
     if changed_at is not None:
         generated = datetime.now(UTC)
         measured = any(r.get('status') == 'tested' for r in results.values()) and generated >= changed_at
@@ -305,14 +330,4 @@ if __name__ == '__main__':
     parser.add_argument('project', choices=sorted(json.loads(PINS.read_bytes())))
     args = parser.parse_args()
     pin = json.loads(PINS.read_bytes())[args.project]
-    current = head(pin)
-    print(
-        json.dumps(
-            dict(
-                project=args.project,
-                pinned=pin['revision'],
-                current=current,
-                requires_review=current != pin['revision'],
-            )
-        )
-    )
+    print(json.dumps(dict(project=args.project, **poll(pin))))

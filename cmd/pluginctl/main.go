@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,13 +32,17 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	key := flags.String("key", "", "pinned Ed25519 public key in hexadecimal")
 	registry := flags.String("registry", "", "HTTPS registry origin (default: signed bytes on stdin)")
 	var policy update.Policy
+	var trust update.ReleaseTrust
+	flags.StringVar(&trust.SHA256, "sha256", "", "independently confirmed package SHA-256 (required for first install or key change)")
+	previous := flags.String("previous-key", "", "pinned previous public key for one local key change")
+	revision := flags.Int("revision", 0, "revision to reject on this device")
 	flags.StringVar(&policy.Plugin, "id", "", "expected plugin ID")
 	flags.StringVar(&policy.Runtime, "runtime", "", "dsl or wasm")
 	flags.StringVar(&policy.Origin, "origin", "", "allowed link origin")
 	flags.IntVar(&policy.Cohort, "cohort", 99, "installation rollout group from 0 to 99")
 	if args[0] == "help" || args[0] == "--help" {
 		fmt.Fprintln(out, "pluginctl inspect [-runtime dsl|wasm] [-live ORIGIN] < check.json")
-		fmt.Fprintln(out, "pluginctl install [options] | pluginctl crawl [options] URL | pluginctl stage [options] NEW_DIRECTORY | pluginctl verify -key HEX ARCHIVE | pluginctl verify-review -key HEX")
+		fmt.Fprintln(out, "pluginctl install [options] | pluginctl reject -revision N [options] | pluginctl crawl [options] URL | pluginctl stage [options] NEW_DIRECTORY | pluginctl verify -key HEX ARCHIVE | pluginctl verify-review -key HEX")
 		flags.SetOutput(out)
 		flags.PrintDefaults()
 		return nil
@@ -69,11 +74,20 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 	if !policy.Valid() {
 		return api.Invalid
 	}
+	if args[0] != "install" && (*previous != "" || trust.SHA256 != "") || args[0] != "reject" && *revision != 0 {
+		return api.Invalid
+	}
 	var data []byte
 	switch args[0] {
 	case "install":
 		if flags.NArg() != 0 {
 			return api.Invalid
+		}
+		if *previous != "" {
+			trust.PreviousKey, err = hex.DecodeString(*previous)
+			if err != nil || len(trust.PreviousKey) != ed25519.PublicKeySize || trust.SHA256 == "" {
+				return api.Invalid
+			}
 		}
 		if *registry == "" {
 			data, err = update.Read(in)
@@ -82,6 +96,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 		}
 		if err != nil {
 			return err
+		}
+	case "reject":
+		if flags.NArg() != 0 || *registry != "" || *revision < 1 {
+			return api.Invalid
 		}
 	case "crawl", "stage":
 		if flags.NArg() != 1 || *registry != "" {
@@ -100,7 +118,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 		}
 	}()
 	if args[0] == "install" {
-		return policy.Install(ctx, db, data)
+		return policy.Install(ctx, db, data, trust)
+	}
+	if args[0] == "reject" {
+		return policy.RejectRevision(ctx, db, *revision)
 	}
 	if args[0] == "stage" {
 		return policy.Stage(ctx, db, flags.Arg(0))
@@ -113,6 +134,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 }
 
 func publicError(err error) error {
+	if errors.Is(err, download.ErrDisk) {
+		return api.Unavailable
+	}
+	if errors.Is(err, download.ErrState) {
+		return api.Conflict
+	}
 	switch err {
 	case broker.Mismatch("cookie"), broker.Mismatch("requests"):
 		return err

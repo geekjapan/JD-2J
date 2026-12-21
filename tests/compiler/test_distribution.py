@@ -11,7 +11,7 @@ import time
 import unittest
 
 from compiler.crawler import Crawlers
-from compiler.distribution import package
+from compiler.distribution import package, release_id, request
 from compiler.lower import Rejected
 from compiler.review import Approval, fingerprint
 from test_track import MAPPER, ORIGIN, approved, fixture, snapshot
@@ -57,46 +57,48 @@ class Distribution(unittest.TestCase):
             subprocess.run(
                 ['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false', *args], check=True
             )
-        cls.signer = subprocess.Popen([key], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        cls.addClassCleanup(cls.stop)
-        cls.public = cls.signer.stdout.readline().decode().strip()
-        if len(bytes.fromhex(cls.public)) != 32:
-            raise AssertionError('missing test key')
+        def start():
+            signer = subprocess.Popen([key], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            cls.addClassCleanup(cls.stop, signer)
+            public = signer.stdout.readline().decode().strip()
+            if len(bytes.fromhex(public)) != 32:
+                raise AssertionError('missing test key')
+            return public, signer
 
-    @classmethod
-    def stop(cls):
-        cls.signer.stdin.close()
-        cls.signer.stdout.close()
-        if cls.signer.wait(timeout=10):
+        cls.public, cls.signer = start()
+        cls.next_key, cls.next_signer = start()
+
+    @staticmethod
+    def stop(signer):
+        signer.stdin.close()
+        signer.stdout.close()
+        if signer.wait(timeout=10):
             raise AssertionError('signing fixture')
 
-    def sign(self, body):
-        self.signer.stdin.write(b64encode(body) + b'\n')
-        self.signer.stdin.flush()
-        return b64decode(self.signer.stdout.readline().strip(), validate=True)
+    def sign(self, body, signer=None):
+        signer = signer or self.signer
+        signer.stdin.write(b64encode(body) + b'\n')
+        signer.stdin.flush()
+        return b64decode(signer.stdout.readline().strip(), validate=True)
 
-    def build(self, runtime, version, sequence, **kw):
+    def build(self, runtime, version, sequence, rotate=False, **kw):
         target = self.results[version - 1]
         options = dict(sequence=sequence, issued=self.now - 10, expires=self.now + 3600, rollout=100)
         options.update(kw)
-        return package(
-            target,
-            runtime,
-            self.head,
-            authorization(target, runtime, self.head),
-            self.builder,
-            self.sign,
-            **options,
-        )
+        args = (target, runtime, self.head, authorization(target, runtime, self.head), self.builder)
+        public, signer = (self.next_key, self.next_signer) if rotate else (self.public, self.signer)
+        permit = release_id(public, request(*args, **options))
+        def sign(key, data):
+            self.assertEqual(key, public)
+            return self.sign(data, signer)
+
+        return package(*args, sign, public=public, permit=permit, **options)
 
     def test_release_authority(self):
         target = self.results[0]
         authority = authorization(target, 'dsl', self.head)
         other = deepcopy(target)
         other['record']['license_text'] += ' edited'
-
-        def forbidden(_):
-            self.fail('signed without approval')
 
         for result, approval in [
             (dict(status='held'), authority),
@@ -108,19 +110,25 @@ class Distribution(unittest.TestCase):
             (other, authority),
             (self.results[1], authority),
         ]:
-            with self.assertRaises(Rejected):
-                package(
-                    result,
-                    'dsl',
-                    self.head,
-                    approval,
-                    self.builder,
-                    forbidden,
-                    sequence=1,
-                    issued=10,
-                    expires=100,
-                    rollout=10,
-                )
+            reason = 'untested_update' if result['status'] == 'held' else 'unsigned_update'
+            with self.assertRaisesRegex(Rejected, reason):
+                request(result, 'dsl', self.head, approval, self.builder,
+                        sequence=1, issued=10, expires=100, rollout=10)
+
+    def test_release_decision(self):
+        target = self.results[0]
+        args = (target, 'dsl', self.head, authorization(target, 'dsl', self.head), self.builder)
+        terms = dict(sequence=2, issued=10, expires=100, rollout=10)
+        permit = release_id(self.public, request(*args, **terms))
+        for field, value in [('public', '0' * 64), ('sequence', 3), ('issued', 11), ('expires', 101),
+                             ('rollout', 50), ('rollback_of', 2), ('permit', None)]:
+            with self.subTest(field=field), self.assertRaisesRegex(Rejected, 'unapproved_release'):
+                package(*args, lambda *_: self.fail('stale approval sent to signer'),
+                        **(dict(terms, public=self.public, permit=permit) | {field: value}))
+
+        for sign in (lambda _, raw: self.sign(raw, self.next_signer), lambda _, raw: self.sign(raw + b' ')):
+            with self.assertRaisesRegex(Rejected, 'denied'):
+                package(*args, sign, public=self.public, permit=permit, **terms)
 
     def test_crawler_registry(self):
         binary = sha256(self.client.read_bytes()).hexdigest()
@@ -136,14 +144,14 @@ class Distribution(unittest.TestCase):
         stable = self.root / ('stable-' + runtime)
         stable.mkdir(mode=0o700)
 
-        def client(action, *args, data=b'', fail=False, cohort=0, dest=folder):
+        def client(action, *args, data=b'', fail=False, cohort=0, dest=folder, key=self.public, reason=None):
             cmd = [
                 self.client,
                 action,
                 '-dir',
                 dest,
                 '-key',
-                self.public,
+                key,
                 '-id',
                 'fixture-mapper',
                 '-runtime',
@@ -161,6 +169,8 @@ class Distribution(unittest.TestCase):
             if fail:
                 self.assertEqual(result.stdout, b'')
                 self.assertNotIn(ORIGIN.encode(), result.stderr)
+                if reason:
+                    self.assertEqual(result.stderr.strip(), reason)
             return result.stdout
 
         def active(version):
@@ -179,10 +189,18 @@ class Distribution(unittest.TestCase):
         self.assertEqual(doc['provenance']['subject'][0]['digest']['sha256'], digest)
         self.assertIn(doc['manifest']['source']['copyright'], doc['notice'])
         self.assertEqual(doc['draft']['license'], self.results[1]['record']['license_text'])
-        client('install', data=one)
-        client('install', data=one, cohort=99, dest=stable)
+        client('install', data=one, fail=True)
+        client('install', '-sha256', sha256(two).hexdigest(), data=one, fail=True)
+        client('install', '-sha256', sha256(one).hexdigest(), data=one)
+        client('install', '-sha256', sha256(one).hexdigest(), data=one, cohort=99, dest=stable)
         client('install', data=two, cohort=99, dest=stable, fail=True)
         active(1)
+        blocked = self.root / ('blocked-' + runtime)
+        blocked.mkdir(mode=0o700)
+        client('install', '-sha256', sha256(one).hexdigest(), data=one, dest=blocked)
+        client('reject', '-revision', '2', dest=blocked)
+        client('install', data=two, dest=blocked, fail=True, reason=b'denied')
+        self.assertEqual(json.loads(client('crawl', ORIGIN + '/old/check', dest=blocked)), [ORIGIN + '/v1/check'])
         client('crawl', 'https://outside.example/old/a', fail=True)
         client('install', data=two, cohort=10, fail=True)
         for bad in [
@@ -233,5 +251,18 @@ class Distribution(unittest.TestCase):
             client('install', data=two, fail=True, dest=dest)
             client('install', data=rejected, fail=True, dest=dest)
         active(1)
+        client('reject', '-revision', '1', fail=True)
+        client('reject', '-revision', '3')
+        renewal = self.build(runtime, 1, 5, rotate=True)
+        pin = sha256(renewal).hexdigest()
+        client('install', '-previous-key', self.public, data=renewal, key=self.next_key, fail=True)
+        client('install', '-sha256', pin, data=renewal, key=self.next_key, fail=True)
+        client('install', '-previous-key', self.public, '-sha256', pin, key=self.next_key, data=renewal)
+        client('crawl', ORIGIN + '/old/check', fail=True)
+        previous = self.build(runtime, 1, 6)
+        client('install', '-previous-key', self.next_key, '-sha256', sha256(previous).hexdigest(),
+               data=previous, fail=True)
+        self.assertEqual(json.loads(client('crawl', ORIGIN + '/old/check', key=self.next_key)),
+                         [ORIGIN + '/v1/check'])
         operation = 'packaged-update' if self.candidate else 'update-dry-run'
         print(f'{operation} {runtime} rollback_us={elapsed} rebuilds=0', flush=True)

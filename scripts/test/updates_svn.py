@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from dataclasses import replace
 from unittest.mock import patch
 import json
 from pathlib import Path
@@ -18,8 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/compiler'))
 
 from compiler.lower import Rejected
 from compiler.crawler import Crawlers
-from compiler.track import Snapshot, change_time, checkout, follow, head, official_index, synchronize
-from test_track import MAPPER, approved, fixture, snapshot
+from compiler.review import intervention
+from compiler.track import Snapshot, change_time, checkout, follow, head, official_index, poll, synchronize
+from test_track import MAPPER, ORIGIN, approved, fixture, snapshot
+from tracked import rehearsal
 from tools.m0.mirror import files, tree_digest
 
 
@@ -63,7 +66,7 @@ def serve(repo):
                     proc.kill()
 
 
-def trial(root, lab):
+def trial(root, lab, delivery=None):
     repo = root / 'repo'
     subprocess.run(['svnadmin', 'create', repo], check=True, timeout=20)
     url = repo.as_uri() + '/fixture'
@@ -98,7 +101,8 @@ def trial(root, lab):
         shutil.copytree(b / 'src', wc / 'src')
         svn('add', wc / 'src')
         svn('commit', wc, '-m', 'second')
-        if head(old.pin) != 2:
+        found = poll(old.pin)
+        if found['current'] != 2 or not found['requires_review'] or found['pinned'] != 1:
             raise RuntimeError('update missed')
         for invalid in [dict(old.pin, revision=3), dict(old.pin, uuid='wrong')]:
             try:
@@ -111,26 +115,26 @@ def trial(root, lab):
         pins = root / 'approved.json'
         pins.write_text(json.dumps(dict(trunk=old.pin)), encoding='utf-8')
 
-        def compare(first, second):
+        def compare(first, second, *, regression=False):
+            started = time.monotonic_ns()
             before, after = first.source.parents[1], second.source.parents[1]
             scratch = Path(tempfile.mkdtemp(dir=root))
-            recipes = {
-                MAPPER: approved(scratch, second.pin['sha256'], 2, parent_version=second.pin['revision'])
-            }
+            origin = delivery.origin if delivery else ORIGIN
+            recipe = approved(scratch, second.pin['sha256'], 2, parent_version=second.pin['revision'], origin=origin)
+            if regression:
+                recipe = replace(recipe, cases={'negative': (origin + '/old/a', origin + '/bad')})
+            recipes = {MAPPER: recipe}
             with patch('compiler.track.PINS', pins), patch('tools.m0.acquire.source', return_value=remote):
                 if lab is not None:
                     result = follow(lab, before, after, first.pin, second.pin, lab / (uuid + '.git'), recipes)
                     if 'image' not in result['environment'] or not result['poll_started']:
                         raise RuntimeError('offline verification missing')
-                    return result
+                    return result, None
                 left, right = checkout(before, first.pin), checkout(after, second.pin)
-                return synchronize(
-                    left,
-                    right,
-                    root / 'private.git',
-                    Crawlers(scratch, recipes),
-                    changed_at=change_time(second.pin),
-                )
+                builder = Crawlers(scratch, recipes)
+                report = synchronize(left, right, root / 'private.git', builder, changed_at=change_time(second.pin))
+                report['comparison_ns'] = time.monotonic_ns() - started
+                return report, builder
 
         def record(result):
             start, end = result['upstream_at'], result['finished_at']
@@ -154,7 +158,7 @@ def trial(root, lab):
                     raise RuntimeError('incomplete cache committed')
             else:
                 raise RuntimeError('interruption not propagated')
-        report = compare(old, new)
+        report, _ = compare(old, new)
         record(report)
         ok = [k for k, v in report['results'].items() if v['status'] == 'tested']
         if (
@@ -176,7 +180,7 @@ def trial(root, lab):
         shutil.copyfile(changed / path, wc / path)
         svn('commit', wc, '-m', 'parent only')
         latest = export(remote, 3, changed)
-        update = compare(new, latest)
+        update, _ = compare(new, latest)
         record(update)
         child = update['results'][MAPPER]
         if (
@@ -195,6 +199,59 @@ def trial(root, lab):
             'svn-parent-only revision=3 affected_plugins=3 approved=1 held=2 cases=4 elapsed_ms='
             + str(update['tracking_ms'])
         )
+
+        if delivery:
+            for revision, event, manual in [(2, report, 3), (3, update, 2)]:
+                if event['outcomes'] != {'tested': 1, 'manual_review': manual}:
+                    raise RuntimeError('inconsistent per-revision counts')
+                times = event['rebuild_ns']
+                if times.keys() != event['outcomes'].keys() or min(times.values()) <= 0:
+                    raise RuntimeError('missing rebuild duration')
+                print(f'svn-outcome r{revision} tested=1 manual_review={manual} unmeasured=0 '
+                      f'retired={len(event["retire"])} comparison_us={event["comparison_ns"] // 1000} '
+                      f'tested_ns={times["tested"]} manual_review_ns={times["manual_review"]}')
+            # No human decisions or waiting times are observed in a synthetic run.
+            human = intervention({2: 'unknown', 3: 'unknown'})
+            if human['unknown'] != 2 or human['rate'] is not None:
+                raise RuntimeError('inferred a manual intervention rate')
+            print('svn-intervention updates=2 unknown=2 rate=unmeasured wait=unmeasured')
+            original = report['results'][MAPPER]
+            if original['record']['source']['sha256'] != child['record']['source']['sha256']:
+                raise RuntimeError('unexpected local child edit')
+            rejected, _ = compare(new, latest, regression=True)
+            if (rejected['outcomes'] != {'manual_review': 2, 'differential_failure': 1}
+                    or rejected['tracking_ms'] is not None or 'payloads' in rejected['results'][MAPPER]):
+                raise RuntimeError('regression promoted')
+            print('svn-regression refused=1 manual_review=2 generated=0 tracking_ms=unmeasured '
+                  f'failure_ns={rejected["rebuild_ns"]["differential_failure"]}')
+            checks = []
+
+            def run_once(previous):
+                status = poll(previous.pin)
+                if status['current'] != latest.pin['revision']:
+                    raise RuntimeError('unapproved revision')
+                if status['requires_review']:
+                    repeat, builder = compare(previous, latest)
+                    if repeat['results'] != update['results']:
+                        raise RuntimeError('unstable approved comparison')
+                    for runtime in ('dsl', 'wasm'):
+                        checks.append(delivery.exercise(runtime, builder, original, repeat['results'][MAPPER]))
+                return status
+
+            run_once(new)
+            result = run_once(latest)
+            if (result['requires_review'] or result['pinned'] != 3 or len(checks) != 2
+                    or delivery.signed != 8 or len(delivery.events) != 6):
+                raise RuntimeError('unexpected delivery counts')
+            for check_stage in checks:
+                check_stage()
+            print(f'svn-current revision=3 changes=0 new_signatures=0 retained=2 poll_us={result["poll_ns"]//1000}')
+    try:
+        poll(latest.pin)
+    except subprocess.CalledProcessError:
+        print('svn-unavailable current=unknown tracking_ms=unmeasured')
+    else:
+        raise RuntimeError('stopped repository reported as current')
 
 
 def stale_reference(root, lab):
@@ -219,6 +276,9 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         lab = args.lab.resolve() if args.lab else None
-        trial(root, lab)
         if lab is not None:
+            trial(root, lab)
             stale_reference(root, lab)
+        else:
+            with rehearsal(root) as delivery:
+                trial(root, lab, delivery)
