@@ -63,17 +63,22 @@ def identifier_block(block):
     if len(block) == 4:
         check(block[3][0] == 'RETURN' and capture(block[3][3]))
         return block
-    check(len(block) in (6, 7))
-    local, branch, *tail = block[3:]
+    check(len(block) in (5, 6, 7))
+    local = block[3]
     check(local[0] == 'VARIABLE' and capture(local[4]))
+
+    def same(node):
+        return node[0] == 'IDENTIFIER' and node[3] == local[3]
+
+    if len(block) == 5:
+        check(block[4][0] == 'RETURN' and same(block[4][3]))
+        return block
+    branch, *tail = block[4:]
     check(branch[0] == 'IF' and branch[5] is None and tail[-1][0] == 'RETURN')
     test, arm = branch[3:5]
     if arm[0] == 'BLOCK':
         check(len(arm) == 4)
         arm = arm[3]
-
-    def same(node):
-        return node[0] == 'IDENTIFIER' and node[3] == local[3]
 
     check(test[0] in ('EQUAL_TO', 'NOT_EQUAL_TO'))
     check(any(same(x) for x in test[3:]) and any(x[0] == 'NULL_LITERAL' for x in test[3:]))

@@ -294,6 +294,7 @@ public class Catalog {
 
         for body, reviewed, declarations, result_expr in (
             (None, compiled[:1], fields, 'id'),
+            ('', patterns[:1], '', 'id'),
             ('if (id == null) { ' + fallback + ' }', patterns, '', 'id'),
             ('if (null != id) return id; ' + fallback, patterns, '', 'id'),
             (early, compiled, fields, 'id'),
@@ -305,7 +306,7 @@ public class Catalog {
             ),
         ):
             program = compile_case(body, reviewed, declarations, result_expr)
-            if body is not None:
+            if body:
                 steps = program['functions'][0]['body']
                 self.assertEqual([s['op'] for s in steps], ['let', 'if', 'observe.optional', 'return'])
                 self.assertEqual(steps[1]['args'][0]['op'], 'is.null')
@@ -315,8 +316,8 @@ public class Catalog {
             for path, expected in (
                 ('item/Blue/old/42/', 'text=Blue'),
                 ('item//old/42/', 'text='),
-                ('old/42/', 'null' if body is None else 'text=42'),
-                ('OLD/42/', 'null' if declarations else 'text=42'),
+                ('old/42/', 'text=42' if body else 'null'),
+                ('OLD/42/', 'text=42' if body and not declarations else 'null'),
                 ('unmatched/', 'null'),
             ):
                 address = origin + '/' + path
@@ -341,6 +342,8 @@ public class Catalog {
             compile_case('if (id == null) ' + fallback, patterns[:1])
         with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
             compile_case(early, patterns, fields)
+        with self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
+            compile_case('', patterns[:1], result_expr='"ignored"')
         other = 'new Regex(link.getPluginPatternMatcher(), OTHER).getMatch(0)'
         for body in (
             'if (id == null) { link.setUrlDownload("https://fixture.invalid/changed"); return ' + other + '; }',
