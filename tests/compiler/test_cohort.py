@@ -490,6 +490,40 @@ class Cohort(unittest.TestCase):
             features.save_translation(CompletedProcess([], 2, b'', diag), root)
             self.assertEqual((root / 'rejected').read_bytes(), diag.strip())
 
+    def test_rejected_account_policy_stops_before_reference(self):
+        diag = b'JD2J_REJECT unsupported syntax at 1:2'
+        item = sample()[0]['entries'][0]
+        item['sha256'] = cohort.sha256(b'synthetic').hexdigest()
+        for method, analyze_only in (('getMaxChunks', False), ('isResumeable', False), ('getMaxChunks', True)):
+            with self.subTest(method=method, analyze_only=analyze_only), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'out').mkdir()
+                source = root / 'inputs/trunk/src' / (item['owner'].replace('.', '/') + '.java')
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b'synthetic')
+                selected = dict(item, entry=method)
+                diagnostic = diag
+                if analyze_only:
+                    selected.update(cases=[], position='1:2', signature='(jd.plugins.Account)int')
+                    diagnostic = b'JD2J_ENTRY 1:2|(jd.plugins.Account)int\n' + diag
+                purpose = 'translation-only' if analyze_only else 'isolated-methods'
+                raw = json.dumps(dict(purpose=purpose, entries=[selected])).encode()
+                (root / 'study.json').write_bytes(raw)
+                with (
+                    patch.object(features.guard, 'verify', return_value={}),
+                    patch.object(features, 'Path', side_effect=lambda p, *args: root.joinpath(p.lstrip('/'), *args)),
+                    patch.dict(features.os.environ, REVIEW=cohort.sha256(raw).hexdigest(), CLASSPATH='test'),
+                    patch.object(features.subprocess, 'run', return_value=CompletedProcess([], 2, b'', diagnostic)),
+                    patch.object(features, 'reference', return_value={}) as reference,
+                ):
+                    if analyze_only:
+                        features.main()
+                        self.assertTrue((root / 'out/0/entry.sha256').is_file())
+                    else:
+                        self.assertRaisesRegex(ValueError, 'rejected account policy', features.main)
+                    reference.assert_not_called()
+                self.assertEqual((root / 'out/0/rejected').read_bytes(), diag)
+
     def test_swapped_references(self):
         item = sample()[0]['entries'][0]
         item['source'] = dict(sha256=cohort.sha256(b'original').hexdigest())

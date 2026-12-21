@@ -81,6 +81,8 @@ def build(item, folder):
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
     save_translation(result, folder, item if 'signature' in item else None)
+    if result.returncode and name in ('isResumeable', 'getMaxChunks') and item['cases']:
+        raise ValueError('rejected account policy')
 
 
 def receipt(item, case, observed):
