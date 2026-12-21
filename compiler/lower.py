@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 
-from tools.m0.lab.evaluate import ENTRIES, validate
+from tools.m0.lab.evaluate import DepthLimit, ENTRIES, validate
 
 ROUTES = {
     'host': ('hoster', 'fetch_metadata', ['metadata', 'session']),
@@ -73,6 +73,8 @@ class Lower:
             raise Rejected('unresolved_dependency', pos)
         try:
             validate(body, scope=set(params), features=self.features)
+        except DepthLimit as error:
+            raise Rejected('limit' if name in ('getMaxChunks', 'isResumeable') else 'invalid_tree', pos) from error
         except ValueError as error:
             raise Rejected('invalid_tree', pos) from error
         if name == 'createNewBrowserInstance':

@@ -10,7 +10,7 @@ func (e *State) observe(op string, x, y Value) (Value, error) {
 	var v Value
 	state := e.trace
 	switch op {
-	case "observe.text", "observe.optional", "observe.bool", "observe.null", "observe.defect", "observe.npe":
+	case "observe.text", "observe.optional", "observe.bool", "observe.i32", "observe.null", "observe.defect", "observe.npe":
 		if state.Report.Scalar != nil {
 			return v, api.Invalid
 		}
@@ -18,6 +18,8 @@ func (e *State) observe(op string, x, y Value) (Value, error) {
 		switch {
 		case op == "observe.bool":
 			result.Kind, result.Value = "bool", strconv.FormatBool(x.N != 0)
+		case op == "observe.i32":
+			result.Kind, result.Value = "i32", strconv.FormatInt(x.N, 10)
 		case op == "observe.npe":
 			result.Kind = "null-receiver"
 		case op == "observe.defect":

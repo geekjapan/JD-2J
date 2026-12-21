@@ -206,22 +206,28 @@ class Cohort(unittest.TestCase):
                     self.assertRaisesRegex(Rejected, 'invalid_anchor_cases', cohort.finalize, *args)
 
     def test_resume_policy_scope(self):
+        self.check_account_scope('isResumeable', 'resume-policy', '/resume', ('L2', 'L4'))
+
+    def test_chunk_policy_scope(self):
+        self.check_account_scope('getMaxChunks', 'chunk-policy', '/chunks', ('L2', 'L3', 'L4'))
+
+    def check_account_scope(self, entry, study, path, levels):
         plan, records, rights = sample()
         item = plan['entries'][0]
         owner = item['owner']
         cases = [
-            dict(url='https://fixture.invalid/resume', args=[mode], page=None)
+            dict(url='https://fixture.invalid' + path, args=[mode], page=None)
             for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
         ]
-        item.update(entry='isResumeable', cases=cases)
+        item.update(entry=entry, cases=cases)
 
-        def check(key='resume-policy', **changes):
+        def check(key=study, **changes):
             return cohort.check_scope(dict(plan, entries=[dict(item, **changes)]), records, rights, key)
 
-        for level in ('L2', 'L4'):
+        for level in levels:
             records[owner]['level'] = level
             self.assertIn(owner, check())
-            for key in ('L2', 'L4', 'crawler-status', 'end-anchors'):
+            for key in {'L2', 'L3', 'L4', 'crawler-status', 'end-anchors', 'resume-policy', 'chunk-policy'} - {study}:
                 with self.assertRaises(Rejected):
                     check(key)
         for change in (
@@ -237,7 +243,7 @@ class Cohort(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(Rejected):
                 check(cases=[dict(cases[0], **bad), *cases[1:]])
-        for level in ('L1', 'L3', 'L5'):
+        for level in {'L1', 'L2', 'L3', 'L4', 'L5'} - set(levels):
             records[owner]['level'] = level
             with self.assertRaises(Rejected):
                 check()
@@ -261,6 +267,29 @@ class Cohort(unittest.TestCase):
                 cohort.finalize(*args)
         for bad in (dict(java=[values[1]] * 4), dict(responses=[[], [], [], [{}]])):
             with patch.dict(record, **bad), self.assertRaisesRegex(Rejected, 'invalid_resume_cases'):
+                cohort.finalize(*args)
+
+    def test_chunk_policy_receipts(self):
+        item = dict(entry='getMaxChunks', owner='test', cases=[1, 2, 3, 4])
+        values = [dict(requests=[], scalar=dict(kind='i32', value=v)) for v in ('-2147483648', '0', '1', '2147483647')]
+        trials = [dict(status='equal', result=v) for v in values]
+        result = dict(conversion='generated', java=values, responses=[[], [], [], []],
+                      variants=dict(dsl=trials, wasm=trials))
+        args = dict(entries=[item]), dict(test=result)
+        self.assertEqual(cohort.finalize(*args)['verified'], 1)
+        self.assertFalse(cohort.valid_reference('isResumeable', values[0]))
+        self.assertFalse(cohort.valid_reference('getFID', values[0]))
+        for value in ('-2147483649', '2147483648', '-0', '01', '1\n', '１２', '+1', '2.0', '', '9' * 5000, 1, True):
+            with self.subTest(value=str(value)[:16]), patch.dict(values[0]['scalar'], value=value):
+                self.assertRaisesRegex(Rejected, 'invalid_chunk_cases', cohort.finalize, *args)
+        for change in (
+            dict(requests=[['GET', '/page', False]]), dict(scalar=dict(kind='text', value='1')),
+            dict(scalar=dict(kind='bool', value='true')), dict(scalar=dict(kind='null', value='')),
+        ):
+            with patch.dict(values[0], **change), self.assertRaisesRegex(Rejected, 'invalid_chunk_cases'):
+                cohort.finalize(*args)
+        for bad in (dict(java=[values[0]] * 4), dict(responses=[[], [], [], [{}]])):
+            with patch.dict(result, **bad), self.assertRaisesRegex(Rejected, 'invalid_chunk_cases'):
                 cohort.finalize(*args)
 
     def test_crawler_status_scope(self):
@@ -460,6 +489,193 @@ class Cohort(unittest.TestCase):
                 self.assertFalse(list(root.iterdir()))
             features.save_translation(CompletedProcess([], 2, b'', diag), root)
             self.assertEqual((root / 'rejected').read_bytes(), diag.strip())
+
+    def test_rejected_account_policy_stops_before_reference(self):
+        diag = b'JD2J_REJECT unsupported syntax at 1:2'
+        item = sample()[0]['entries'][0]
+        item.update(sha256=cohort.sha256(b'synthetic').hexdigest(), cases=[1, 2, 3, 4])
+        for method, analyze_only in (('getMaxChunks', False), ('isResumeable', False), ('getMaxChunks', True)):
+            with self.subTest(method=method, analyze_only=analyze_only), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'out').mkdir()
+                source = root / 'inputs/trunk/src' / (item['owner'].replace('.', '/') + '.java')
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b'synthetic')
+                selected = dict(item, entry=method)
+                diagnostic = diag
+                if analyze_only:
+                    selected.update(cases=[], position='1:2', signature='(jd.plugins.Account)int')
+                    diagnostic = b'JD2J_ENTRY 1:2|(jd.plugins.Account)int\n' + diag
+                purpose = 'translation-only' if analyze_only else 'isolated-methods'
+                raw = json.dumps(dict(purpose=purpose, entries=[selected])).encode()
+                (root / 'study.json').write_bytes(raw)
+                with (
+                    patch.object(features.guard, 'verify', return_value={}),
+                    patch.object(features, 'Path', side_effect=lambda p, *args: root.joinpath(p.lstrip('/'), *args)),
+                    patch.dict(features.os.environ, REVIEW=cohort.sha256(raw).hexdigest(), CLASSPATH='test'),
+                    patch.object(features.subprocess, 'run', return_value=CompletedProcess([], 2, b'', diagnostic)),
+                    patch.object(features, 'reference', return_value={}) as reference,
+                ):
+                    features.main()
+                    reference.assert_not_called()
+                folder = root / 'out/0'
+                self.assertEqual((folder / 'rejected').read_bytes(), diag)
+                selected['source'] = dict(sha256=item['sha256'])
+                if analyze_only:
+                    self.assertEqual((folder / 'entry.sha256').read_text(), features.entry_receipt(selected, folder))
+                    prepared = cohort.prepare(selected, source, folder)
+                    self.assertEqual(cohort.compare(selected, prepared, folder, None)['conversion'], 'refused')
+                    continue
+                with patch.object(cohort, 'launch') as launch:
+                    results = cohort.compare_policies(
+                        root, None, [(selected, source, folder)], None, root, cohort.files(root / 'out')
+                    )
+                    launch.assert_not_called()
+                record = results[item['owner']]
+                self.assertEqual(record['conversion'], 'refused')
+                self.assertEqual(record['reason'], 'unsupported_syntax')
+                self.assertEqual(record['reference'], 'not-run')
+                self.assertEqual(record['java'], [])
+                self.assertEqual(record['responses'], [])
+                plan = dict(entries=[selected])
+                summary = cohort.finalize(plan, results)
+                self.assertEqual(summary['verified'], 0)
+                self.assertEqual(summary['variants'], {rt: {'not-run': 4} for rt in ('dsl', 'wasm')})
+                for change in (
+                    dict(java=[{}]), dict(responses=[[]]), dict(conversion='generated'), dict(reference=None),
+                    dict(reason='backend_failure'), dict(position='unknown'),
+                ):
+                    with patch.dict(record, **change), self.assertRaises(Rejected):
+                        cohort.finalize(plan, results)
+                wrong = dict(record, responses=[[], [], [], []])
+                del wrong['reference']
+                kind, values = ('i32', ['0', '1']) if method == 'getMaxChunks' else ('bool', ['false', 'true'])
+                wrong['java'] = [dict(requests=[], scalar=dict(kind=kind, value=v)) for v in values * 2]
+                with self.assertRaisesRegex(Rejected, 'invalid_refusal'):
+                    cohort.finalize(plan, {item['owner']: wrong})
+                for change in (dict(status='equal'), dict(result={})):
+                    with patch.dict(record['variants']['dsl'][0], **change), self.assertRaises(Rejected):
+                        cohort.finalize(plan, results)
+
+    def test_policy_reference_selection(self):
+        items = [dict(item, entry='getMaxChunks', cases=[1, 2, 3, 4]) for item in sample()[0]['entries'][:2]]
+        raw = json.dumps(dict(purpose='isolated-methods', entries=items)).encode()
+        for mask in (None, '', '1', '120', '1x', '00', '01'):
+            with self.subTest(mask=mask), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'study.json').write_bytes(raw)
+                (root / 'out').mkdir()
+                with (
+                    patch.object(features.guard, 'verify', return_value={}),
+                    patch.object(features, 'Path', side_effect=lambda p, *args: root.joinpath(p.lstrip('/'), *args)),
+                    patch.dict(features.os.environ, REVIEW=cohort.sha256(raw).hexdigest()),
+                    patch.object(features, 'build') as build,
+                    patch.object(features, 'reference', side_effect=lambda *_: {}) as reference,
+                ):
+                    if mask is not None:
+                        features.os.environ['JD2J_POLICY_MASK'] = mask
+                    if mask in (None, '01'):
+                        features.main()
+                    else:
+                        self.assertRaises(ValueError, features.main)
+                self.assertEqual(build.call_count, 2 if mask is None else 0)
+                self.assertEqual(reference.call_count, 4 if mask == '01' else 0)
+                for call in reference.call_args_list:
+                    self.assertEqual(call.args[0], items[1])
+
+    def test_policy_report_keeps_execution_receipts(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '0').mkdir()
+            for name in ('results.json', 'guard.json', '0/method.typed', '0/module.dsl', '0/module.wasm', '0/0.json'):
+                (root / name).write_bytes(b'{}')
+            hashes = cohort.files(root)
+            self.assertEqual(cohort.policy_report(root, hashes), {})
+            for name in hashes:
+                with self.subTest(name=name):
+                    path = root / name
+                    path.write_bytes(b'{"changed":true}')
+                    self.assertRaisesRegex(Rejected, 'changed_receipt', cohort.policy_report, root, hashes)
+                    if name.startswith('0/'):
+                        self.assertRaisesRegex(Rejected, 'changed_receipt', cohort.checked_bytes, path, hashes)
+                    path.write_bytes(b'{}')
+
+    def test_policy_generation_before_reference(self):
+        plan, records, _ = sample()
+        plan['entries'] = plan['entries'][:5]
+        cases = [dict(url='https://fixture.invalid/chunks', args=[mode], page=None) for mode in feature.ACCOUNT_MODES]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / 'stage'
+            stage.mkdir()
+            destination = root / 'comparison'
+            destination.mkdir()
+            (destination / 'guard.json').write_bytes(b'{}')
+            source = root / 'Sample.java'
+            source.write_bytes(b'synthetic')
+            digest = cohort.sha256(source.read_bytes()).hexdigest()
+            entries = []
+            for i, item in enumerate(plan['entries']):
+                item.update(entry='getMaxChunks', cases=cases, source=dict(sha256=digest))
+                folder = destination / str(i)
+                folder.mkdir()
+                (folder / 'method.typed').write_bytes(b'tree')
+                entries.append((item, source, folder))
+
+            def references(cache, job, out, *, study, policy_mask):
+                self.assertEqual((job, study, policy_mask), ('features', ('plan', 'digest'), '10001'))
+                self.assertEqual(out, root / 'comparison-references')
+                self.assertEqual(wasm.call_count, 3)
+                out.mkdir()
+                (out / 'guard.json').write_bytes(b'{}')
+                for i in (0, 4):
+                    folder = out / str(i)
+                    folder.mkdir()
+                    for j, case in enumerate(cases):
+                        row = dict(requests=[], responses=[], scalar=dict(kind='i32', value=str(j)))
+                        row['receipt'] = features.receipt(entries[i][0], case, row)
+                        (folder / f'{j}.json').write_text(json.dumps(row))
+
+                return cohort.files(out)
+
+            program = dict(manifest=dict(methods=['check_availability']))
+            ready = program, {}
+            data = b'ir', b'dsl', 0
+            args = root, ('plan', 'digest'), entries, ('compiler', 'executor'), stage, cohort.files(destination)
+            with (
+                patch.object(cohort, 'launch') as never,
+                patch.object(feature, 'translate', side_effect=Rejected('invalid_tree')),
+            ):
+                self.assertRaisesRegex(Rejected, 'invalid_tree', cohort.compare_policies, *args)
+                never.assert_not_called()
+            with (
+                patch.object(cohort, 'launch', side_effect=references) as launch,
+                patch.object(cohort.coverage, 'private_input'),
+                patch.object(feature, 'translate', side_effect=[ready, Rejected('limit'), ready, ready, ready]),
+                patch.object(cohort.driver, 'generate', side_effect=[data, Rejected('unsupported_api'), data, data]),
+                patch.object(cohort.driver, 'wasm', side_effect=[b'wasm', Rejected('unsupported'), b'wasm']) as wasm,
+                patch.object(cohort, 'observe', side_effect=lambda *a: dict(status='equal', result=a[-1])) as observe,
+            ):
+                outcomes = cohort.compare_policies(*args)
+                launch.assert_called_once()
+                self.assertEqual(observe.call_count, 16)
+            summary = cohort.finalize(plan, outcomes)
+            self.assertEqual(summary['verified'], 2)
+            self.assertEqual(summary['variants'], {rt: {'equal': 8, 'not-run': 12} for rt in ('dsl', 'wasm')})
+            page = dashboard.render(records, plan['entries'], outcomes)
+            self.assertIn('Java 未実行 4', page)
+            for i in (1, 2, 3):
+                self.assertEqual([p.name for p in (destination / str(i)).iterdir()], ['method.typed'])
+            with (
+                patch.object(cohort, 'launch') as launch,
+                patch.object(feature, 'translate', return_value=ready),
+                patch.object(cohort.driver, 'generate', return_value=data),
+                patch.object(cohort.driver, 'wasm', side_effect=Rejected('backend_failure')),
+            ):
+                with self.assertRaisesRegex(Rejected, 'backend_failure'):
+                    cohort.compare_policies(root, None, entries[1:2], args[3], stage, args[5])
+                launch.assert_not_called()
+            self.assertRaisesRegex(Rejected, 'unexpected_reference', cohort.compare_policies, *args)
 
     def test_swapped_references(self):
         item = sample()[0]['entries'][0]

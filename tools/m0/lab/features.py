@@ -45,20 +45,26 @@ def selection(item):
     return item['position'] + '|' + item['signature']
 
 
-def save_translation(result, folder, item=None):
+def save(path, data, hashes):
+    if hashes is not None:
+        hashes[path.relative_to(Path('/out')).as_posix()] = sha256(data).hexdigest()
+    path.write_bytes(data)
+
+
+def save_translation(result, folder, item=None, hashes=None):
     selected = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_ENTRY ')]
     if selected != ([('JD2J_ENTRY ' + selection(item)).encode()] if item else []):
         raise ValueError('declaration mismatch')
     errors = [line for line in result.stderr.splitlines() if line.startswith(b'JD2J_REJECT')]
     if result.returncode == 2 and not result.stdout and len(errors) == 1 and DIAGNOSTIC.fullmatch(errors[0]):
-        (folder / 'rejected').write_bytes(errors[0])
+        save(folder / 'rejected', errors[0], hashes)
     elif result.returncode == 0 and result.stdout and not errors:
-        (folder / 'method.typed').write_bytes(result.stdout)
+        save(folder / 'method.typed', result.stdout, hashes)
     else:
         raise ValueError('converter failure')
 
 
-def build(item, folder):
+def build(item, folder, hashes):
     owner, name = item['owner'], item['entry']
     if not re.fullmatch(r'jd\.plugins\.(?:hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII):
         raise ValueError('class')
@@ -80,7 +86,7 @@ def build(item, folder):
         name,
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
-    save_translation(result, folder, item if 'signature' in item else None)
+    save_translation(result, folder, item if 'signature' in item else None, hashes)
 
 
 def receipt(item, case, observed):
@@ -100,21 +106,39 @@ def entry_receipt(item, folder):
 
 def main():
     environment = guard.verify()
-    Path('/out/guard.json').write_text(json.dumps(environment, sort_keys=True))
+    hashes = {} if 'JD2J_POLICY_RECEIPT' in os.environ else None
+    save(Path('/out/guard.json'), json.dumps(environment, sort_keys=True).encode(), hashes)
     raw = Path('/study.json').read_bytes()
     if sha256(raw).hexdigest() != os.environ['REVIEW']:
         raise ValueError('changed review')
     doc = replay.read_record(raw)
+    policies = ('isResumeable', 'getMaxChunks')
+    mask = os.environ.get('JD2J_POLICY_MASK')
+    if mask is not None and (
+        doc.get('purpose') != 'isolated-methods' or len(mask) != len(doc['entries'])
+        or '1' not in mask or set(mask) - {'0', '1'}
+        or any(item['entry'] not in policies or 'signature' in item for item in doc['entries'])
+    ):
+        raise ValueError('invalid reference selection')
     for i, item in enumerate(doc['entries']):
+        if mask is not None and mask[i] == '0':
+            continue
         folder = Path('/out', str(i))
         folder.mkdir()
-        build(item, folder)
-        if doc.get('purpose') == 'translation-only':
-            (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
+        if mask is None:
+            build(item, folder, hashes)
+            if doc.get('purpose') == 'translation-only':
+                (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
+                continue
+            if item['entry'] in policies:
+                # Only a second, independently isolated pass may call a successfully compiled policy.
+                continue
         for j, case in enumerate(item['cases']):
             observed = reference(item, case)
             observed['receipt'] = receipt(item, case, observed)
-            (folder / f'{j}.json').write_text(json.dumps(observed, sort_keys=True))
+            save(folder / f'{j}.json', json.dumps(observed, sort_keys=True).encode(), hashes)
+    if hashes is not None:
+        print(json.dumps(hashes, sort_keys=True))
 
 
 if __name__ == '__main__':

@@ -183,3 +183,22 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 ```
 
 アカウントなし（`GUEST`）と合成した `FREE`、`PREMIUM`、`LIFETIME` の順で4条件を固定する。Java の戻り値に真と偽の両方があり、通信要求と応答がともに空であることを確認する。再集計でも個別の Java 記録を照合し、両方式で4件すべてが一致したメソッドを数える。[変換範囲](COMPILER.md#利用区分による再開可否)は試験用の判定に限る。実サイトでの認証状態、転送、再開の成否は測定しない。
+
+再開可否と分割数の比較では、[型解析と生成](COMPILER.md#分割数の戻り値)が通った計画上の位置だけを別の隔離環境に渡す。両方の環境で固定した入力と隔離条件を照合する。拒否したメソッドは個別試験の `results.json` に変換拒否の理由、Java の `reference: not-run`、空の観測値と応答、DSL・WASM 各4件の未実行を記録する。すべて拒否された場合は Java の参照環境を起動しない。一部でも一致が欠けた場合は個別の一覧と結果を残し、累計を更新しない。参照環境が異常終了した場合、診断に使う出力は比較先の名前に `-references` を付けた同じ私有領域のディレクトリに残る。再実行は新しい出力先を使う。
+
+### 分割数の比較を含める場合
+
+`--chunk-policy` に、L2・L3・L4 の Hoster が自クラスで宣言する [`getMaxChunks(Account)`](COMPILER.md#分割数の戻り値) の審査計画を指定する。再開可否までの比較を再実行し、`progress-07-chunk-policy` を含む15ディレクトリを新規に作る。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-07" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS" \
+  --crawler-status "$CRAWLER_STATUS_STUDY" --end-anchors "$END_ANCHOR_STUDY" --resume-policy "$RESUME_POLICY_STUDY" \
+  --chunk-policy "$CHUNK_POLICY_STUDY"
+```
+
+4区分の順序は再開可否と同じ。各メソッドについて Java が少なくとも2種類の整数を返し、通信要求と応答がともに空であることを確認する。両方式で戻り値の型と値を比較し、集計時にも元の観測記録と照合する。`before` は再開可否までの累計。分割転送や実サイトの制限は検査対象外とする。
+
+再開可否と分割数の試験では、隔離環境が型解析の出力、拒否理由、実行環境の記録、Java の観測記録の書き込み時に SHA-256 を計算する。起動側は標準出力から受け取った照合値を非公開で保持し、読み込むデータを照合する。生成した IR・DSL・WASM、比較結果と画面用 HTML も、生成時のバイト列から計算した値で集計時に再確認する。保存済みファイルだけで過去の実行を認証する仕組みはない。
+
+解析データが壊れている場合は試験を中断する。深さ制限を超える場合、4区分で到達できない分岐がある場合、全区分の戻り値が同じ場合は変換を拒否し、Java・DSL・WASM の比較を未実行として残す。

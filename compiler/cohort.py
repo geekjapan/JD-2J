@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from compiler import batch, coverage, dashboard, driver, feature, lab, survey
 from compiler.lower import Rejected
 from tools.m0.lab import features
+from tools.m0.mirror import files
 from tools.m0.run_lab import launch
 
 IDENTIFIERS = 'L2-identifiers'
@@ -23,6 +24,11 @@ EXTENDED_IDENTIFIERS = ('L3-identifiers', 'L4-identifiers')
 CRAWLER_STATUS = 'crawler-status'
 END_ANCHORS = 'end-anchors'
 RESUME_POLICY = 'resume-policy'
+CHUNK_POLICY = 'chunk-policy'
+POLICIES = {
+    RESUME_POLICY: (feature.RESUME, 'resume', ('L2', 'L4')),
+    CHUNK_POLICY: (feature.CHUNKS, 'chunks', ('L2', 'L3', 'L4')),
+}
 STATUS_CODES = (200, 403, 404, 410, 502)
 
 
@@ -31,7 +37,7 @@ def study_key(level, prior_l2):
         if level != 'L2':
             raise Rejected('unapproved_study')
         return IDENTIFIERS
-    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS, RESUME_POLICY):
+    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS) or level in POLICIES:
         return level
     key = f'{level}-identifiers'
     if key not in EXTENDED_IDENTIFIERS:
@@ -56,17 +62,18 @@ def anchored_identifier(item):
 
 def assigned(key, row, item):
     entry = item['entry']
-    if entry == feature.RESUME or key == RESUME_POLICY:
+    if key in POLICIES:
+        expected, path, levels = POLICIES[key]
         return (
-            key == RESUME_POLICY and entry == feature.RESUME and row['level'] in ('L2', 'L4')
+            entry == expected and row['level'] in levels
             and row['kind'] == 'HostPlugin' and item['kind'] == 'hoster'
             and item['origins'] == ['https://fixture.invalid']
             and item['registered'] is None and item['patterns'] == []
             and item['cases'] == [
-                dict(url='https://fixture.invalid/resume', args=[mode], page=None) for mode in feature.RESUME_MODES
+                dict(url='https://fixture.invalid/' + path, args=[mode], page=None) for mode in feature.ACCOUNT_MODES
             ]
         )
-    if anchored_identifier(item) != (key == END_ANCHORS):
+    if entry in feature.POLICY_RESULTS or anchored_identifier(item) != (key == END_ANCHORS):
         return False
     if key == CRAWLER_STATUS:
         return row['kind'] == 'DecrypterPlugin' and row['level'] in ('L1', 'L2', 'L4') and entry == 'isOffline'
@@ -80,12 +87,13 @@ def assigned(key, row, item):
 def check_case_results(item, java, responses):
     if anchored_identifier(item) and [r['scalar']['kind'] for r in java] != ['text', 'text', 'null', 'null']:
         raise Rejected('invalid_anchor_cases')
-    if item['entry'] == feature.RESUME and (
-        len(java) != len(feature.RESUME_MODES) or responses != [[] for _ in java]
-        or any(not valid_reference(feature.RESUME, r) or r['requests'] != [] for r in java)
-        or {r['scalar']['value'] for r in java} != {'true', 'false'}
+    entry = item['entry']
+    if entry in feature.POLICY_RESULTS and (
+        len(java) != len(feature.ACCOUNT_MODES) or responses != [[] for _ in java]
+        or any(not valid_reference(entry, r) or r['requests'] != [] for r in java)
+        or len({r['scalar']['value'] for r in java}) < 2
     ):
-        raise Rejected('invalid_resume_cases')
+        raise Rejected('invalid_resume_cases' if entry == feature.RESUME else 'invalid_chunk_cases')
 
 
 def check_scope(study, records, rights, level, *, prior_l2=None):
@@ -250,7 +258,7 @@ def projection(entry, case, reply):
     if scalar is not None:
         if (
             scalar.keys() != {'kind', 'value'}
-            or scalar['kind'] not in ('text', 'bool', 'null', 'defect', 'null-receiver')
+            or scalar['kind'] not in ('text', 'bool', 'i32', 'null', 'defect', 'null-receiver')
             or not isinstance(scalar['value'], str)
         ):
             raise Rejected('invalid_scalar')
@@ -287,6 +295,8 @@ def same(expected, actual):
 
 
 def valid_reference(entry, record):
+    if not isinstance(record, dict):
+        return False
     if entry == 'requestFileInformation':
         flags = {'available', 'exclusive', 'follow'}
         return record.keys() == flags | {'requests'} and all(type(record[k]) is bool for k in flags)
@@ -302,6 +312,14 @@ def valid_reference(entry, record):
     if record.keys() != {'requests', 'scalar'}:
         return False
     value = record['scalar']
+    if entry == feature.CHUNKS:
+        if not isinstance(value, dict) or value.keys() != {'kind', 'value'} or value['kind'] != 'i32':
+            return False
+        text = value['value']
+        return (
+            isinstance(text, str) and re.fullmatch(r'0|-?[1-9][0-9]{0,9}', text) is not None
+            and -(1 << 31) <= int(text) < (1 << 31)
+        )
     if entry == 'getFileTitle' and value == dict(kind='null-receiver', value=''):
         return True
     if entry in feature.PAGE or entry == feature.RESUME:
@@ -311,10 +329,17 @@ def valid_reference(entry, record):
     )
 
 
-def read_references(item, folder):
+def checked_bytes(path, hashes):
+    data = path.read_bytes()
+    if hashes is not None and hashes.get(path.parent.name + '/' + path.name) != sha256(data).hexdigest():
+        raise Rejected('changed_receipt')
+    return data
+
+
+def read_references(item, folder, hashes=None):
     java, responses, steps = [], [], []
     for i, case in enumerate(item['cases']):
-        record = lab.read_observation((folder / f'{i}.json').read_bytes())
+        record = lab.read_observation(checked_bytes(folder / f'{i}.json', hashes))
         try:
             if record.pop('receipt', None) != features.receipt(item, case, record):
                 raise Rejected('changed_reference')
@@ -335,15 +360,24 @@ def read_references(item, folder):
     return java, responses, steps
 
 
-def check_references(item, folder, result):
-    java, responses, _ = read_references(item, folder)
+def check_references(item, folder, result, hashes=None):
+    java, responses, _ = read_references(item, folder, hashes)
     observed = dict(java=result.get('java'), responses=result.get('responses'))
     if not same(dict(java=java, responses=responses), observed):
         raise Rejected('changed_receipt')
 
 
 def prepare(item, source, folder):
-    java, responses, steps = read_references(item, folder)
+    if 'signature' in item and not item['cases']:
+        if any(folder.glob('*.json')):
+            raise Rejected('unexpected_reference')
+        observed = [], [], []
+    else:
+        observed = read_references(item, folder)
+    return *translation(item, source, folder), *observed
+
+
+def translation(item, source, folder, hashes=None):
     original = source.read_bytes()
     if sha256(original).hexdigest() != item['source']['sha256']:
         raise Rejected('source_mismatch')
@@ -351,13 +385,13 @@ def prepare(item, source, folder):
     if refused.exists() == tree.exists():
         raise Rejected('invalid_translation_receipt')
     if refused.exists():
-        data = refused.read_bytes()
+        data = checked_bytes(refused, hashes)
         if not features.DIAGNOSTIC.fullmatch(data):
             raise Rejected('invalid_translation_receipt')
         translation = driver.diagnose(data)
     else:
-        translation = tree.read_bytes()
-    return original, translation, java, responses, steps
+        translation = checked_bytes(tree, hashes)
+    return original, translation
 
 
 def observe(executable, message, entry, case, reference):
@@ -388,8 +422,19 @@ def observe(executable, message, entry, case, reference):
     return dict(status='execution-error', reason=reason, result=None)
 
 
-def compare(item, prepared, folder, tools):
-    original, typed, java, responses, replay = prepared
+def refusal_allowed(entry, reason):
+    return reason in (
+        'unsupported_syntax',
+        'unsupported_api',
+        'unsupported_control_flow',
+        'unsupported_signature',
+        'semantic_mismatch',
+        'unresolved_dependency',
+        'unreachable',
+    ) or (entry in feature.POLICY_RESULTS and reason in ('unsupported', 'invalid', 'limit'))
+
+
+def compile_method(item, original, typed, folder, tools):
     registered = item['registered']
     try:
         if isinstance(typed, Rejected):
@@ -406,33 +451,36 @@ def compare(item, prepared, folder, tools):
             tuple(registered) if registered else None,
         )
         raw, dsl, _ = driver.generate(tools[0], program)
+        binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
     except Rejected as fault:
         if fault.reason == 'unsupported' and fault.position and item['patterns']:
             fault = Rejected('semantic_mismatch', fault.position)
-        if fault.reason not in (
-            'unsupported_syntax',
-            'unsupported_api',
-            'unsupported_control_flow',
-            'unsupported_signature',
-            'semantic_mismatch',
-            'unresolved_dependency',
-            'unreachable',
-        ):
+        if not refusal_allowed(item['entry'], fault.reason):
             raise
-        return dict(
-            conversion='refused',
-            reason=fault.reason,
-            position=fault.position,
-            java=java,
-            responses=responses,
-            variants={rt: [dict(status='not-run') for _ in java] for rt in batch.RUNTIMES},
-        )
-    binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
+        return dict(conversion='refused', reason=fault.reason, position=fault.position), None, None
     hashes = {}
     for name, value in dict(ir=raw, typed=typed, **binaries).items():
         hashes[name] = sha256(value).hexdigest()
         if name != 'typed':
             (folder / ('module.' + name)).write_bytes(value)
+    return dict(conversion='generated', hashes=hashes, analysis=report), program, binaries
+
+
+def not_run(n):
+    return {rt: [dict(status='not-run') for _ in range(n)] for rt in batch.RUNTIMES}
+
+
+def compare(item, prepared, folder, tools):
+    original, typed, *observed = prepared
+    compiled = compile_method(item, original, typed, folder, tools)
+    return replay_method(item, compiled, observed, tools)
+
+
+def replay_method(item, compiled, observed, tools):
+    result, program, binaries = compiled
+    java, responses, replay = observed
+    if result['conversion'] == 'refused':
+        return dict(result, java=java, responses=responses, variants=not_run(len(java)))
     results = {}
     for rt, artifact in binaries.items():
         outcomes = []
@@ -441,14 +489,54 @@ def compare(item, prepared, folder, tools):
             message[rt] = b64encode(artifact).decode()
             outcomes.append(observe(tools[1], message, item['entry'], case, reference))
         results[rt] = outcomes
-    return dict(
-        conversion='generated',
-        hashes=hashes,
-        analysis=report,
-        java=java,
-        responses=responses,
-        variants=results,
-    )
+    return dict(result, java=java, responses=responses, variants=results)
+
+
+def compare_policies(cache, study, entries, tools, temp, hashes):
+    compiled = []
+    for item, source, folder in entries:
+        original, typed = translation(item, source, folder, hashes)
+        if {p.name for p in folder.iterdir()} not in ({'rejected'}, {'method.typed'}):
+            raise Rejected('unexpected_reference')
+        ready = compile_method(item, original, typed, folder, tools)
+        compiled.append(ready)
+        for name, digest in ready[0].get('hashes', {}).items():
+            if name != 'typed':
+                hashes[f'{folder.name}/module.{name}'] = digest
+    mask = ''.join('1' if result['conversion'] == 'generated' else '0' for result, _, _ in compiled)
+    if '1' in mask:
+        # The second lab gets the same pinned plan and only the indices with both binaries.
+        destination = entries[0][2].parent
+        refs = destination.with_name(destination.name + '-references')
+        observed = launch(cache, 'features', refs, study=study, policy_mask=mask)
+        coverage.private_input(cache, refs, tree=True)
+        expected = {'guard.json'} | {str(i) for i, flag in enumerate(mask) if flag == '1'}
+        guard = destination / 'guard.json'
+        if (
+            {f.name for f in refs.iterdir()} != expected
+            or observed['guard.json'] != hashes['guard.json']
+            or (refs / 'guard.json').read_bytes() != guard.read_bytes()
+        ):
+            raise Rejected('unexpected_reference')
+        hashes.update(observed)
+        for i, (item, _, folder) in enumerate(entries):
+            if mask[i] == '0':
+                continue
+            records = refs / str(i)
+            if {p.name for p in records.iterdir()} != {f'{j}.json' for j in range(len(item['cases']))}:
+                raise Rejected('unexpected_reference')
+            for p in records.iterdir():
+                with (folder / p.name).open('xb') as out:
+                    out.write(p.read_bytes())
+        refs.rename(temp / 'references')
+    outcomes = {}
+    for (item, _, folder), ready in zip(entries, compiled, strict=True):
+        if ready[0]['conversion'] == 'refused':
+            result = dict(ready[0], reference='not-run', java=[], responses=[], variants=not_run(len(item['cases'])))
+        else:
+            result = replay_method(item, ready, read_references(item, folder, hashes), tools)
+        outcomes[item['owner']] = result
+    return outcomes
 
 
 def finalize(study, outcomes):
@@ -468,9 +556,24 @@ def finalize(study, outcomes):
         if not generated and (record['conversion'] != 'refused' or not record.get('reason')):
             raise Rejected('invalid_conversion')
         equal = generated
-        if not n or len(record['java']) != n:
-            raise Rejected('missing_reference')
-        check_case_results(item, record['java'], record.get('responses'))
+        if not generated and item['entry'] in feature.POLICY_RESULTS:
+            pos = record.get('position')
+            if (
+                not refusal_allowed(item['entry'], record['reason'])
+                or (pos is not None and (not isinstance(pos, str) or not re.fullmatch(r'[0-9]+:[0-9]+', pos)))
+                or record.get('reference') != 'not-run' or n != len(feature.ACCOUNT_MODES)
+                or record.get('java') != [] or record.get('responses') != []
+                or tests != not_run(n) or record.keys() != {
+                    'conversion', 'reason', 'position', 'reference', 'java', 'responses', 'variants'
+                }
+            ):
+                raise Rejected('invalid_refusal')
+        else:
+            if 'reference' in record:
+                raise Rejected('invalid_refusal')
+            if not n or len(record['java']) != n:
+                raise Rejected('missing_reference')
+            check_case_results(item, record['java'], record.get('responses'))
         for rt, cases in tests.items():
             if len(cases) != n:
                 raise Rejected('missing_outcome')
@@ -489,7 +592,16 @@ def finalize(study, outcomes):
     return dict(classes=len(outcomes), verified=verified, variants=totals)
 
 
-def run(cache, inventory, ledger, edges, comparison, study, digest, destination, level, *, prior_l2=None):
+def policy_report(path, hashes):
+    raw = (path / 'results.json').read_bytes()
+    if sha256(raw).hexdigest() != hashes['results.json'] or files(path) != hashes:
+        raise Rejected('changed_receipt')
+    return json.loads(raw)
+
+
+def run(
+    cache, inventory, ledger, edges, comparison, study, digest, destination, level, *, prior_l2=None, receipts=None,
+):
     os.umask(0o077)
     survey.private_output(cache, destination)
     expected, plan = reviewed(cache, study, study_key(level, prior_l2))
@@ -505,22 +617,36 @@ def run(cache, inventory, ledger, edges, comparison, study, digest, destination,
     approved = check_scope(plan, records, rights, level, prior_l2=previous)
     if batch.digest(study) != digest:
         raise Rejected('changed_review')
-    launch(cache, 'features', destination, study=(study, digest))
+    hashes = launch(cache, 'features', destination, study=(study, digest))
     coverage.private_input(cache, destination, tree=True)
     entries = []
     for i, item in enumerate(plan['entries']):
         item = dict(item, source=approved[item['owner']])
         folder = destination / str(i)
-        prepared = prepare(item, cache / 'full/trunk' / item['source']['file'], folder)
-        entries.append((item, prepared, folder))
+        source = cache / 'full/trunk' / item['source']['file']
+        entries.append((item, source, folder))
     with TemporaryDirectory(dir=cache) as directory:
         tools = driver.build(Path(directory))
-        outcomes = {item['owner']: compare(item, data, folder, tools) for item, data, folder in entries}
+        if level in POLICIES:
+            outcomes = compare_policies(cache, (study, digest), entries, tools, Path(directory), hashes)
+        else:
+            prepared = [(item, prepare(item, source, folder), folder) for item, source, folder in entries]
+            outcomes = {item['owner']: compare(item, data, folder, tools) for item, data, folder in prepared}
     summary = finalize(plan, outcomes)
-    with (destination / 'results.json').open('x') as out:
-        json.dump(dict(review=digest, results=outcomes, summary=summary), out, sort_keys=True)
-    with (destination / 'dashboard.html').open('x', encoding='utf-8', newline='\n') as out:
-        out.write(dashboard.render(records, plan['entries'], outcomes))
+    report = dict(review=digest, results=outcomes, summary=summary)
+    for name, data in (
+        ('results.json', json.dumps(report, sort_keys=True).encode()),
+        ('dashboard.html', dashboard.render(records, plan['entries'], outcomes).encode()),
+    ):
+        with (destination / name).open('xb') as out:
+            out.write(data)
+        if level in POLICIES:
+            hashes[name] = sha256(data).hexdigest()
+    if level in POLICIES:
+        if files(destination) != hashes:
+            raise Rejected('changed_receipt')
+        if receipts is not None:
+            receipts[level] = hashes
     if summary['verified'] != summary['classes']:
         raise Rejected('partial_comparison')
     return summary

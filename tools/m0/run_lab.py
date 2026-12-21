@@ -40,7 +40,10 @@ def check_runtime(cache, approved_digest):
     return build
 
 
-def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None, study=None, entry_owners=None):
+def launch(
+    cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *,
+    candidate=None, mapper=None, study=None, entry_owners=None, policy_mask=None,
+):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -121,6 +124,9 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
                 or type(revision) is not int or not 1 <= revision <= 999999999):
             raise ValueError('invalid crawler entry')
         command.extend(['-e', 'MAPPER=' + owner, '-e', f'REVISION=r{revision}'])
+    policy = False
+    if policy_mask is not None and job != 'features':
+        raise ValueError('invalid reference job')
     if job == 'features':
         if not study or len(study)!=2:
             raise ValueError('missing review')
@@ -132,6 +138,14 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
                 or not re.fullmatch(r'[0-9a-f]{64}',expected)):
             raise ValueError('invalid review')
         command.extend(['--mount',f'type=bind,src={path},dst=/study.json,readonly','-e','REVIEW='+expected])
+        policy = expected in (accepted['resume-policy'], accepted['chunk-policy'])
+        if policy:
+            command.extend(['-e', 'JD2J_POLICY_RECEIPT=1'])
+        if policy_mask is not None:
+            if (not policy
+                    or not re.fullmatch('[01]{1,1782}', policy_mask) or '1' not in policy_mask):
+                raise ValueError('invalid reference selection')
+            command.extend(['-e', 'JD2J_POLICY_MASK=' + policy_mask])
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
         command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])
@@ -155,7 +169,14 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
         job,
     ]
     try:
-        subprocess.run(command, check=True, timeout=930)
+        result = subprocess.run(command, check=True, timeout=930, stdout=subprocess.PIPE if policy else None)
+        if policy:
+            guard, manifest = result.stdout.splitlines()
+            hashes = files(out)
+            if (guard != (out / 'guard.json').read_bytes()
+                    or manifest != json.dumps(hashes, sort_keys=True).encode()):
+                raise ValueError('changed policy output')
+            return hashes
         if job == 'build':
             hashes = files(out)
             with (cache / 'runtime-hashes.json').open('x') as f:

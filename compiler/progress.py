@@ -26,7 +26,7 @@ def combine(records, groups, entry_map):
     required = {'L1'}
     for latest in (
         ('L2',), (cohort.IDENTIFIERS,), cohort.EXTENDED_IDENTIFIERS,
-        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,), (cohort.RESUME_POLICY,),
+        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,), (cohort.RESUME_POLICY,), (cohort.CHUNK_POLICY,),
     ):
         required.update(latest)
         if groups.keys() == required:
@@ -148,6 +148,7 @@ def combine(records, groups, entry_map):
 def run(
     cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
     identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None, resume_policy=None,
+    chunk_policy=None,
 ):
     plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
     if extended_identifiers is not None:
@@ -166,6 +167,10 @@ def run(
         if end_anchors is None:
             raise Rejected('incomplete_comparison')
         plans[cohort.RESUME_POLICY] = resume_policy
+    if chunk_policy is not None:
+        if resume_policy is None:
+            raise Rejected('incomplete_comparison')
+        plans[cohort.CHUNK_POLICY] = chunk_policy
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -197,19 +202,27 @@ def run(
         ('L1', previous, low.with_name(low.name + '-regression'), mapped['summary']['regression']),
         ('L2', current, high, latest),
     ]
+    receipts = {}
     for key, path, extra, additional in pending:
         level = key.removesuffix('-identifiers')
-        outcome = cohort.run(*inputs, path, additional[0], extra, level, prior_l2=l2 if level == 'L2' else None)
+        outcome = cohort.run(
+            *inputs, path, additional[0], extra, level, prior_l2=l2 if level == 'L2' else None, receipts=receipts
+        )
         runs.append((key, additional, extra, outcome))
     groups = {}
     reviews = {'entries': mapped['review']}
     for key, (digest, plan), path, expected in runs:
         coverage.private_input(cache, path, tree=True)
-        report = batch.read(path / 'results.json')
+        if key in cohort.POLICIES:
+            report = cohort.policy_report(path, receipts[key])
+        else:
+            report = batch.read(path / 'results.json')
         if report['review'] != digest or report['summary'] != expected:
             raise Rejected('changed_receipt')
         for i, item in enumerate(plan['entries']):
-            cohort.check_references(item, path / str(i), report['results'].get(item['owner'], {}))
+            cohort.check_references(
+                item, path / str(i), report['results'].get(item['owner'], {}), receipts.get(key)
+            )
         groups[key] = plan, report
         reviews[key] = digest
     coverage.private_input(cache, low, tree=True)
@@ -261,6 +274,8 @@ if __name__ == '__main__':
                         help='add the reviewed end-anchored getFID study after --crawler-status')
     parser.add_argument('--resume-policy', type=Path, action=StudyPath,
                         help='add offline resume decisions by synthetic category after --end-anchors')
+    parser.add_argument('--chunk-policy', type=Path, action=StudyPath,
+                        help='add signed chunk values by synthetic category after --resume-policy')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:

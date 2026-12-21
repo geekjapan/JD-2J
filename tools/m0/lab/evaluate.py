@@ -35,8 +35,14 @@ ENTRIES = {
 }
 
 
+class DepthLimit(ValueError):
+    pass
+
+
 def validate(node, depth=0, scope=None, *, features=False):
-    if depth > 32 or not isinstance(node, list) or len(node) < 3:
+    if depth > 32:
+        raise DepthLimit("invalid IR node")
+    if not isinstance(node, list) or len(node) < 3:
         raise ValueError('invalid IR node')
     if scope is None:
         scope = set()
