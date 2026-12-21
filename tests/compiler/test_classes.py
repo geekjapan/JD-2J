@@ -11,28 +11,10 @@ import tempfile
 import unittest
 
 from compiler import classes, driver
+from compiler.classes import CASES, URL
 from compiler.lower import Rejected, emit
 
 SOURCE = 'tests/fixtures/fixture/ClassOracle.java'
-URL = 'https://files.example/item/coral'
-GOOD = 'name=ocean.bin;path=../data/a;alt=../data/b;'
-SECOND = 'name=reef.bin;path=../data/b;alt=../data/a;'
-CASES = {
-    'hoster': {
-        'ready': [(200, GOOD), (200, GOOD)],
-        'changed': [(200, SECOND), (200, SECOND)],
-        'missing': [(404, GOOD)],
-        'bad-meta': [(200, 'name=bad;')],
-        'gone': [(200, GOOD), (410, GOOD)],
-        'bad-plan': [(200, GOOD), (200, 'name=ocean.bin;')],
-    },
-    'crawler': {
-        'ready': [(200, GOOD)],
-        'changed': [(200, SECOND)],
-        'missing': [(404, GOOD)],
-        'bad-link': [(200, 'path=../data/a;alt=bad;')],
-    },
-}
 
 
 def program(kind):
@@ -94,11 +76,11 @@ class ClassComparison(unittest.TestCase):
                 binaries = dict(dsl=dsl, wasm=driver.wasm(compiler, raw))
                 reports = {
                     'java': dict(kind=kind, runtime='java', module=source['manifest']['source']['sha256'],
-                                 dependencies=['java'], cases={})
+                                 features=[], cases={})
                 }
                 for runtime, binary in binaries.items():
                     reports[runtime] = dict(kind=kind, runtime=runtime, module=sha256(binary).hexdigest(),
-                                            dependencies=source['manifest']['permissions']['features'], cases={})
+                                            features=source['manifest']['permissions']['features'], cases={})
                 for name, pages in cases.items():
                     command = ['java', '-cp', work, 'fixture.ClassOracle', kind, URL]
                     command.extend(str(v) for pair in pages for v in pair)
@@ -115,7 +97,7 @@ class ClassComparison(unittest.TestCase):
                             report = reports[runtime]
                             trace = actual.pop('Trace')
                             self.assertEqual(actual, dict(Kind=kind, Runtime=runtime, Digest=report['module'],
-                                                          Features=report['dependencies']))
+                                                          Features=report['features']))
                             report['cases'][name] = dict(url=URL, pages=inputs, trace=trace)
                             self.assertEqual(trace, java)
                 pins = json.loads((driver.ROOT / 'docs/verification/data/classes.json').read_bytes())['synthetic'][kind]
@@ -127,6 +109,19 @@ class ClassComparison(unittest.TestCase):
             fresh = {rt: classes.digest(r) for rt, r in changed.items()}
             return classes.compare(kind, changed, expected=fresh)
 
+        for scenario in ('missing', 'changed'):
+            invalid = deepcopy(reports)
+            for report in invalid.values():
+                report['cases'][scenario]['pages'] = report['cases']['ready']['pages']
+            self.assertRaisesRegex(Rejected, 'mixed_class_cases', assess, invalid)
+        invalid = deepcopy(reports)
+        invalid['dsl']['cases']['ready']['trace'].pop()
+        self.assertRaisesRegex(Rejected, 'incomplete_trace', assess, invalid)
+        invalid = deepcopy(reports)
+        field = 'metadata' if kind == 'hoster' else 'links'
+        for report in invalid.values():
+            report['cases']['ready']['trace'][0]['Result'] = {field: {'value': 1}}
+        self.assertRaisesRegex(Rejected, 'invalid_reference', assess, invalid)
         for missing in reports:
             partial = {k: v for k, v in reports.items() if k != missing}
             self.assertRaisesRegex(Rejected, 'missing_runtime', assess, partial)
@@ -145,8 +140,8 @@ class ClassComparison(unittest.TestCase):
         changed['wasm']['kind'] = 'other'
         self.assertRaisesRegex(Rejected, 'changed_class_receipt', assess, changed)
         changed = deepcopy(reports)
-        changed['wasm']['dependencies'].append('java')
-        self.assertEqual(assess(changed), 'java-required')
+        changed['wasm']['features'].append('session')
+        self.assertEqual(assess(changed), 'unsupported')
         changed = deepcopy(reports)
         changed['wasm']['cases']['ready']['trace'][0].update(Error='unsupported', Result=None)
         self.assertEqual(assess(changed), 'unsupported')

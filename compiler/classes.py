@@ -8,6 +8,27 @@ import re
 from compiler import entries
 from compiler.lower import Rejected
 
+URL = 'https://files.example/item/coral'
+GOOD = 'name=ocean.bin;path=../data/a;alt=../data/b;'
+SECOND = 'name=reef.bin;path=../data/b;alt=../data/a;'
+CASES = {
+    'hoster': {
+        'ready': [(200, GOOD), (200, GOOD)],
+        'changed': [(200, SECOND), (200, SECOND)],
+        'missing': [(404, GOOD)],
+        'bad-meta': [(200, 'name=bad;')],
+        'gone': [(200, GOOD), (410, GOOD)],
+        'bad-plan': [(200, GOOD), (200, 'name=ocean.bin;')],
+    },
+    'crawler': {
+        'ready': [(200, GOOD)],
+        'changed': [(200, SECOND)],
+        'missing': [(404, GOOD)],
+        'bad-link': [(200, 'path=../data/a;alt=bad;')],
+    },
+}
+
+
 # Success, changed content, and each applicable failure boundary, in invocation order.
 CONTRACT = {
     'hoster': {
@@ -25,6 +46,19 @@ def digest(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def expected_result(method, name):
+    filename, first, second = ('reef.bin', 'b', 'a') if name == 'changed' else ('ocean.bin', 'a', 'b')
+    origin = 'https://files.example/data/'
+    if method == 'fetch_metadata':
+        return dict(api='1.0', metadata=dict(name=filename, size=4096))
+    if method == 'crawl_links':
+        return dict(api='1.0', links=[origin + first, origin + second])
+    return dict(api='1.0', plan=dict(
+        api='1.0', url=origin + first, method='GET', name=filename, expires_ms=1735689660000,
+        split=False, resume=False, connections=1, bytes_per_second=0, retryable=True, retries=1,
+    ))
+
+
 def compare(kind, runs, *, expected):
     """Bind exact inputs, outputs and builds to an independently retained receipt for each backend."""
     if kind not in CONTRACT or runs.keys() != {'java', 'dsl', 'wasm'}:
@@ -39,29 +73,27 @@ def compare(kind, runs, *, expected):
             raise Rejected('changed_class_receipt')
     reference = runs['java']['cases']
     for name, errors in cases.items():
-        case = reference[name]
-        if len(case['trace']) != len(errors) or len(case['pages']) != len(errors):
-            raise Rejected('incomplete_trace')
-        for method, error, call in zip(METHODS[kind], errors, case['trace']):
-            request = dict(method='GET', url=case['url'], follow=False, session=False)
-            field = {'fetch_metadata': 'metadata', 'prepare_download': 'plan', 'crawl_links': 'links'}[method]
-            result = call['Result']
-            if (
-                call['Method'] != method or call['Error'] != error or call['Calls'] != [request]
-                or (result is not None if error else not result or not result.get(field))
-            ):
-                raise Rejected('invalid_reference')
-    if reference['ready']['trace'] == reference['changed']['trace']:
-        raise Rejected('unexercised_output')
-    for runtime in ('dsl', 'wasm'):
-        variant = runs[runtime]
-        for name, case in variant['cases'].items():
-            if case['pages'] != reference[name]['pages'] or case['url'] != reference[name]['url']:
+        pages = [dict(Status=code, Body=text) for code, text in CASES[kind][name]]
+        for runtime, report in runs.items():
+            case = report['cases'][name]
+            trace = case['trace']
+            if digest(case['pages']) != digest(pages) or case['url'] != URL:
                 raise Rejected('mixed_class_cases')
-    if any('java' in runs[rt]['dependencies'] for rt in ('dsl', 'wasm')):
-        return 'java-required'
+            if (
+                not trace or len(trace) > len(errors)
+                or (len(trace) < len(errors) and (runtime == 'java' or not trace[-1]['Error']))
+                or any(call.keys() != {'Method', 'Error', 'Calls', 'Result'} for call in trace)
+            ):
+                raise Rejected('incomplete_trace')
+        for method, error, call in zip(METHODS[kind], errors, reference[name]['trace']):
+            want = dict(
+                Method=method, Error=error, Calls=[dict(method='GET', url=URL, follow=False, session=False)],
+                Result=None if error else expected_result(method, name),
+            )
+            if digest(call) != digest(want):
+                raise Rejected('invalid_reference')
     for rt in ('dsl', 'wasm'):
-        if runs[rt]['dependencies'] != (['http', 'links'] if kind == 'crawler' else ['download', 'http', 'metadata']):
+        if runs[rt]['features'] != (['http', 'links'] if kind == 'crawler' else ['download', 'http', 'metadata']):
             return 'unsupported'
     if any(call['Error'] == 'unsupported' for rt in ('dsl', 'wasm')
            for case in runs[rt]['cases'].values() for call in case['trace']):
@@ -71,31 +103,67 @@ def compare(kind, runs, *, expected):
     return 'matched'
 
 
-def inventory(records, declarations, details, mapped, groups, snapshot, expected):
-    """Build one private, pinned record of the effective slots and the replay used for each receiver."""
+def surface(records, declarations):
     resolved = entries.resolve(records, declarations, all_receivers=True)
-    slots = {owner: row['entries'] for owner, row in resolved.items()}
-    evidence = digest([snapshot, slots, mapped, details, groups])
-    if evidence != expected or slots.keys() != details.keys():
+    result = {}
+    for owner, row in resolved.items():
+        requested = ['createNewBrowserInstance']
+        if row['kind'] == 'HostPlugin':
+            requested.append('correctDownloadLink')
+        preparation = []
+        for name in requested:
+            methods = [m for m in row['other_methods']
+                       if m['entry'] == name and m['contract'] == entries.SIGNATURES[name][0]]
+            if len(methods) != 1:
+                raise Rejected('incomplete_preparation')
+            preparation.append(methods[0])
+        source = records[owner]
+        result[owner] = dict(
+            slots=row['entries'], preparation=preparation,
+            dependencies={k: source[k] for k in ('api_surface', 'parent_calls', 'unresolved')},
+        )
+    return result
+
+
+def inventory(records, declarations, details, mapped, groups, snapshot, expected):
+    """Bind the typed surface to the independently reviewed outcomes before attaching them."""
+    effective = surface(records, declarations)
+    evidence = digest([snapshot, effective, mapped, details, groups])
+    if evidence != expected or effective.keys() != details.keys():
         raise Rejected('changed_class_inventory')
     totals = {kind: Counter() for kind in entries.SLOTS}
     for owner, record in details.items():
         kind = record['kind']
-        points = slots[owner]
+        audit = effective[owner]
+        points = audit['slots']
         if tuple((p['entry'], p['contract']) for p in points) != entries.SLOTS[kind]:
             raise Rejected('incomplete_class')
-        # Frozen studies have no class-level scenarios or direct proof of a mandatory Java runtime.
+        if owner in mapped['entries']:
+            reviewed = mapped['entries'][owner]['entries']
+            for raw, result in zip(points, reviewed, strict=True):
+                if any(result[k] != value for k, value in raw.items() if k != 'status'):
+                    raise Rejected('mixed_declaration')
+            points = audit['slots'] = reviewed
+        refused = [p['reason'] for p in points if p['status'] == 'refused']
+        generated = sum(p['status'] == 'generated' for p in points)
+        if (len(refused), generated) != (record['entry_refused'], record['entry_generated']):
+            raise Rejected('inconsistent_entries')
         status = (
             'rights-hold' if record['rights'] == 'rights-hold'
-            else 'unsupported' if record['entry_refused']
+            else 'unsupported' if set(refused) - {'unreviewed_pattern'}
+            else 'review-needed' if refused
             else 'incomplete' if record['inputs']
             else 'not-run'
         )
-        record['class_audit'] = dict(status=status, slots=points, scenarios=0)
+        # Existing studies measure isolated methods, never a complete class execution.
+        record['class_audit'] = dict(
+            audit, status=status, scenarios=0,
+            missing=['preparation', 'runtime-dependencies', 'entry-sequence', 'success', 'failure'],
+        )
         totals[kind].update([status])
         totals[kind].update(
-            candidates=1, slots=len(points), feature_tested=int(record['inputs'] > 0),
-            generated=record['entry_generated'], refused=record['entry_refused'],
+            candidates=1, slots=len(points), preparation=len(audit['preparation']),
+            feature_tested=int(record['inputs'] > 0), generated=generated, refused=len(refused),
             parent=sum(p['status'] == 'parent' for p in points),
             framework=sum(p['status'] == 'framework' for p in points),
             java_unmeasured=1,
