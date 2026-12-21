@@ -240,18 +240,26 @@ def run(
     return summary
 
 
+class StudyPath(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise Rejected('duplicate_study')
+        setattr(namespace, self.dest, values)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
     for name in ('cache', 'inventory', 'ledger', 'edges', 'comparison', 'review', 'l1', 'l2', 'destination'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--identifiers', type=Path, help='also compare the reviewed L2 getFID study')
-    parser.add_argument('--extended-identifiers', nargs=2, type=Path, metavar=('L3', 'L4'),
+    parser.add_argument('--identifiers', type=Path, action=StudyPath,
+                        help='also compare the reviewed L2 getFID study')
+    parser.add_argument('--extended-identifiers', nargs=2, type=Path, action=StudyPath, metavar=('L3', 'L4'),
                         help='add the reviewed L3 and L4 getFID studies after --identifiers')
-    parser.add_argument('--crawler-status', type=Path,
+    parser.add_argument('--crawler-status', type=Path, action=StudyPath,
                         help='add the reviewed Crawler isOffline study after --extended-identifiers')
-    parser.add_argument('--end-anchors', type=Path,
+    parser.add_argument('--end-anchors', type=Path, action=StudyPath,
                         help='add the reviewed end-anchored getFID study after --crawler-status')
-    parser.add_argument('--resume-policy', type=Path,
+    parser.add_argument('--resume-policy', type=Path, action=StudyPath,
                         help='add offline resume decisions by synthetic category after --end-anchors')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))

@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -247,6 +249,19 @@ class Progress(unittest.TestCase):
         del self.studies['crawler-status']
         with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
             progress.combine(self.records, self.studies, self.prior)
+
+    def test_duplicate_study_flags(self):
+        with TemporaryDirectory() as tmp:
+            args = [sys.executable, '-B', '-m', 'compiler.progress', *([tmp] * 8), str(Path(tmp) / 'out')]
+            for flag in ('--identifiers', '--extended-identifiers', '--crawler-status', '--end-anchors', '--resume-policy'):
+                count = 2 if flag == '--extended-identifiers' else 1
+                with self.subTest(flag=flag):
+                    result = subprocess.run(
+                        [*args, flag, *(['first'] * count), flag, *(['second'] * count)],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (1, '', 'duplicate_study\n'))
+                    self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_resume_progress(self):
         self.add_end_anchors()

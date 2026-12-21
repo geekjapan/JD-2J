@@ -119,6 +119,8 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 - 8ディレクトリを別名で再生成し、相対パス・ハッシュと各試験の件数を照合する。`progress-01/dashboard.html` は[ローカルの一覧](#study)と同じ操作で絞り込める。実行の有無、登録の有無、権利判断は異なる軸。未試験理由の集計では権利保留を優先し、画面の状態欄では未登録を優先する。いずれも外部公開しない。
 - 合成データの検査には `python3 -m unittest discover -s tests/compiler -p test_progress.py -v` を使う。
 
+各追加計画のオプションは1回ずつ指定する。同じオプションを複数回指定した場合、最後の値で上書きせず、比較前に `duplicate_study` で停止する。
+
 ### 追加の識別子取得を含める場合
 
 `IDENTIFIER_STUDY` に[追加審査](verification/data/studies.json)の `L2-identifiers` に対応する非公開の計画を指定する。M14 の `L2_STUDY` も必要になる。
