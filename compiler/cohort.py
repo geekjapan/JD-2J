@@ -20,6 +20,8 @@ from tools.m0.run_lab import launch
 
 IDENTIFIERS = 'L2-identifiers'
 EXTENDED_IDENTIFIERS = ('L3-identifiers', 'L4-identifiers')
+CRAWLER_STATUS = 'crawler-status'
+STATUS_CODES = (200, 403, 404, 410, 502)
 
 
 def study_key(level, prior_l2):
@@ -27,7 +29,7 @@ def study_key(level, prior_l2):
         if level != 'L2':
             raise Rejected('unapproved_study')
         return IDENTIFIERS
-    if level in ('L1', 'L2'):
+    if level in ('L1', 'L2', CRAWLER_STATUS):
         return level
     key = f'{level}-identifiers'
     if key not in EXTENDED_IDENTIFIERS:
@@ -46,8 +48,16 @@ def reviewed(cache, path, key):
     return digest, lab.read_observation(raw)
 
 
+def assigned(key, row, entry):
+    if key == CRAWLER_STATUS:
+        return row['kind'] == 'DecrypterPlugin' and row['level'] in ('L1', 'L2', 'L4') and entry == 'isOffline'
+    return row['level'] == key.removesuffix('-identifiers') and (
+        key == row['level'] or (row['kind'] == 'HostPlugin' and entry == 'getFID')
+    )
+
+
 def check_scope(study, records, rights, level, *, prior_l2=None):
-    identifiers = study_key(level, prior_l2) != level
+    key = study_key(level, prior_l2)
     if (
         study.keys() != {'schema', 'revision', 'purpose', 'redistribution', 'entries'}
         or study['schema'] != 'comparison/1'
@@ -68,9 +78,8 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
             not row
             or owner in checked
             or (prior_l2 is not None and owner in prior_l2)
-            or (identifiers and entry != 'getFID')
+            or not assigned(key, row, entry)
             or row['scope']
-            or row['level'] != level
             or row['rights']['decision'] != 'needs-method-review'
             or item['sha256'] != row['source']['sha256']
             or item['approval'] != 'local-only'
@@ -100,7 +109,15 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
         if len({json.dumps(c, sort_keys=True) for c in item['cases']}) != len(item['cases']):
             raise Rejected('duplicate_case')
         for case in item['cases']:
-            validate_case(item, case)
+            validate_case(item, case, status_probe=key == CRAWLER_STATUS)
+        if key == CRAWLER_STATUS and (
+            item['origins'] != ['https://fixture.invalid']
+            or item['patterns'] != []
+            or item['registered'] is not None
+            or len({case['page']['body'] for case in item['cases']}) != 1
+            or tuple(case['page']['code'] for case in item['cases']) != STATUS_CODES
+        ):
+            raise Rejected('invalid_cases')
         checked[owner] = dict(
             repository='jdownloader/trunk',
             revision='r54386',
@@ -122,7 +139,7 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
     return checked
 
 
-def validate_case(item, case):
+def validate_case(item, case, *, status_probe=False):
     raw = case['url']
     entry = item['entry']
     if item['patterns'] and any(
@@ -153,7 +170,8 @@ def validate_case(item, case):
         if (
             raw != 'https://fixture.invalid/page'
             or p.keys() != {'body', 'code'}
-            or p['code'] not in (200, 404)
+            or type(p['code']) is not int
+            or p['code'] not in (STATUS_CODES if status_probe and entry == 'isOffline' else (200, 404))
             or not 0 < len(p['body'].encode()) <= 65536
             or not p['body'].isascii()
             or not p['body'].isprintable()
@@ -252,7 +270,7 @@ def valid_reference(entry, record):
     )
 
 
-def prepare(item, source, folder):
+def read_references(item, folder):
     java, responses, steps = [], [], []
     for i, case in enumerate(item['cases']):
         record = lab.read_observation((folder / f'{i}.json').read_bytes())
@@ -272,6 +290,18 @@ def prepare(item, source, folder):
             raise
         java.append(record)
         responses.append(receipt)
+    return java, responses, steps
+
+
+def check_references(item, folder, result):
+    java, responses, _ = read_references(item, folder)
+    observed = dict(java=result.get('java'), responses=result.get('responses'))
+    if not same(dict(java=java, responses=responses), observed):
+        raise Rejected('changed_receipt')
+
+
+def prepare(item, source, folder):
+    java, responses, steps = read_references(item, folder)
     original = source.read_bytes()
     if sha256(original).hexdigest() != item['source']['sha256']:
         raise Rejected('source_mismatch')

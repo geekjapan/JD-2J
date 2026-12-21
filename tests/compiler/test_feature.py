@@ -210,8 +210,7 @@ class Feature(unittest.TestCase):
         self.assertEqual(result['variants']['dsl'][0]['status'], 'not-run')
 
     def regex_fixture(self, fixtures):
-        files = []
-        for path, text in {
+        return self.java_files({
             'org/appwork/utils/Regex.java': """
 package org.appwork.utils;
 import java.util.regex.*;
@@ -229,12 +228,67 @@ public class Regex extends org.appwork.utils.Regex {
 }
 """,
             **fixtures,
-        }.items():
+        })
+
+    def java_files(self, fixtures):
+        files = []
+        for path, text in fixtures.items():
             file = self.root / path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(text.encode())
             files.append(file)
         return files
+
+    def test_crawler_status_replay(self):
+        files = self.java_files({
+            'org/appwork/utils/net/httpconnection/HTTPConnection.java': """
+package org.appwork.utils.net.httpconnection;
+public interface HTTPConnection { int getResponseCode(); }
+""",
+            'jd/http/URLConnectionAdapter.java': """
+package jd.http;
+public interface URLConnectionAdapter extends org.appwork.utils.net.httpconnection.HTTPConnection {}
+""",
+            'jd/http/Browser.java': 'package jd.http; public record Browser(URLConnectionAdapter getHttpConnection) {}',
+            'fixture/Availability.java': """
+package fixture;
+import jd.http.Browser;
+public class Availability {
+    static boolean isOffline(Browser page) {
+        int status = page.getHttpConnection().getResponseCode();
+        return status == 410 || status == 403;
+    }
+    public static void main(String[] args) {
+        System.out.print(isOffline(new Browser(() -> Integer.parseInt(args[0]))));
+    }
+}
+""",
+        })
+        subprocess.run(['javac', '-proc:none', '-d', self.root, *files], check=True, timeout=30)
+        source = files[-1].read_bytes()
+        typed = subprocess.check_output(
+            [*self.java, 'Translate', files[-1], self.root, 'r1', 'fixture.Availability', 'isOffline'], timeout=30
+        )
+        origin = 'https://fixture.invalid'
+        item = dict(
+            source=dict(self.source, file='fixture/Availability.java', sha256=sha256(source).hexdigest()),
+            entry='isOffline', kind='crawler', registered=None, patterns=[], origins=[origin], cases=[],
+        )
+        java, receipts, steps = [], [], []
+        for code in (200, 403, 404, 410, 502):
+            case = dict(url=origin + '/page', args=[], page=dict(body='test', code=code))
+            item['cases'].append(case)
+            result = subprocess.check_output([*self.java, 'fixture.Availability', str(code)], timeout=15).decode()
+            self.assertEqual(result, 'true' if code in (403, 410) else 'false')
+            java.append(dict(requests=[['GET', '/page', False]], scalar=dict(kind='bool', value=result)))
+            receipts.append([dict(code=code, sha256=sha256(b'test').hexdigest())])
+            steps.append(cohort.restore(case, receipts[-1]))
+        prepared = source, typed, java, receipts, steps
+        with tempfile.TemporaryDirectory() as tmp:
+            report = cohort.compare(item, prepared, Path(tmp), [self.compiler, self.observer])
+        self.assertEqual(report['conversion'], 'generated')
+        for runtime in ('dsl', 'wasm'):
+            self.assertEqual([trial['status'] for trial in report['variants'][runtime]], ['equal'] * 5)
 
     def test_identifier_fallback(self):
         files = self.regex_fixture({
