@@ -51,47 +51,48 @@ def common_pattern(pattern):
     return not inside
 
 
-def identifier_fallback(block):
-    # Only the null branch evaluates the second capture. An empty first match wins.
-    if block[0] != 'BLOCK' or len(block) not in (6, 7):
+def identifier_block(block):
+    # Validate the whole body so an eager capture or a write cannot bypass the null guard.
+    def check(condition):
+        require(condition, block, 'unsupported_syntax')
+
+    def capture(node):
+        return node[0] == 'METHOD_INVOCATION' and node[3] == 'capture'
+
+    check(block[0] == 'BLOCK')
+    if len(block) == 4:
+        check(block[3][0] == 'RETURN' and capture(block[3][3]))
         return block
+    check(len(block) in (6, 7))
     local, branch, *tail = block[3:]
-    if local[0] != 'VARIABLE' or branch[0] != 'IF' or branch[5] is not None:
-        return block
+    check(local[0] == 'VARIABLE' and capture(local[4]))
+    check(branch[0] == 'IF' and branch[5] is None and tail[-1][0] == 'RETURN')
     test, arm = branch[3:5]
-    if arm[0] == 'BLOCK' and len(arm) == 4:
+    if arm[0] == 'BLOCK':
+        check(len(arm) == 4)
         arm = arm[3]
 
     def same(node):
         return node[0] == 'IDENTIFIER' and node[3] == local[3]
 
-    if (
-        test[0] not in ('EQUAL_TO', 'NOT_EQUAL_TO')
-        or tail[-1][0] != 'RETURN'
-        or not any(same(x) for x in test[3:])
-        or not any(x[0] == 'NULL_LITERAL' for x in test[3:])
-    ):
-        return block
+    check(test[0] in ('EQUAL_TO', 'NOT_EQUAL_TO'))
+    check(any(same(x) for x in test[3:]) and any(x[0] == 'NULL_LITERAL' for x in test[3:]))
     original = tail[-1]
     if test[0] == 'NOT_EQUAL_TO':
-        if arm[0] != 'RETURN' or not same(arm[3]):
-            return block
+        check(arm[0] == 'RETURN' and same(arm[3]))
+        fallback = tail[0]
         if len(tail) == 1:
-            original, fallback = arm, tail[0]
+            original = arm
         else:
-            fallback = tail[0]
-    elif len(tail) == 1:
-        fallback = arm
+            check(fallback[0] == 'LOCAL_ASSIGNMENT')
     else:
-        return block
-    if not same(original[3]):
-        return block
-    if fallback[0] == 'LOCAL_ASSIGNMENT' and same(fallback[3]):
+        check(len(tail) == 1)
+        fallback = arm
+    check(same(original[3]))
+    if fallback[0] == 'LOCAL_ASSIGNMENT':
+        check(same(fallback[3]))
         fallback = ['RETURN', fallback[1], '', fallback[4]]
-    if fallback[0] != 'RETURN' or any(
-        x[0] != 'METHOD_INVOCATION' or x[3] != 'capture' for x in (local[4], fallback[3])
-    ):
-        return block
+    check(fallback[0] == 'RETURN' and capture(fallback[3]))
     missing = ['EQUAL_TO', *test[1:]]
     return [*block[:3], local, [*branch[:3], missing, fallback, None], original]
 
@@ -116,8 +117,8 @@ class Feature(Lower):
         return init + super().method(entry)
 
     def block(self, source, outer):
-        if self.method_name == 'getFID':
-            source = identifier_fallback(source)
+        if self.method_name == 'getFID' and source[0] != 'RETURN':
+            source = identifier_block(source)
         return super().block(source, outer)
 
     def regex(self, node, pattern, flags, full=False):
@@ -162,6 +163,8 @@ class Feature(Lower):
         if op == 'capture':
             require(target is not None and target[0] == 'NEW_CLASS' and args[0][0] == 'INT_LITERAL', src)
             ctor, subject, pattern = target[3:]
+            if self.method_name == 'getFID':
+                require(subject[0] == 'METHOD_INVOCATION' and subject[3] == 'matcher', src, 'unsupported_syntax')
             if ctor == 'registeredRegex' and pattern[0] == 'COMPILED_PATTERN':
                 require(self.method_name == 'getFID', src)
                 re_literal = self.regex(pattern, *pattern[3:])
@@ -232,9 +235,6 @@ class Feature(Lower):
 
     def statement(self, src, env):
         kind, _, _, *a = src
-        if self.method_name == 'getFID':
-            # A write to the link could hide in a branch the reviewed inputs never take.
-            require(kind in ('VARIABLE', 'IF', 'RETURN'), src, 'unsupported_syntax')
         if kind == 'RETURN' and self.method_name not in ('decryptIt', 'requestFileInformation'):
             if a[0][0] == 'NULL_LITERAL':
                 return [emit(src, 'observe.null'), emit(src, 'return')]

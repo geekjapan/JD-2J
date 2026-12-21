@@ -76,16 +76,20 @@ public final class Translate {
         if (!StandardCharsets.UTF_8.newEncoder().canEncode(pattern))
             throw reject(ref, "semantic mismatch: unpaired surrogate");
         int flags = args.size() == 1 ? 0 : Pattern.CASE_INSENSITIVE;
+        validatePattern(ref, pattern, flags);
+        dependencies.add(field.getEnclosingElement() + "." + field.getSimpleName());
+        dependencies.add(signature(TreePath.getPath(unit, call)));
+        return List.of("COMPILED_PATTERN", position(ref), "java.util.regex.Pattern", pattern, flags);
+    }
+
+    private void validatePattern(Tree ref, String pattern, int flags) {
         if (pattern.length() > 1024) throw reject(ref, "semantic mismatch: regex");
         try {
-            // Java initializes both static fields, even when the first capture wins.
+            // A malformed Java expression can be valid literal text in RE2.
             Pattern.compile(pattern, flags);
         } catch (PatternSyntaxException invalid) {
             throw reject(ref, "semantic mismatch: regex");
         }
-        dependencies.add(field.getEnclosingElement() + "." + field.getSimpleName());
-        dependencies.add(signature(TreePath.getPath(unit, call)));
-        return List.of("COMPILED_PATTERN", position(ref), "java.util.regex.Pattern", pattern, flags);
     }
 
     private boolean patternQualifier(MemberSelectTree node) {
@@ -225,8 +229,12 @@ public final class Translate {
             case NewClassTree c -> {
                 if (c.getClassBody() != null || c.getEnclosingExpression() != null)
                     throw reject(tree, "unsupported class");
-                node.add(operation(path));
+                String op = operation(path);
+                node.add(op);
                 c.getArguments().forEach(a -> node.add(lower(path, a)));
+                if (op.equals("textRegex") && node.getLast() instanceof List<?> pattern
+                        && pattern.getFirst().equals("STRING_LITERAL"))
+                    validatePattern(tree, (String)pattern.getLast(), Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
             }
             case MethodInvocationTree call -> {
                 String op = operation(path);

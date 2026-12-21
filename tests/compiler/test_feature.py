@@ -253,9 +253,7 @@ import java.util.regex.Pattern;
 public class Catalog {
     %s
     String getFID(DownloadLink link) {
-        String id = new Regex(link.getPluginPatternMatcher(), %s).getMatch(1);
         %s
-        return %s;
     }
     public static void main(String[] args) {
         String id = new Catalog().getFID(new DownloadLink(args[0]));
@@ -278,7 +276,9 @@ public class Catalog {
 
         def compile_case(body, approved=patterns, declarations='', result_expr='id'):
             first = 'FIRST' if declarations else '"/(item)/([a-z]*)/"'
-            source.write_bytes((code % (declarations, first, body, result_expr)).encode())
+            capture = f'new Regex(link.getPluginPatternMatcher(), {first}).getMatch(1)'
+            method = f'return {capture};' if body is None else f'String id = {capture}; {body} return {result_expr};'
+            source.write_bytes((code % (declarations, method)).encode())
             subprocess.run(['javac', '-proc:none', '-d', self.root, *files, source], check=True, timeout=30)
             result = subprocess.run(
                 [*self.java, 'Translate', source, self.root, 'r1', 'fixture.Catalog', 'getFID'],
@@ -293,6 +293,7 @@ public class Catalog {
             )[0]
 
         for body, reviewed, declarations, result_expr in (
+            (None, compiled[:1], fields, 'id'),
             ('if (id == null) { ' + fallback + ' }', patterns, '', 'id'),
             ('if (null != id) return id; ' + fallback, patterns, '', 'id'),
             (early, compiled, fields, 'id'),
@@ -304,16 +305,17 @@ public class Catalog {
             ),
         ):
             program = compile_case(body, reviewed, declarations, result_expr)
-            steps = program['functions'][0]['body']
-            self.assertEqual([s['op'] for s in steps], ['let', 'if', 'observe.optional', 'return'])
-            self.assertEqual(steps[1]['args'][0]['op'], 'is.null')
-            self.assertEqual(steps[1]['body'][0]['args'][0]['op'], 'capture')
+            if body is not None:
+                steps = program['functions'][0]['body']
+                self.assertEqual([s['op'] for s in steps], ['let', 'if', 'observe.optional', 'return'])
+                self.assertEqual(steps[1]['args'][0]['op'], 'is.null')
+                self.assertEqual(steps[1]['body'][0]['args'][0]['op'], 'capture')
             raw, dsl, _ = generate(self.compiler, program)
             binaries = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
             for path, expected in (
                 ('item/Blue/old/42/', 'text=Blue'),
                 ('item//old/42/', 'text='),
-                ('old/42/', 'text=42'),
+                ('old/42/', 'null' if body is None else 'text=42'),
                 ('OLD/42/', 'null' if declarations else 'text=42'),
                 ('unmatched/', 'null'),
             ):
@@ -339,13 +341,14 @@ public class Catalog {
             compile_case('if (id == null) ' + fallback, patterns[:1])
         with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
             compile_case(early, patterns, fields)
-        with self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
-            compile_case(
-                'if (id == null) { link.setUrlDownload("https://fixture.invalid/changed"); '
-                'return new Regex(link.getPluginPatternMatcher(), OTHER).getMatch(0); }',
-                compiled,
-                fields,
-            )
+        other = 'new Regex(link.getPluginPatternMatcher(), OTHER).getMatch(0)'
+        for body in (
+            'if (id == null) { link.setUrlDownload("https://fixture.invalid/changed"); return ' + other + '; }',
+            'String backup = ' + other + '; if (id == null) return backup;',
+            'if (id == null || true) return ' + other + ';',
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
+                compile_case(body, compiled, fields)
         for body in ('if (link != null) return id;', 'if (id == null) id = null;'):
             with self.subTest(body=body), self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
                 compile_case(body, patterns[:1])
@@ -353,6 +356,8 @@ public class Catalog {
         invalid = '/old/(a{b})/'
         with self.assertRaisesRegex(Rejected, 'semantic_mismatch at'):
             compile_case(early, [compiled[0], (invalid, 0)], fields.replace(patterns[1][0], invalid))
+        with self.assertRaisesRegex(Rejected, 'semantic_mismatch at'):
+            compile_case('if (id == null) ' + fallback.replace(patterns[1][0], invalid), [patterns[0], (invalid, 34)])
         for altered in (
             fields.replace('static final', 'static'),
             fields.replace('static final', 'final'),
