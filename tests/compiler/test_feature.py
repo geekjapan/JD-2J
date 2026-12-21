@@ -348,6 +348,7 @@ class Policy{declaration} {{
                     tree, source.read_bytes(), meta, [origin], 'demo', entry, 'hoster'
                 )[0]
 
+            program = convert(result.stdout)
             for ref in ('jd.plugins.Account.unknown()boolean', None):
                 tree = json.loads(result.stdout)
                 deps = tree[4][0][-1]
@@ -379,7 +380,7 @@ class Policy{declaration} {{
                 leaf[:] = [kind, leaf[1], typ, value]
                 with self.subTest(value=value), self.assertRaises(Rejected):
                     convert(json.dumps(tree).encode())
-            return convert(result.stdout)
+            return program
 
         guard = 'profile != null && profile.getType() == AccountType.LIFETIME'
         local = 'AccountType tag = profile != null ? profile.getType() : null; '
@@ -425,6 +426,13 @@ class Policy{declaration} {{
                 packet[rt] = b64encode(artifact).decode()
                 with self.assertRaisesRegex(Rejected, 'runtime_denied'):
                     invoke(self.observer, packet, '-feature')
+
+        literal, other = ('0', '1') if chunks else ('false', 'true')
+        for tail in (f'return {literal};', f'if ({guard}) return {other}; else return {literal};'):
+            with self.assertRaisesRegex(Rejected, 'unsupported_control_flow'):
+                compile_policy(f'if ({guard}) return {literal}; else {tail}')
+        with self.assertRaisesRegex(Rejected, 'limit'):
+            compile_policy(f'if ({guard}) return {other}; else ' * 34 + f'return {literal};')
 
         legacy = subprocess.run(
             ['java', '-Djd2j.typed=true', '-cp', self.root, 'Translate', source, self.root,

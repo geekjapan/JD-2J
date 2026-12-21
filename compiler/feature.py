@@ -153,6 +153,19 @@ class Feature(Lower):
         body = super().method(entry)
         if name in POLICY_RESULTS:
             require(source[0] == 'BLOCK' and not source[2] and len(source) == 4 and source[3][0] == 'IF', source)
+            def visit(node, modes):
+                require(bool(modes), node, 'unsupported_control_flow')
+                if node[0] == 'RETURN':
+                    return {node[3][3]}
+                test, yes, no = node[3:]
+                def matching(cond):
+                    if cond[0] == 'ACCOUNT_IS':
+                        return {cond[3]}
+                    return matching(cond[3]) | matching(cond[4])
+                selected = matching(test)
+                return visit(yes, modes & selected) | visit(no, modes - selected)
+
+            require(len(visit(source[3], set(ACCOUNT_MODES))) > 1, source, 'unsupported_control_flow')
             require(len(self.policy_forms) == 1, source, 'unsupported_syntax')
             require(sorted(self.policy_refs) == entry[5], source, 'unresolved_dependency')
         return init + body

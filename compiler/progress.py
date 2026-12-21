@@ -202,19 +202,27 @@ def run(
         ('L1', previous, low.with_name(low.name + '-regression'), mapped['summary']['regression']),
         ('L2', current, high, latest),
     ]
+    receipts = {}
     for key, path, extra, additional in pending:
         level = key.removesuffix('-identifiers')
-        outcome = cohort.run(*inputs, path, additional[0], extra, level, prior_l2=l2 if level == 'L2' else None)
+        outcome = cohort.run(
+            *inputs, path, additional[0], extra, level, prior_l2=l2 if level == 'L2' else None, receipts=receipts
+        )
         runs.append((key, additional, extra, outcome))
     groups = {}
     reviews = {'entries': mapped['review']}
     for key, (digest, plan), path, expected in runs:
         coverage.private_input(cache, path, tree=True)
-        report = batch.read(path / 'results.json')
+        if key in cohort.POLICIES:
+            report = cohort.policy_report(path, receipts[key])
+        else:
+            report = batch.read(path / 'results.json')
         if report['review'] != digest or report['summary'] != expected:
             raise Rejected('changed_receipt')
         for i, item in enumerate(plan['entries']):
-            cohort.check_references(item, path / str(i), report['results'].get(item['owner'], {}))
+            cohort.check_references(
+                item, path / str(i), report['results'].get(item['owner'], {}), receipts.get(key)
+            )
         groups[key] = plan, report
         reviews[key] = digest
     coverage.private_input(cache, low, tree=True)

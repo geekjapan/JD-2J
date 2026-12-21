@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from compiler import batch, coverage, dashboard, driver, feature, lab, survey
 from compiler.lower import Rejected
 from tools.m0.lab import features
+from tools.m0.mirror import files
 from tools.m0.run_lab import launch
 
 IDENTIFIERS = 'L2-identifiers'
@@ -328,10 +329,17 @@ def valid_reference(entry, record):
     )
 
 
-def read_references(item, folder):
+def checked_bytes(path, hashes):
+    data = path.read_bytes()
+    if hashes is not None and hashes.get(path.parent.name + '/' + path.name) != sha256(data).hexdigest():
+        raise Rejected('changed_receipt')
+    return data
+
+
+def read_references(item, folder, hashes=None):
     java, responses, steps = [], [], []
     for i, case in enumerate(item['cases']):
-        record = lab.read_observation((folder / f'{i}.json').read_bytes())
+        record = lab.read_observation(checked_bytes(folder / f'{i}.json', hashes))
         try:
             if record.pop('receipt', None) != features.receipt(item, case, record):
                 raise Rejected('changed_reference')
@@ -352,8 +360,8 @@ def read_references(item, folder):
     return java, responses, steps
 
 
-def check_references(item, folder, result):
-    java, responses, _ = read_references(item, folder)
+def check_references(item, folder, result, hashes=None):
+    java, responses, _ = read_references(item, folder, hashes)
     observed = dict(java=result.get('java'), responses=result.get('responses'))
     if not same(dict(java=java, responses=responses), observed):
         raise Rejected('changed_receipt')
@@ -369,7 +377,7 @@ def prepare(item, source, folder):
     return *translation(item, source, folder), *observed
 
 
-def translation(item, source, folder):
+def translation(item, source, folder, hashes=None):
     original = source.read_bytes()
     if sha256(original).hexdigest() != item['source']['sha256']:
         raise Rejected('source_mismatch')
@@ -377,12 +385,12 @@ def translation(item, source, folder):
     if refused.exists() == tree.exists():
         raise Rejected('invalid_translation_receipt')
     if refused.exists():
-        data = refused.read_bytes()
+        data = checked_bytes(refused, hashes)
         if not features.DIAGNOSTIC.fullmatch(data):
             raise Rejected('invalid_translation_receipt')
         translation = driver.diagnose(data)
     else:
-        translation = tree.read_bytes()
+        translation = checked_bytes(tree, hashes)
     return original, translation
 
 
@@ -423,7 +431,7 @@ def refusal_allowed(entry, reason):
         'semantic_mismatch',
         'unresolved_dependency',
         'unreachable',
-    ) or (entry in feature.POLICY_RESULTS and reason in ('invalid_tree', 'unsupported', 'invalid', 'limit'))
+    ) or (entry in feature.POLICY_RESULTS and reason in ('unsupported', 'invalid', 'limit'))
 
 
 def compile_method(item, original, typed, folder, tools):
@@ -484,27 +492,33 @@ def replay_method(item, compiled, observed, tools):
     return dict(result, java=java, responses=responses, variants=results)
 
 
-def compare_policies(cache, study, entries, tools, temp):
+def compare_policies(cache, study, entries, tools, temp, hashes):
     compiled = []
     for item, source, folder in entries:
-        original, typed = translation(item, source, folder)
+        original, typed = translation(item, source, folder, hashes)
         if {p.name for p in folder.iterdir()} not in ({'rejected'}, {'method.typed'}):
             raise Rejected('unexpected_reference')
-        compiled.append(compile_method(item, original, typed, folder, tools))
+        ready = compile_method(item, original, typed, folder, tools)
+        compiled.append(ready)
+        for name, digest in ready[0].get('hashes', {}).items():
+            if name != 'typed':
+                hashes[f'{folder.name}/module.{name}'] = digest
     mask = ''.join('1' if result['conversion'] == 'generated' else '0' for result, _, _ in compiled)
     if '1' in mask:
         # The second lab gets the same pinned plan and only the indices with both binaries.
         destination = entries[0][2].parent
         refs = destination.with_name(destination.name + '-references')
-        launch(cache, 'features', refs, study=study, policy_mask=mask)
+        observed = launch(cache, 'features', refs, study=study, policy_mask=mask)
         coverage.private_input(cache, refs, tree=True)
         expected = {'guard.json'} | {str(i) for i, flag in enumerate(mask) if flag == '1'}
         guard = destination / 'guard.json'
         if (
             {f.name for f in refs.iterdir()} != expected
+            or observed['guard.json'] != hashes['guard.json']
             or (refs / 'guard.json').read_bytes() != guard.read_bytes()
         ):
             raise Rejected('unexpected_reference')
+        hashes.update(observed)
         for i, (item, _, folder) in enumerate(entries):
             if mask[i] == '0':
                 continue
@@ -520,7 +534,7 @@ def compare_policies(cache, study, entries, tools, temp):
         if ready[0]['conversion'] == 'refused':
             result = dict(ready[0], reference='not-run', java=[], responses=[], variants=not_run(len(item['cases'])))
         else:
-            result = replay_method(item, ready, read_references(item, folder), tools)
+            result = replay_method(item, ready, read_references(item, folder, hashes), tools)
         outcomes[item['owner']] = result
     return outcomes
 
@@ -578,7 +592,16 @@ def finalize(study, outcomes):
     return dict(classes=len(outcomes), verified=verified, variants=totals)
 
 
-def run(cache, inventory, ledger, edges, comparison, study, digest, destination, level, *, prior_l2=None):
+def policy_report(path, hashes):
+    raw = (path / 'results.json').read_bytes()
+    if sha256(raw).hexdigest() != hashes['results.json'] or files(path) != hashes:
+        raise Rejected('changed_receipt')
+    return json.loads(raw)
+
+
+def run(
+    cache, inventory, ledger, edges, comparison, study, digest, destination, level, *, prior_l2=None, receipts=None,
+):
     os.umask(0o077)
     survey.private_output(cache, destination)
     expected, plan = reviewed(cache, study, study_key(level, prior_l2))
@@ -594,7 +617,7 @@ def run(cache, inventory, ledger, edges, comparison, study, digest, destination,
     approved = check_scope(plan, records, rights, level, prior_l2=previous)
     if batch.digest(study) != digest:
         raise Rejected('changed_review')
-    launch(cache, 'features', destination, study=(study, digest))
+    hashes = launch(cache, 'features', destination, study=(study, digest))
     coverage.private_input(cache, destination, tree=True)
     entries = []
     for i, item in enumerate(plan['entries']):
@@ -605,15 +628,25 @@ def run(cache, inventory, ledger, edges, comparison, study, digest, destination,
     with TemporaryDirectory(dir=cache) as directory:
         tools = driver.build(Path(directory))
         if level in POLICIES:
-            outcomes = compare_policies(cache, (study, digest), entries, tools, Path(directory))
+            outcomes = compare_policies(cache, (study, digest), entries, tools, Path(directory), hashes)
         else:
             prepared = [(item, prepare(item, source, folder), folder) for item, source, folder in entries]
             outcomes = {item['owner']: compare(item, data, folder, tools) for item, data, folder in prepared}
     summary = finalize(plan, outcomes)
-    with (destination / 'results.json').open('x') as out:
-        json.dump(dict(review=digest, results=outcomes, summary=summary), out, sort_keys=True)
-    with (destination / 'dashboard.html').open('x', encoding='utf-8', newline='\n') as out:
-        out.write(dashboard.render(records, plan['entries'], outcomes))
+    report = dict(review=digest, results=outcomes, summary=summary)
+    for name, data in (
+        ('results.json', json.dumps(report, sort_keys=True).encode()),
+        ('dashboard.html', dashboard.render(records, plan['entries'], outcomes).encode()),
+    ):
+        with (destination / name).open('xb') as out:
+            out.write(data)
+        if level in POLICIES:
+            hashes[name] = sha256(data).hexdigest()
+    if level in POLICIES:
+        if files(destination) != hashes:
+            raise Rejected('changed_receipt')
+        if receipts is not None:
+            receipts[level] = hashes
     if summary['verified'] != summary['classes']:
         raise Rejected('partial_comparison')
     return summary

@@ -527,7 +527,9 @@ class Cohort(unittest.TestCase):
                     self.assertEqual(cohort.compare(selected, prepared, folder, None)['conversion'], 'refused')
                     continue
                 with patch.object(cohort, 'launch') as launch:
-                    results = cohort.compare_policies(root, None, [(selected, source, folder)], None, root)
+                    results = cohort.compare_policies(
+                        root, None, [(selected, source, folder)], None, root, cohort.files(root / 'out')
+                    )
                     launch.assert_not_called()
                 record = results[item['owner']]
                 self.assertEqual(record['conversion'], 'refused')
@@ -581,6 +583,23 @@ class Cohort(unittest.TestCase):
                 for call in reference.call_args_list:
                     self.assertEqual(call.args[0], items[1])
 
+    def test_policy_report_keeps_execution_receipts(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '0').mkdir()
+            for name in ('results.json', 'guard.json', '0/method.typed', '0/module.dsl', '0/module.wasm', '0/0.json'):
+                (root / name).write_bytes(b'{}')
+            hashes = cohort.files(root)
+            self.assertEqual(cohort.policy_report(root, hashes), {})
+            for name in hashes:
+                with self.subTest(name=name):
+                    path = root / name
+                    path.write_bytes(b'{"changed":true}')
+                    self.assertRaisesRegex(Rejected, 'changed_receipt', cohort.policy_report, root, hashes)
+                    if name.startswith('0/'):
+                        self.assertRaisesRegex(Rejected, 'changed_receipt', cohort.checked_bytes, path, hashes)
+                    path.write_bytes(b'{}')
+
     def test_policy_generation_before_reference(self):
         plan, records, _ = sample()
         plan['entries'] = plan['entries'][:5]
@@ -617,14 +636,22 @@ class Cohort(unittest.TestCase):
                         row['receipt'] = features.receipt(entries[i][0], case, row)
                         (folder / f'{j}.json').write_text(json.dumps(row))
 
+                return cohort.files(out)
+
             program = dict(manifest=dict(methods=['check_availability']))
             ready = program, {}
             data = b'ir', b'dsl', 0
-            args = root, ('plan', 'digest'), entries, ('compiler', 'executor'), stage
+            args = root, ('plan', 'digest'), entries, ('compiler', 'executor'), stage, cohort.files(destination)
+            with (
+                patch.object(cohort, 'launch') as never,
+                patch.object(feature, 'translate', side_effect=Rejected('invalid_tree')),
+            ):
+                self.assertRaisesRegex(Rejected, 'invalid_tree', cohort.compare_policies, *args)
+                never.assert_not_called()
             with (
                 patch.object(cohort, 'launch', side_effect=references) as launch,
                 patch.object(cohort.coverage, 'private_input'),
-                patch.object(feature, 'translate', side_effect=[ready, Rejected('invalid_tree'), ready, ready, ready]),
+                patch.object(feature, 'translate', side_effect=[ready, Rejected('limit'), ready, ready, ready]),
                 patch.object(cohort.driver, 'generate', side_effect=[data, Rejected('unsupported_api'), data, data]),
                 patch.object(cohort.driver, 'wasm', side_effect=[b'wasm', Rejected('unsupported'), b'wasm']) as wasm,
                 patch.object(cohort, 'observe', side_effect=lambda *a: dict(status='equal', result=a[-1])) as observe,
@@ -646,7 +673,7 @@ class Cohort(unittest.TestCase):
                 patch.object(cohort.driver, 'wasm', side_effect=Rejected('backend_failure')),
             ):
                 with self.assertRaisesRegex(Rejected, 'backend_failure'):
-                    cohort.compare_policies(root, None, entries[1:2], args[3], stage)
+                    cohort.compare_policies(root, None, entries[1:2], args[3], stage, args[5])
                 launch.assert_not_called()
             self.assertRaisesRegex(Rejected, 'unexpected_reference', cohort.compare_policies, *args)
 
