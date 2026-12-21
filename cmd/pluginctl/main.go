@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -133,6 +134,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) (resul
 }
 
 func publicError(err error) error {
+	if errors.Is(err, download.ErrDisk) {
+		return api.Unavailable
+	}
+	if errors.Is(err, download.ErrState) {
+		return api.Conflict
+	}
 	switch err {
 	case broker.Mismatch("cookie"), broker.Mismatch("requests"):
 		return err

@@ -88,16 +88,17 @@ class Distribution(unittest.TestCase):
         args = (target, runtime, self.head, authorization(target, runtime, self.head), self.builder)
         public, signer = (self.next_key, self.next_signer) if rotate else (self.public, self.signer)
         permit = release_id(public, request(*args, **options))
-        return package(*args, lambda data: self.sign(data, signer), public=public, permit=permit, **options)
+        def sign(key, data):
+            self.assertEqual(key, public)
+            return self.sign(data, signer)
+
+        return package(*args, sign, public=public, permit=permit, **options)
 
     def test_release_authority(self):
         target = self.results[0]
         authority = authorization(target, 'dsl', self.head)
         other = deepcopy(target)
         other['record']['license_text'] += ' edited'
-
-        def forbidden(_):
-            self.fail('signed without approval')
 
         for result, approval in [
             (dict(status='held'), authority),
@@ -109,21 +110,10 @@ class Distribution(unittest.TestCase):
             (other, authority),
             (self.results[1], authority),
         ]:
-            with self.assertRaises(Rejected):
-                package(
-                    result,
-                    'dsl',
-                    self.head,
-                    approval,
-                    self.builder,
-                    forbidden,
-                    public=self.public,
-                    permit=None,
-                    sequence=1,
-                    issued=10,
-                    expires=100,
-                    rollout=10,
-                )
+            reason = 'untested_update' if result['status'] == 'held' else 'unsigned_update'
+            with self.assertRaisesRegex(Rejected, reason):
+                request(result, 'dsl', self.head, approval, self.builder,
+                        sequence=1, issued=10, expires=100, rollout=10)
 
     def test_release_decision(self):
         target = self.results[0]
@@ -133,8 +123,12 @@ class Distribution(unittest.TestCase):
         for field, value in [('public', '0' * 64), ('sequence', 3), ('issued', 11), ('expires', 101),
                              ('rollout', 50), ('rollback_of', 2), ('permit', None)]:
             with self.subTest(field=field), self.assertRaisesRegex(Rejected, 'unapproved_release'):
-                package(*args, lambda _: self.fail('stale approval sent to signer'),
+                package(*args, lambda *_: self.fail('stale approval sent to signer'),
                         **(dict(terms, public=self.public, permit=permit) | {field: value}))
+
+        for sign in (lambda _, raw: self.sign(raw, self.next_signer), lambda _, raw: self.sign(raw + b' ')):
+            with self.assertRaisesRegex(Rejected, 'denied'):
+                package(*args, sign, public=self.public, permit=permit, **terms)
 
     def test_crawler_registry(self):
         binary = sha256(self.client.read_bytes()).hexdigest()
@@ -150,7 +144,7 @@ class Distribution(unittest.TestCase):
         stable = self.root / ('stable-' + runtime)
         stable.mkdir(mode=0o700)
 
-        def client(action, *args, data=b'', fail=False, cohort=0, dest=folder, key=self.public):
+        def client(action, *args, data=b'', fail=False, cohort=0, dest=folder, key=self.public, reason=None):
             cmd = [
                 self.client,
                 action,
@@ -175,6 +169,8 @@ class Distribution(unittest.TestCase):
             if fail:
                 self.assertEqual(result.stdout, b'')
                 self.assertNotIn(ORIGIN.encode(), result.stderr)
+                if reason:
+                    self.assertEqual(result.stderr.strip(), reason)
             return result.stdout
 
         def active(version):
@@ -203,7 +199,7 @@ class Distribution(unittest.TestCase):
         blocked.mkdir(mode=0o700)
         client('install', '-sha256', sha256(one).hexdigest(), data=one, dest=blocked)
         client('reject', '-revision', '2', dest=blocked)
-        client('install', data=two, dest=blocked, fail=True)
+        client('install', data=two, dest=blocked, fail=True, reason=b'denied')
         self.assertEqual(json.loads(client('crawl', ORIGIN + '/old/check', dest=blocked)), [ORIGIN + '/v1/check'])
         client('crawl', 'https://outside.example/old/a', fail=True)
         client('install', data=two, cohort=10, fail=True)

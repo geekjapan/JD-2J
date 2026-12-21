@@ -73,7 +73,8 @@ class Delivery:
         self.head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
         self.signed = 0
 
-    def sign(self, data):
+    def sign(self, public, data):
+        require(public == self.public, 'unexpected signer')
         self.signer.send(b64encode(data).decode())
         self.signed += 1
         return b64decode(self.signer.line(), validate=True)
@@ -163,3 +164,4 @@ class Delivery:
             save(peer, first, 3, restored)
         print(f'tracked-update {runtime} approvals=3 stale=403 tamper=retained replay=denied recovery=3 '
               f'elapsed_us={(time.monotonic_ns()-started)//1000}', flush=True)
+        return lambda: check_stage('current', restored)

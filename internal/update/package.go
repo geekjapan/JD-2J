@@ -153,9 +153,16 @@ func (policy Policy) Valid() bool {
 		strings.HasPrefix(policy.Origin, "https://") && permissions.Validate() == nil
 }
 
+// VerifySignature checks the signer of a crawler package. Installation also validates its contents.
+func VerifySignature(key ed25519.PublicKey, raw []byte) bool {
+	return len(key) == ed25519.PublicKeySize && len(raw) <= MaxBytes &&
+		len(raw) > ed25519.SignatureSize+len(domain) &&
+		bytes.HasPrefix(raw[ed25519.SignatureSize:], []byte(domain)) &&
+		ed25519.Verify(key, raw[ed25519.SignatureSize:], raw[:ed25519.SignatureSize])
+}
+
 func (policy Policy) open(raw []byte) (Draft, api.Plugin, error) {
-	if len(raw) > MaxBytes || len(raw) <= ed25519.SignatureSize+len(domain) || !policy.Valid() ||
-		!ed25519.Verify(policy.Key, raw[ed25519.SignatureSize:], raw[:ed25519.SignatureSize]) {
+	if !policy.Valid() || !VerifySignature(policy.Key, raw) {
 		return Draft{}, nil, api.Denied
 	}
 	body := raw[ed25519.SignatureSize:]

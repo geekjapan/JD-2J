@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"strconv"
+
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 // Registry rows share the queue's private directory and synchronous SQLite commits.
@@ -53,7 +55,7 @@ func withheld(ctx context.Context, db registryReader, slot string, a Admission) 
 		return ErrDisk
 	}
 	if blocked {
-		return ErrState
+		return api.Denied
 	}
 	return nil
 }

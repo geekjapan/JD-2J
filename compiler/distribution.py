@@ -59,7 +59,9 @@ def package(result, runtime, head, approval, builder, sign, *, public, permit, *
     raw = request(result, runtime, head, approval, builder, **terms)
     if not isinstance(permit, str) or release_id(public, raw) != permit:
         raise Rejected('unapproved_release')
-    signature = sign(raw)
+    signature = sign(public, raw)
     if not isinstance(signature, bytes) or len(signature) != 64:
         raise Rejected('missing_signature')
-    return signature + raw
+    signed = signature + raw
+    invoke(builder.compiler, signed, '-verify-package', public)
+    return signed

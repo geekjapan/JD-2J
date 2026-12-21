@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 func TestActivationConflict(t *testing.T) {
@@ -136,7 +138,7 @@ func TestRegistryDecisions(t *testing.T) {
 	if err = db.WithholdRevision(ctx, slot, 1, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.Activate(ctx, slot, 1, two, candidate, ok); !errors.Is(err, ErrState) {
+	if err = db.Activate(ctx, slot, 1, two, candidate, ok); !errors.Is(err, api.Denied) {
 		t.Fatal("admission changed after probe", err)
 	}
 	candidate.Revision = 3
@@ -159,7 +161,7 @@ func TestRegistryDecisions(t *testing.T) {
 	if err = db.Activate(ctx, slot, 1, two, candidate, ok); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.CheckAdmission(ctx, slot, old); err != ErrState {
+	if err = db.CheckAdmission(ctx, slot, old); err != api.Denied {
 		t.Fatal("key still allowed", err)
 	}
 	if err = db.WithholdRevision(ctx, slot, 1, 3); err != ErrState {

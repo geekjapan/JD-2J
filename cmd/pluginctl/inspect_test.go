@@ -7,8 +7,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/geekjapan/JD-2J/internal/download"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
+
+func TestRegistryErrors(t *testing.T) {
+	for in, want := range map[error]error{download.ErrDisk: api.Unavailable, download.ErrState: api.Conflict, api.Denied: api.Denied} {
+		if got := publicError(in); got != want {
+			t.Fatalf("want %v, got %v", want, got)
+		}
+	}
+}
 
 func TestInspectionCLI(t *testing.T) {
 	const query = `{"url":"https://source.example/in","method":"check_availability","replay":{"steps":[{"url":"https://source.example/in","code":200}],"clock_ms":1}}`

@@ -218,23 +218,34 @@ def trial(root, lab, delivery=None):
             original = report['results'][MAPPER]
             if original['record']['source']['sha256'] != child['record']['source']['sha256']:
                 raise RuntimeError('unexpected local child edit')
-            repeat, builder = compare(new, latest)
-            if repeat['results'] != update['results']:
-                raise RuntimeError('unstable approved comparison')
             rejected, _ = compare(new, latest, regression=True)
             if (rejected['outcomes'] != {'manual_review': 2, 'differential_failure': 1}
                     or rejected['tracking_ms'] is not None or 'payloads' in rejected['results'][MAPPER]):
                 raise RuntimeError('regression promoted')
             print('svn-regression refused=1 manual_review=2 generated=0 tracking_ms=unmeasured '
                   f'failure_ns={rejected["rebuild_ns"]["differential_failure"]}')
-            for runtime in ('dsl', 'wasm'):
-                delivery.exercise(runtime, builder, original, child)
-            signed = delivery.signed
-            result = poll(latest.pin)
-            if (result['current'] != 3 or result['requires_review'] or signed != 8
-                    or delivery.signed != signed or len(delivery.events) != 6):
-                raise RuntimeError('unexpected new work')
-            print(f'svn-current revision=3 changes=0 new_signatures=0 poll_us={result["poll_ns"]//1000}')
+            checks = []
+
+            def run_once(previous):
+                status = poll(previous.pin)
+                if status['current'] != latest.pin['revision']:
+                    raise RuntimeError('unapproved revision')
+                if status['requires_review']:
+                    repeat, builder = compare(previous, latest)
+                    if repeat['results'] != update['results']:
+                        raise RuntimeError('unstable approved comparison')
+                    for runtime in ('dsl', 'wasm'):
+                        checks.append(delivery.exercise(runtime, builder, original, repeat['results'][MAPPER]))
+                return status
+
+            run_once(new)
+            result = run_once(latest)
+            if (result['requires_review'] or result['pinned'] != 3 or len(checks) != 2
+                    or delivery.signed != 8 or len(delivery.events) != 6):
+                raise RuntimeError('unexpected delivery counts')
+            for check_stage in checks:
+                check_stage()
+            print(f'svn-current revision=3 changes=0 new_signatures=0 retained=2 poll_us={result["poll_ns"]//1000}')
     try:
         poll(latest.pin)
     except subprocess.CalledProcessError:
