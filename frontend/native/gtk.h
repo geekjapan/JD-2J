@@ -57,7 +57,6 @@ static int nw_add(int id,int kind,const char *s,int x,int y,int w,int h) {
         gtk_label_set_ellipsize(GTK_LABEL(v),PANGO_ELLIPSIZE_END);
         if(kind==Heading) {
             PangoAttrList *attrs=pango_attr_list_new();
-            pango_attr_list_insert(attrs,pango_attr_weight_new(PANGO_WEIGHT_BOLD));
             pango_attr_list_insert(attrs,pango_attr_scale_new(1.25));
             gtk_label_set_attributes(GTK_LABEL(v),attrs);
             pango_attr_list_unref(attrs);
