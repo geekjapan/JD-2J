@@ -118,3 +118,15 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 - `progress-01/index.json` は同じ1,782候補について、M11 までの機能一致と M14 での累計、対象メソッド数（M0 の準備用メソッドを含む）、入力数、権利、未確認の理由を記録する。`translated_classes` は1つでも変換成功、`refused_only` は変換を試みて全件拒否、`not_attempted` は変換試行なし。拡張前は `translated_before`、`refused_only_before`、`not_attempted_before` で対応する候補数を保持する。M13 で同じクラスの他の入口が拒否された数も残す。機能を比較できた候補でも、クラス全体の互換性と Java 必須性は未測定のまま扱う。
 - 8ディレクトリを別名で再生成し、相対パス・ハッシュと各試験の件数を照合する。`progress-01/dashboard.html` は[ローカルの一覧](#study)と同じ操作で絞り込める。実行の有無、登録の有無、権利判断は異なる軸。未試験理由の集計では権利保留を優先し、画面の状態欄では未登録を優先する。いずれも外部公開しない。
 - 合成データの検査には `python3 -m unittest discover -s tests/compiler -p test_progress.py -v` を使う。
+
+### 追加の識別子取得を含める場合
+
+`IDENTIFIER_STUDY` に[追加審査](verification/data/studies.json)の `L2-identifiers` に対応する非公開の計画を指定する。M14 の `L2_STUDY` も必要になる。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-02" --identifiers "$IDENTIFIER_STUDY"
+```
+
+追加分は L2 Hoster の `getFID` に限る。既存の審査計画を差し替えたり、既に検査したクラスを重ねたり、変換専用の宣言位置や署名を指定したりすると、追加の Java 実行前に停止する。
+
+`progress-02-identifiers` を含む9ディレクトリを新規に生成する。集計の `before` は M14 までの機能一致を表す。オプションを省略すると従来の8ディレクトリと M11 基準の集計を再生成できる。どちらも `reviews` には実際に使った計画のダイジェストだけを残す。

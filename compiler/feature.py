@@ -51,6 +51,51 @@ def common_pattern(pattern):
     return not inside
 
 
+def identifier_fallback(block):
+    # Only the null branch evaluates the second capture. An empty first match wins.
+    if block[0] != 'BLOCK' or len(block) not in (6, 7):
+        return block
+    local, branch, *tail = block[3:]
+    if local[0] != 'VARIABLE' or branch[0] != 'IF' or branch[5] is not None:
+        return block
+    test, arm = branch[3:5]
+    if arm[0] == 'BLOCK' and len(arm) == 4:
+        arm = arm[3]
+
+    def same(node):
+        return node[0] == 'IDENTIFIER' and node[3] == local[3]
+
+    if (
+        test[0] not in ('EQUAL_TO', 'NOT_EQUAL_TO')
+        or tail[-1][0] != 'RETURN'
+        or not any(same(x) for x in test[3:])
+        or not any(x[0] == 'NULL_LITERAL' for x in test[3:])
+    ):
+        return block
+    original = tail[-1]
+    if test[0] == 'NOT_EQUAL_TO':
+        if arm[0] != 'RETURN' or not same(arm[3]):
+            return block
+        if len(tail) == 1:
+            original, fallback = arm, tail[0]
+        else:
+            fallback = tail[0]
+    elif len(tail) == 1:
+        fallback = arm
+    else:
+        return block
+    if not same(original[3]):
+        return block
+    if fallback[0] == 'LOCAL_ASSIGNMENT' and same(fallback[3]):
+        fallback = ['RETURN', fallback[1], '', fallback[4]]
+    if fallback[0] != 'RETURN' or any(
+        x[0] != 'METHOD_INVOCATION' or x[3] != 'capture' for x in (local[4], fallback[3])
+    ):
+        return block
+    missing = ['EQUAL_TO', *test[1:]]
+    return [*block[:3], local, [*branch[:3], missing, fallback, None], original]
+
+
 class Feature(Lower):
     signatures = SIGNALS
     features = True
@@ -69,6 +114,11 @@ class Feature(Lower):
             fetch = emit(source, 'http.get', 'string', emit(source, 'input', 'string'))
             init.append(emit(source, 'let', 'void', fetch, name='page'))
         return init + super().method(entry)
+
+    def block(self, source, outer):
+        if self.method_name == 'getFID':
+            source = identifier_fallback(source)
+        return super().block(source, outer)
 
     def regex(self, node, pattern, flags, full=False):
         # Only individually reviewed expressions are candidates for the bounded RE2 comparison.
@@ -112,7 +162,10 @@ class Feature(Lower):
         if op == 'capture':
             require(target is not None and target[0] == 'NEW_CLASS' and args[0][0] == 'INT_LITERAL', src)
             ctor, subject, pattern = target[3:]
-            if ctor == 'registeredRegex':
+            if ctor == 'registeredRegex' and pattern[0] == 'COMPILED_PATTERN':
+                require(self.method_name == 'getFID', src)
+                re_literal = self.regex(pattern, *pattern[3:])
+            elif ctor == 'registeredRegex':
                 require(
                     pattern[0] == 'METHOD_INVOCATION'
                     and pattern[3] == 'registered'

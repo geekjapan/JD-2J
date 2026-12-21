@@ -115,6 +115,23 @@ class Cohort(unittest.TestCase):
             with self.subTest(edit=edit), self.assertRaises(Rejected):
                 cohort.check_scope(plan, records, rights, 'L1')
 
+    def test_identifier_scope(self):
+        plan, records, rights = sample()
+        first = plan['entries'][0]
+        plan['entries'] = [first]
+        owner = first['owner']
+        records[owner]['level'] = 'L2'
+        first['entry'] = 'getFID'
+        for case in first['cases']:
+            case['args'] = []
+        self.assertIn(owner, cohort.check_scope(plan, records, rights, 'L2', prior_l2={'other'}))
+        with self.assertRaises(Rejected):
+            cohort.check_scope(plan, records, rights, 'L2', prior_l2={owner})
+        for change in (dict(entry='getURLTitle'), dict(position='2:1'), dict(signature='()void')):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                changed = dict(plan, entries=[dict(first, **change)])
+                cohort.check_scope(changed, records, rights, 'L2', prior_l2={'other'})
+
     def test_pin_before_execution(self):
         with TemporaryDirectory() as tmp, patch('compiler.cohort.launch') as launch:
             root = Path(tmp).resolve()
@@ -130,6 +147,27 @@ class Cohort(unittest.TestCase):
                 ]:
                     with self.assertRaisesRegex(Rejected, 'unapproved_study|changed_review'):
                         cohort.run(root, root, root, root, root, path, key, root / 'new', 'L1')
+            launch.assert_not_called()
+
+    def test_identifier_pin_cannot_replace_another_review(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch('compiler.cohort.survey.private_output'),
+            patch('compiler.cohort.coverage.private_input'),
+            patch('compiler.cohort.launch') as launch,
+        ):
+            root = Path(tmp).resolve()
+            study = root / 'identifiers'
+            study.write_bytes(b'{"entries":[]}')
+            digest = cohort.batch.digest(study)
+            pins = {'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest}
+            args = root, root, root, root, root, study, digest, root / 'new'
+            with patch.object(cohort.batch, 'read', return_value=pins):
+                for key in pins:
+                    with self.subTest(key=key), self.assertRaises(Rejected):
+                        cohort.run(*args, key)
+                with self.assertRaisesRegex(Rejected, 'changed_review'):
+                    cohort.run(*args, 'L2', prior_l2=study)
             launch.assert_not_called()
 
     def test_response_binding(self):

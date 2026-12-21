@@ -115,6 +115,26 @@ class Progress(unittest.TestCase):
             Rejected, 'inconsistent_entries', progress.combine, self.records, self.studies, self.prior
         )
 
+    def test_additive_identifiers(self):
+        plan, report = self.studies['L2']
+        item = dict(plan['entries'][0], owner='owner4', sha256='owner4', entry='getFID')
+        self.records['owner4']['rights']['decision'] = 'needs-method-review'
+        results = {'owner4': report['results']['owner2']}
+        self.studies['L2-identifiers'] = dict(entries=[item]), dict(report, results=results)
+        summary, details, _ = progress.combine(self.records, self.studies, self.prior)
+        total = summary['total']
+        self.assertEqual((total['before'], total['verified'], total['methods'], total['cases']), (3, 4, 4, 5))
+        self.assertEqual((total['translated_before'], total['not_attempted_before']), (3, 1))
+        self.assertTrue(details['owner2']['before'])
+        self.assertFalse(details['owner4']['before'])
+        self.assertEqual(details['owner4']['full_class'], 'unmeasured')
+        self.assertEqual(details['owner4']['java_required'], 'unmeasured')
+        self.assertEqual(details['owner4']['redistribution'], 'HOLD')
+        self.studies['L2-identifiers'] = self.studies['L2']
+        self.assertRaisesRegex(
+            Rejected, 'invalid_assignment', progress.combine, self.records, self.studies, self.prior
+        )
+
     def test_missing_or_changed_study(self):
         self.assertRaises(Rejected, progress.combine, self.records, {'L1': self.studies['L1']}, self.prior)
         self.assertRaises(Rejected, progress.combine, self.records, self.studies, {})
