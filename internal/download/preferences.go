@@ -36,14 +36,14 @@ func (e *Engine) SaveConsoleSettings(raw []byte) error {
 }
 
 // The console accepts replayable GETs in one transaction. On a lost reply, inspect the queue.
-func (e *Engine) AddPlan(principal string, x Intent, priority int) (Job, error) {
+func (e *Engine) AddPlan(principal string, x Intent, priority int, approveBy int64) (Job, error) {
 	if x.Plan == nil || priority < -10 || priority > 10 {
 		return Job{}, ErrState
 	}
 	var receipt Receipt
 	var failure error
 	_, err := sdk.Begin(func(k string) error {
-		receipt, failure = e.accept(principal, k, x, priority, true)
+		receipt, failure = e.accept(principal, k, x, priority, true, approveBy)
 		return failure
 	})
 	if failure != nil {

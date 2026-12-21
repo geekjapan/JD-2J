@@ -36,6 +36,7 @@ type Intent struct {
 	Manifest api.Manifest `json:"manifest"`
 	Plan     *api.Plan    `json:"plan,omitempty"`
 	Effect   *Effect      `json:"effect,omitempty"`
+	Trust    string       `json:"trust,omitempty"`
 }
 
 type Receipt struct {
@@ -150,10 +151,10 @@ func reserve(db interface {
 }
 
 func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
-	return e.accept(principal, key, x, 0, false)
+	return e.accept(principal, key, x, 0, false, 0)
 }
 
-func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNow bool) (Receipt, error) {
+func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNow bool, approveBy int64) (Receipt, error) {
 	data, err := e.approval(principal, key, x)
 	if err != nil {
 		return Receipt{}, err
@@ -204,6 +205,10 @@ func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNo
 			return Receipt{}, err
 		}
 	}
+	now := time.Now().UnixMilli()
+	if approveBy != 0 && now >= approveBy || x.Plan != nil && now >= x.Plan.ExpiresMS {
+		return Receipt{}, api.Expired
+	}
 	if tx.Commit() != nil {
 		return Receipt{}, ErrDisk
 	}
@@ -233,7 +238,9 @@ func (t *transfer) authorize() (time.Time, error) {
 	t.client = network.Client(network.Policy{
 		FixtureOrigin: t.opt.FixtureOrigin, FixtureRoots: t.opt.FixtureRoots, Origins: x.Manifest.Permissions.Origins, MaxConnections: min(t.opt.Connections, p.Connections),
 		Reauthorize: func(u *url.URL) bool {
-			return t.check(principal, x) == nil && x.Manifest.Permissions.Allows(u.String(), "download")
+			var state string
+			return t.db.QueryRow("SELECT state FROM jobs WHERE id=?", t.job.ID).Scan(&state) == nil && state == "running" &&
+				t.check(principal, x) == nil && x.Manifest.Permissions.Allows(u.String(), "download")
 		},
 	})
 	t.raw = p.URL

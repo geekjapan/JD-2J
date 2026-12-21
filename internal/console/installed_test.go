@@ -89,9 +89,12 @@ func installedTransfer(t *testing.T, runtime string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.crawlers = make(map[string]update.Policy)
-		if raw != "" && (pinCrawler(s.crawlers, raw) != nil || pinCrawler(s.crawlers, raw) == nil) {
+		pins := make(map[string]update.Policy)
+		if raw != "" && (pinCrawler(pins, raw) != nil || pinCrawler(pins, raw) == nil) {
 			t.Fatal("pin")
+		}
+		if err := s.configureCrawlers(pins); err != nil {
+			t.Fatal(err)
 		}
 		return s
 	}
@@ -206,6 +209,12 @@ func installedTransfer(t *testing.T, runtime string) {
 			t.Fatal(err)
 		}
 		s = open(pin)
+		if _, err := s.db.Control(old.ID, "resume"); err != nil {
+			t.Fatal(err)
+		}
+		if s.db.Run(ctx, old.ID) == nil || requests.Load() != 2 {
+			t.Fatal("restored pin revived stale approval")
+		}
 		token = pair(t, s, "operator").Token
 	}
 	// Updating while the response is in flight must block the redirect.
@@ -222,6 +231,20 @@ func installedTransfer(t *testing.T, runtime string) {
 	close(release)
 	if err := <-result; err == nil || requests.Load() != 3 {
 		t.Fatal("redirect used revoked plan")
+	}
+	if runtime == "dsl" {
+		short, err := linkfixture.Sign(p, key, 6, 5, 0, 2)
+		if err != nil || p.Install(ctx, s.db, short) != nil {
+			t.Fatal("short-lived package")
+		}
+		approved := confirm(preparePlan(t, s, token, strings.Replace(input, "result.bin", "queued.bin", 1)))
+		pending := preparePlan(t, s, token, strings.Replace(input, "result.bin", "pending.bin", 1))
+		<-time.After(time.Until(time.UnixMilli(pending.Expires)))
+		call(t, s, token, "confirm", decision(pending, true), 403)
+		call(t, s, token, "plan", input, 403)
+		if s.db.Run(ctx, approved.ID) == nil || requests.Load() != 3 {
+			t.Fatal("expired package sent")
+		}
 	}
 }
 

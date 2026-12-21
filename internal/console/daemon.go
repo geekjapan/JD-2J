@@ -107,7 +107,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		if err != nil {
 			return err
 		}
-		handler.crawlers = crawlers
+		if err = handler.configureCrawlers(crawlers); err != nil {
+			return err
+		}
 		handler.stopping = worker.Done()
 		handler.onDiskFailure = func() {
 			diskFailure.Store(true)

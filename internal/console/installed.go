@@ -2,7 +2,9 @@ package console
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,29 @@ func pinCrawler(pins map[string]update.Policy, raw string) error {
 		return errConfig
 	}
 	pins[slot] = policy
+	return nil
+}
+
+func fingerprint(p update.Policy) string {
+	return api.Sum([]byte(p.Slot() + "\n" + p.Origin + "\n" + string(p.Key)))
+}
+
+// Keep an epoch only for continuously trusted pins. Restoring a pin never revives old jobs.
+func (s *Server) configureCrawlers(pins map[string]update.Policy) error {
+	c := s.config
+	c.Trust = make(map[string]string, len(pins))
+	for _, pin := range pins {
+		key := fingerprint(pin)
+		epoch := s.Trust[key]
+		if epoch == "" {
+			epoch = "r" + rand.Text()
+		}
+		c.Trust[key] = epoch
+	}
+	if !maps.Equal(s.Trust, c.Trust) && s.save(c) != 200 {
+		return errConfig
+	}
+	s.crawlers = pins
 	return nil
 }
 
@@ -66,8 +91,12 @@ func (s *Server) authorize(principal string, x download.Intent, current download
 		}
 		return g, nil
 	}
+	c := s.live.Load()
+	if x.Trust == "" || x.Trust != c.Trust[fingerprint(policy)] || !c.operator(principal) {
+		return api.Grant{}, api.Denied
+	}
 	plan := x.Plan
-	if plan == nil || plan.Resume || plan.Split || plan.Connections != 1 || plan.Retries > 1 || !s.live.Load().operator(principal) {
+	if plan == nil || plan.Resume || plan.Split || plan.Connections != 1 || plan.Retries > 1 {
 		return api.Grant{}, api.Denied
 	}
 	state, err := current(id)

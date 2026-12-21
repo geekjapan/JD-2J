@@ -307,16 +307,17 @@ func (s *Server) propose(r *http.Request, key digest, actor string, raw []byte) 
 		if input.Size != nil {
 			plan.Size = input.Size
 		}
+		p.intent = download.Intent{Manifest: m, Plan: &plan}
 		g, ok := s.grant(principal, input.Plugin)
 		if installed {
 			p.Sequence, p.Method, p.Resume = m.Source.Revision, plan.Method, &plan.Resume
-			g, ok = grantFor(m), s.live.Load().operator(principal)
+			p.intent.Trust = s.Trust[fingerprint(policy)]
+			g, ok = grantFor(m), p.intent.Trust != "" && s.live.Load().operator(principal)
 		}
 		if !ok || g.Plan(m, plan, time.Now()) != nil {
 			return 403, nil
 		}
 		p.principal = principal
-		p.intent = download.Intent{Manifest: m, Plan: &plan}
 		input.URL, input.Name, input.Size, input.SHA256, input.Parts = plan.URL, plan.Name, plan.Size, plan.SHA256, plan.Connections
 	}
 	p.spec = input.Spec
@@ -370,9 +371,9 @@ func (s *Server) enqueue(p *proposal) (int, any) {
 	var err error
 	switch {
 	case p.intent.Plan != nil:
-		job, err = s.db.AddPlan(p.principal, p.intent, p.Priority)
+		job, err = s.db.AddPlan(p.principal, p.intent, p.Priority, p.Expires)
 	case p.ID != "":
-		job, err = s.db.AddConfirmed(p.spec)
+		job, err = s.db.AddConfirmed(p.spec, p.Expires)
 	default:
 		job, err = s.db.Add(p.spec)
 	}

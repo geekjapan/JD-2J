@@ -36,6 +36,7 @@ type config struct {
 	Sites    map[string]site    `json:"sites"`
 	Origins  map[string]string  `json:"origins"`
 	Plugins  map[string]bool    `json:"plugins"`
+	Trust    map[string]string  `json:"crawler_trust,omitempty"`
 }
 
 type Entry struct {
@@ -103,6 +104,11 @@ func (c config) validate() bool {
 	if p.Parts < 1 || p.Parts > 16 || p.Priority < -10 || p.Priority > 10 ||
 		c.Accounts == nil || len(c.Accounts) > 64 || len(c.Plugins) != 2 {
 		return false
+	}
+	for fingerprint, epoch := range c.Trust {
+		if len(fingerprint) != 64 || !privateID.MatchString(epoch) {
+			return false
+		}
 	}
 	for id := range c.Plugins {
 		if id != hoster && id != crawler {

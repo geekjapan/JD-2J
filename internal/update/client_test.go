@@ -183,3 +183,43 @@ func TestCurrent(t *testing.T) {
 		t.Fatal("validity interval")
 	}
 }
+
+func TestSignedCrawlerScope(t *testing.T) {
+	policy, raw := fixture(t)
+	d, _, err := policy.open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Key = pub
+	for _, kind := range []string{"expanded", ir.ObservationVersion, ir.InspectionVersion, ir.FeatureVersion} {
+		t.Run(kind, func(t *testing.T) {
+			p, err := dsl.Parse(d.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "expanded" {
+				p.Manifest.Permissions.Features = []string{"download", "links"}
+			} else {
+				p.Schema = kind
+			}
+			modified := d
+			modified.Payload, err = dsl.Encode(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			modified.Digest = api.Sum(modified.Payload)
+			body, err := modified.encode(p.Manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := download.Installed{Sequence: d.Sequence, Highest: d.Revision, Signed: append(ed25519.Sign(key, body), body...)}
+			if _, _, err := policy.Current(state); err == nil {
+				t.Fatal("signature admitted unsupported permissions or loader")
+			}
+		})
+	}
+}
