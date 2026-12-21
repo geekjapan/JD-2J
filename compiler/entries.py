@@ -80,13 +80,13 @@ def declarations(folder):
     return classes
 
 
-def resolve(records, classes):
+def resolve(records, classes, *, all_receivers=False):
     index = {}
-    expected = {owner for owner, item in records.items() if item['level'] == 'L1'}
+    expected = {owner for owner, item in records.items() if all_receivers or item['level'] == 'L1'}
     if not expected.issubset(classes):
         raise Rejected('incomplete_hierarchy')
     for owner, item in sorted(records.items()):
-        if item['level'] != 'L1':
+        if owner not in expected:
             continue
         chain = [owner, *item['parents']]
         base = 'jd.plugins.' + ('PluginForHost' if item['kind'] == 'HostPlugin' else 'PluginForDecrypt')
@@ -296,7 +296,7 @@ def summarize(index, previous, results):
     )
 
 
-def run(cache, inventory, ledger, edges, comparison, review, baseline, destination):
+def run(cache, inventory, ledger, edges, comparison, review, baseline, destination, *, all_receivers=False):
     os.umask(0o077)
     compiled = destination.with_name(destination.name + '-translation')
     tested = destination.with_name(destination.name + '-regression')
@@ -310,7 +310,7 @@ def run(cache, inventory, ledger, edges, comparison, review, baseline, destinati
     rights = {r['path']: r for r in proofs if r['project'] == 'trunk'}
     cohort.check_scope(plan, records, rights, 'L1')
     prior = {(i['owner'], i['entry'], cohort.feature.SIGNALS[i['entry']][0]): i for i in plan['entries']}
-    targets = sorted(name for name, record in records.items() if record['level'] == 'L1')
+    targets = sorted(name for name, record in records.items() if all_receivers or record['level'] == 'L1')
     launch(cache, 'entries', destination, entry_owners=targets)
     coverage.private_input(cache, destination, tree=True)
     if (destination / 'owners.txt').read_text(encoding='ascii').splitlines() != targets:

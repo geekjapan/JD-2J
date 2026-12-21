@@ -4,8 +4,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from compiler import entries
+from compiler import classes, entries
 from compiler.driver import ROOT
 from compiler.lower import Rejected
 
@@ -63,9 +64,13 @@ interface Defaulted { default int declared() { return 3; } }
         (dest / 'DownloadLink.java').write_text(
             'package jd.plugins; public class DownloadLink {public enum AvailableStatus { TRUE }}'
         )
+        (cls.src / 'jd/http').mkdir()
+        (cls.src / 'jd/http/Browser.java').write_text('package jd.http; public class Browser {}')
         (dest / 'PluginForHost.java').write_text("""
 package jd.plugins;
 public abstract class PluginForHost extends Plugin {
+    public void correctDownloadLink(DownloadLink link) {}
+    public jd.http.Browser createNewBrowserInstance() { return null; }
     public abstract DownloadLink.AvailableStatus requestFileInformation(DownloadLink link);
     public abstract void handleFree(DownloadLink link);
     public void handlePremium(DownloadLink link, Account account) {}
@@ -169,6 +174,43 @@ public class Own extends Parent {
         self.assertEqual(self.points[0]['position'], '8:5')
         self.records[self.owner]['parents'].pop()
         self.assertRaises(Rejected, entries.resolve, self.records, self.classes)
+
+    def test_class_inventory(self):
+        self.records[self.owner]['level'] = 'L4'
+        self.assertEqual(entries.resolve(self.records, self.classes), {})
+        self.records[self.owner].update(api_surface=[], parent_calls=[], unresolved={})
+        surface = classes.surface(self.records, self.classes)
+        details = {self.owner: dict(kind='HostPlugin', rights='needs-method-review', inputs=2, methods=['example'],
+                                    entry_generated=0, entry_refused=1)}
+        review = dict(revision='r1')
+        groups = {'synthetic': {'cases': ['match', 'fail']}}
+        mapped = dict(entries=self.index)
+        self.points[0].update(status='refused', reason='unsupported_api', failure_at='9:10')
+
+        def pin():
+            return classes.digest([review, surface, mapped, details, groups])
+
+        def audit(proof):
+            result = deepcopy(details)
+            summary = classes.inventory(self.records, self.classes, result, mapped, groups, review, proof)
+            self.assertEqual(summary['matched'], 0)
+            self.assertEqual(summary['kinds']['HostPlugin']['java_unmeasured'], 1)
+            return result[self.owner]['class_audit']
+
+        proof = pin()
+        for target, field, value in ((review, 'revision', 'r2'), (details[self.owner], 'inputs', 3),
+                                     (groups['synthetic'], 'cases', ['match']), (self.points[0], 'position', '1:2')):
+            with patch.dict(target, {field: value}), self.assertRaisesRegex(Rejected, 'changed_class_inventory'):
+                audit(proof)
+        with patch.dict(self.points[0], owner='unreviewed'), self.assertRaisesRegex(Rejected, 'mixed_declaration'):
+            audit(pin())
+        result = audit(proof)
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertEqual(result['slots'][0]['reason'], 'unsupported_api')
+        self.assertEqual(len(result['preparation']), 2)
+        self.assertIn('runtime-dependencies', result['missing'])
+        self.points[0]['reason'] = 'unreviewed_pattern'
+        self.assertEqual(audit(pin())['status'], 'review-needed')
 
     def test_entry_approval(self):
         def allowed(selection):
