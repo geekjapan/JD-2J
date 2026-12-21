@@ -15,7 +15,8 @@ SIGNALS = {
     'getURLTitle': ('(' + STRING + ')' + STRING, ['arg0']),
     'generateContentURL': ('(' + ','.join([STRING] * 3) + ')' + STRING, ['arg0', 'arg1', 'arg2']),
     'getFileTitle': ('(jd.plugins.CryptedLink,jd.http.Browser)' + STRING, ['crypted', 'unused']),
-    CAPTURE: ('(jd.http.Browser)' + STRING, ['browser']),
+    # The implicit plugin field br has the role browser, never the selected formal.
+    CAPTURE: ('(jd.http.Browser)' + STRING, ['page_arg']),
     'isOffline': ('(jd.http.Browser)boolean', ['browser']),
     'isSelfhosted': ('(jd.http.Browser)boolean', ['browser']),
     'decryptIt': SIGNATURES['decryptIt'],
@@ -247,7 +248,7 @@ class Feature(Lower):
                 and target[5][0] == 'STRING_LITERAL' and args[0][0] == 'INT_LITERAL' and args[0][3] == 0,
                 src,
             )
-            self.receiver(target[4], env, 'browser', src)
+            self.receiver(target[4], env, 'page_arg', src)
             return emit(
                 src, 'capture', 'optional', emit(src, 'var', 'string', name='page'),
                 self.regex(target[5], target[5][3], 34), self.expr(args[0], env),

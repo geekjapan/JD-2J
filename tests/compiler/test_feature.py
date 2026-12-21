@@ -247,9 +247,11 @@ public record Browser(String text) {
     public jd.parser.Regex getRegex(String expression) { return new jd.parser.Regex(text, expression); }
 }
 """,
+            'jd/plugins/Plugin.java':
+                'package jd.plugins; public class Plugin { protected jd.http.Browser br; }',
             'fixture/Reader.java': """package fixture;
 import jd.http.Browser;
-public class Reader {
+public class Reader extends jd.plugins.Plugin {
     protected String label(Browser page) {
         return page.getRegex("key=([a-z]+);").getMatch(0);
     }
@@ -317,6 +319,17 @@ public class Overload extends Reader { protected String label(String text) { ret
         def lower(typed, declaration=decl):
             feature.translate(typed, source, meta, [origin], 'example', feature.CAPTURE, 'crawler',
                               [('key=([a-z]+);', 34)], declaration=declaration)
+
+        ambient = source.replace(b'page.getRegex', b'br.getRegex')
+        parent.write_bytes(ambient)
+        field = translate('Child')
+        self.assertEqual(field.returncode, 0, field.stderr)
+        field_digest = sha256(ambient).hexdigest()
+        with self.assertRaisesRegex(Rejected, 'semantic_mismatch'):
+            feature.translate(
+                field.stdout, ambient, dict(meta, sha256=field_digest), [origin], 'example',
+                feature.CAPTURE, 'crawler', [('key=([a-z]+);', 34)], declaration=dict(decl, sha256=field_digest),
+            )
 
         for key in decl:
             self.assertRaises(Rejected, lower, result.stdout, dict(decl, **{key: 'wrong'}))
