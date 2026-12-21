@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -22,7 +23,8 @@ from tools.distribution import (
     PROGRAMS,
     ROOT,
     PLATFORM,
-    NOTICE,
+    RECORDS,
+    notice,
     build,
     cgo,
     draft,
@@ -58,6 +60,30 @@ def sign(receipts):
     return public
 
 
+def approve_test_set(folder, tag, head, key, license_id='Apache-2.0', scope='original-work'):
+    rows = {
+        name: dict(sha256=digest, review_commit=head, license=license_id, license_scope=scope, decision='ALLOW')
+        for name, digest in files(folder).items()
+    }
+    raw = encoded(dict(tag=tag, head=head, key=key, files=rows))
+    reviewer, sigs = signatures([b'JD-2J review v1\n' + raw])
+    return reviewer, sigs[0] + raw
+
+
+def inert_materials(compiler, modules, target, arch, binaries, linked):
+    # Only the command-planning fixtures use this independent two-module source inventory.
+    require({m for m, _ in modules} == {'github.com/dustin/go-humanize', 'golang.org/x/net'}, 'fixture dependencies')
+    catalogue = json.loads((ROOT / 'tools/candidate-dependencies.json').read_bytes())
+    records = {key: catalogue[key[0]] for key in modules}
+    return {
+        'LICENSE.txt': (ROOT / 'LICENSE').read_bytes(),
+        'THIRD-PARTY.txt': b'Inert command test only.\n',
+        'inventory.json': encoded(dict(target=target, arch=arch, compiler=compiler, files=sorted(binaries))),
+    }, records
+
+
+@patch('tools.distribution.materials', inert_materials)
+@patch('tools.distribution.verify_macos_target', lambda _: None)
 def rehearsal(folder, verifier):
     folder.mkdir()
     source = folder.parent / 'sample'
@@ -111,7 +137,7 @@ def rehearsal(folder, verifier):
                 timeout=240,
             )
             binaries[key] = exe
-        data, arch = inspect_binaries(binaries, head, platform)
+        data, arch = inspect_binaries(binaries, head, platform, version='v0.0.0')
         require(arch == 'amd64', 'wrong architecture')
         samples_by_os[platform] = data
 
@@ -132,7 +158,7 @@ def rehearsal(folder, verifier):
     git('commit', '-am', 'Other revision', '--quiet')
     different = alternative('other-revision')
 
-    def samples(other, notice='JD-2J contributors. Synthetic data only.', omit=None):
+    def samples(other, omit=None):
         checks = []
         for platform, mock in samples_by_os.items():
             item = folder / f'jd2j-{platform}-amd64.zip'
@@ -151,10 +177,15 @@ def rehearsal(folder, verifier):
             elif omit == 'buildType':
                 del meta[omit]
             entries = mock | {
-                'NOTICE.txt': notice.encode(),
                 'sbom.json': encoded(bom),
                 'provenance.json': encoded(proof),
             }
+            if omit in RECORDS:
+                entries[omit] = b'unreviewed text'
+            elif omit == 'missing':
+                del entries['THIRD-PARTY.txt']
+            elif omit == 'extra':
+                entries['unexpected'] = b'extra'
             if platform == 'darwin' and omit in ('platform', 'program', 'commit', 'dirty'):
                 entries['jd2j'] = {
                     'platform': samples_by_os['linux']['jd2j'],
@@ -172,15 +203,8 @@ def rehearsal(folder, verifier):
             checks.append(receipt)
         return sign(checks)
 
-    def review(key, license_id='MIT'):
-        # Only inert synthetic files are approved here.
-        rows = {
-            name: dict(sha256=digest, review_commit=head, license=license_id, decision='ALLOW')
-            for name, digest in files(folder).items()
-        }
-        raw = encoded(dict(tag='v0.0.0', head=head, key=key, files=rows))
-        reviewer, sigs = signatures([b'JD-2J review v1\n' + raw])
-        return reviewer, sigs[0] + raw
+    def review(key, license_id='Apache-2.0'):
+        return approve_test_set(folder, 'v0.0.0', head, key, license_id)
 
     def simulate(key, record, tag='v0.0.0'):
         reviewer, signed = record
@@ -195,9 +219,13 @@ def rehearsal(folder, verifier):
 
     mixed = samples('0' * 40)
     rejects(mixed, review(mixed))
-    restricted = samples(head, NOTICE)
-    rejects(restricted, review(restricted))
     for field in [
+        'NOTICE.txt',
+        'LICENSE.txt',
+        'THIRD-PARTY.txt',
+        'inventory.json',
+        'missing',
+        'extra',
         'framework',
         'library',
         'runDetails',
@@ -210,8 +238,9 @@ def rehearsal(folder, verifier):
         incomplete = samples(head, omit=field)
         rejects(incomplete, review(incomplete))
     key = samples(head)
-    for unresolved in ('UNKNOWN', ' noassertion ', 'None', None, '', 'unreviewed'):
+    for unresolved in ('MIT', 'UNKNOWN', ' noassertion ', 'None', None, '', 'unreviewed'):
         rejects(key, review(key, unresolved))
+    rejects(key, approve_test_set(folder, 'v0.0.0', head, key, scope='all'))
     record = review(key)
     cmd = simulate(key, record)
     rejects(key, record, 'v0.0.1')
@@ -277,12 +306,12 @@ def unpack(root, archive, head):
     executables = {Path(p).name + EXE for p in PROGRAMS.values()}
     with ZipFile(archive) as z:
         require(
-            sorted(z.namelist()) == sorted(executables | {'sbom.json', 'provenance.json', 'NOTICE.txt'}),
+            sorted(z.namelist()) == sorted(executables | RECORDS),
             'unknown archive member',
         )
-        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], candidate=True)
+        verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
         try:
-            verify_records(z, head, PLATFORM, archive.stem.split('-')[-1])
+            verify_records(z, head, PLATFORM, archive.stem.split('-')[-1], version='v0.1.0')
         except ValueError:
             pass
         else:
@@ -291,7 +320,8 @@ def unpack(root, archive, head):
         predicate = provenance['predicate']['buildDefinition']
         require(predicate['resolvedDependencies'][0]['digest']['gitCommit'] == head, 'wrong source commit')
         require(
-            z.read('NOTICE.txt') == NOTICE.encode() and 'No redistribution approval' in NOTICE,
+            z.read('NOTICE.txt') == notice(CANDIDATE) and b'No redistribution approval' in notice(CANDIDATE)
+            and z.read('LICENSE.txt') == (ROOT / 'LICENSE').read_bytes(),
             'missing notice',
         )
         sbom = json.loads(z.read('sbom.json'))
@@ -299,9 +329,12 @@ def unpack(root, archive, head):
             sbom['metadata']['component']['version']
             == predicate['externalParameters']['candidate']
             == CANDIDATE
-            and CANDIDATE in NOTICE,
+            and CANDIDATE.encode() in z.read('NOTICE.txt'),
             'inconsistent candidate version',
         )
+        docs = {c['name']: c['hashes'][0]['content'] for c in sbom['components'] if c['type'] == 'file'}
+        require(docs == {n: sha256(z.read(n)).hexdigest() for n in RECORDS - {'sbom.json', 'provenance.json'}},
+                'unbound archive documents')
         hashes = {
             row['name']: row['hashes'][0]['content']
             for row in sbom['components']
@@ -373,6 +406,20 @@ def unpack(root, archive, head):
     return len(sbom['components'])
 
 
+def measurements(archive):
+    with ZipFile(archive) as z:
+        inventory = json.loads(z.read('inventory.json'))
+        inputs = inventory['inputs']
+        members = {name: [z.getinfo(name).file_size, sha256(z.read(name)).hexdigest()] for name in z.namelist()}
+        result = dict(members=members, packages=len(inputs['packages']), generated=len(inputs['generated']),
+                      embedded=len(inputs['embedded']), present=sum(map(bool, inventory['present'].values())),
+                      notices=len(inventory['notices']), modules=len(inputs['modules']))
+    if PLATFORM == 'darwin':
+        result['sdk'] = subprocess.check_output(['xcrun', '--show-sdk-version'], text=True).strip()
+        result['clang'] = subprocess.check_output(['xcrun', 'clang', '--version'], text=True).splitlines()[0]
+    return result
+
+
 def test(root):
     os.chdir(ROOT)
     os.environ.update(CGO_ENABLED='0', GOWORK='off')
@@ -407,6 +454,7 @@ def test(root):
     else:
         raise RuntimeError('unreviewed distribution allowed')
     components = unpack(root, archive, head)
+    audit = measurements(archive)
     size = archive.stat().st_size
     with archive.open('ab') as output:
         output.write(b'x')
@@ -423,6 +471,7 @@ def test(root):
                 components=components,
                 sha256=receipt.read_text().split()[0],
                 binaries=len(PROGRAMS),
+                audit=audit,
                 repeat=True,
                 denied=True,
                 uploaded=0,

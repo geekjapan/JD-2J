@@ -62,4 +62,4 @@ Windows では `python scripts/test/check.py` を使えます。[開発手順](C
 
 ## 公開範囲
 
-上流ソース、ビルド済みプラグイン、生成した IR、詳細な権利台帳、生ログはこのリポジトリに含めません。新規コードの配布ライセンスは未決定です。[権利監査](docs/LICENSE_POLICY.md)、[脅威モデル](docs/THREAT_MODEL.md)、[セキュリティ報告](SECURITY.md) も参照してください。
+上流ソース、ビルド済みプラグイン、生成した IR、詳細な権利台帳、生ログはこのリポジトリに含めません。権利者が著作権を持つ自作部分には [Apache-2.0](LICENSE) を適用します。上流由来の実装・変換物、第三者の素材や依存物は対象外です。[権利監査](docs/LICENSE_POLICY.md)、[脅威モデル](docs/THREAT_MODEL.md)、[セキュリティ報告](SECURITY.md) も参照してください。

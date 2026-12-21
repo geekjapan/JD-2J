@@ -51,6 +51,7 @@ jobs:
       - name: Check signed portable archive locally
         shell: bash
         run: |
+          python -m tools.notices --prepare
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             xvfb-run -a python scripts/test/releases.py
           else
