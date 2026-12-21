@@ -539,9 +539,18 @@ class Cohort(unittest.TestCase):
                 summary = cohort.finalize(plan, results)
                 self.assertEqual(summary['verified'], 0)
                 self.assertEqual(summary['variants'], {rt: {'not-run': 4} for rt in ('dsl', 'wasm')})
-                for change in (dict(java=[{}]), dict(responses=[[]]), dict(conversion='generated'), dict(reference=None)):
+                for change in (
+                    dict(java=[{}]), dict(responses=[[]]), dict(conversion='generated'), dict(reference=None),
+                    dict(reason='backend_failure'), dict(position='unknown'),
+                ):
                     with patch.dict(record, **change), self.assertRaises(Rejected):
                         cohort.finalize(plan, results)
+                wrong = dict(record, responses=[[], [], [], []])
+                del wrong['reference']
+                kind, values = ('i32', ['0', '1']) if method == 'getMaxChunks' else ('bool', ['false', 'true'])
+                wrong['java'] = [dict(requests=[], scalar=dict(kind=kind, value=v)) for v in values * 2]
+                with self.assertRaisesRegex(Rejected, 'invalid_refusal'):
+                    cohort.finalize(plan, {item['owner']: wrong})
                 for change in (dict(status='equal'), dict(result={})):
                     with patch.dict(record['variants']['dsl'][0], **change), self.assertRaises(Rejected):
                         cohort.finalize(plan, results)
@@ -580,20 +589,23 @@ class Cohort(unittest.TestCase):
             root = Path(tmp)
             stage = root / 'stage'
             stage.mkdir()
-            (root / 'guard.json').write_bytes(b'{}')
+            destination = root / 'comparison'
+            destination.mkdir()
+            (destination / 'guard.json').write_bytes(b'{}')
             source = root / 'Sample.java'
             source.write_bytes(b'synthetic')
             digest = cohort.sha256(source.read_bytes()).hexdigest()
             entries = []
             for i, item in enumerate(plan['entries']):
                 item.update(entry='getMaxChunks', cases=cases, source=dict(sha256=digest))
-                folder = root / str(i)
+                folder = destination / str(i)
                 folder.mkdir()
                 (folder / 'method.typed').write_bytes(b'tree')
                 entries.append((item, source, folder))
 
             def references(cache, job, out, *, study, policy_mask):
                 self.assertEqual((job, study, policy_mask), ('features', ('plan', 'digest'), '10001'))
+                self.assertEqual(out, root / 'comparison-references')
                 self.assertEqual(wasm.call_count, 3)
                 out.mkdir()
                 (out / 'guard.json').write_bytes(b'{}')
@@ -626,7 +638,7 @@ class Cohort(unittest.TestCase):
             page = dashboard.render(records, plan['entries'], outcomes)
             self.assertIn('Java 未実行 4', page)
             for i in (1, 2, 3):
-                self.assertEqual([p.name for p in (root / str(i)).iterdir()], ['method.typed'])
+                self.assertEqual([p.name for p in (destination / str(i)).iterdir()], ['method.typed'])
             with (
                 patch.object(cohort, 'launch') as launch,
                 patch.object(feature, 'translate', return_value=ready),
