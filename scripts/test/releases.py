@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from interface import channel, fixture, test_clients
+from interface import channel, fixture, native_environment, test_clients
 from native import exercise, verify_native
 from tools.distribution import (
     EXE,
@@ -24,6 +24,7 @@ from tools.distribution import (
     PLATFORM,
     NOTICE,
     build,
+    cgo,
     draft,
     encoded,
     package,
@@ -100,7 +101,7 @@ def rehearsal(folder, verifier):
             desktop = key == 'desktop'
             tags = DESKTOP_TAGS + (',gtk3' if platform == 'linux' else '')
             env = dict(
-                clean, GOOS=platform, GOARCH='amd64', CGO_ENABLED='1' if desktop and not suffix else '0'
+                clean, GOOS=platform, GOARCH='amd64', CGO_ENABLED=cgo(key, platform)
             )
             subprocess.run(
                 [*BASE, *(['-tags', tags] if desktop else []), '-o', exe, './' + path],
@@ -348,6 +349,22 @@ def unpack(root, archive, head):
     binaries = {name: folder / (Path(path).name + EXE) for name, path in PROGRAMS.items()}
     with fixture(root, binaries) as runner:
         test_clients(root, runner, binaries)
+        env = native_environment(runner)
+        data = root / 'production-native'
+        data.mkdir(mode=0o700)
+        with channel([binaries['daemon'], '-dir', data], data, env) as daemon:
+            endpoint = daemon.line()
+            with channel([binaries['native'], endpoint], data, env) as peer:
+                require(peer.line() == 'ready', 'packaged native window did not start')
+                peer.send('{"action":"quit"}')
+                try:
+                    peer.proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                require(peer.proc.poll() is None and peer.queue.empty(), 'test input enabled in package')
+            daemon.send('stop')
+            require(daemon.proc.wait(timeout=15) == 0, 'packaged native daemon shutdown')
+        print('portable-native visible empty-PATH probe-disabled PASS', flush=True)
     check_updates(binaries)
     return len(sbom['components'])
 

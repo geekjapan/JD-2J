@@ -11,6 +11,7 @@ import platform
 import queue
 import re
 import shutil
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,209 @@ def channel(args, folder, env):
         terminate(proc)
         proc.stdin.close()
         proc.stdout.close()
+
+
+def click(peer, action, *, enabled=True, **values):
+    result = peer.command(json.dumps(dict(action=action, **values)))
+    require(result['clicked'] == enabled, 'unexpected native button state for ' + action)
+    return result
+
+
+def snapshot(peer, **values):
+    return click(peer, 'snapshot', enabled=False, **values)
+
+
+def connect_native(peer, daemon, role='admin'):
+    request = click(peer, 'connect')
+    code = request['code']
+    require(re.fullmatch('[A-Z2-7]{10}', code) and code in request['heading'], 'pairing code not visible')
+    daemon.send('grant ' + code + ' ' + role)
+    require(daemon.line() == 'ok', 'native pairing rejected')
+    eventually(lambda: snapshot(peer)['role'] == role, 'native access was not granted')
+    return code
+
+
+def close_native(peer, daemon, code):
+    peer.send('{"action":"quit"}')
+    require(peer.proc.wait(timeout=10) == 0, 'native exit failed')
+    daemon.send('revoke ' + code)
+    require(daemon.line() == 'refused', 'native session survived exit')
+
+
+def job_at(peer, name, state):
+    return any(j['name'] == name and j['state'] == state for j in snapshot(peer)['jobs'])
+
+
+def native_environment(runner):
+    env = runner.env.copy()
+    for key in ('DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'WAYLAND_DISPLAY', 'LANG'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def native_outage(binary, url, daemon, folder, runner):
+    unavailable = threading.Event()
+
+    class Interrupt(Origin):
+        def do_GET(self):
+            if unavailable.is_set():
+                self.send_error(503)
+                return
+            require(self.path in ('/v1/pair', '/v1/session', '/v1/settings', '/v1/jobs', '/v1/leave'), 'route')
+            headers = {'Origin': url}
+            if self.headers.get('Authorization'):
+                headers['Authorization'] = self.headers['Authorization']
+            body = None
+            if self.command == 'POST':
+                require(self.headers['Content-Length'] == '2' and self.rfile.read(2) == b'{}', 'unexpected body')
+                headers.update({'X-JD2J': '1', 'Content-Type': 'application/json'})
+                body = b'{}'
+            conn = HTTPConnection('127.0.0.1', int(url.rsplit(':', 1)[1]), timeout=8)
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
+                res = conn.getresponse()
+                data = res.read()
+                self.send_response(res.status)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            finally:
+                conn.close()
+
+        do_POST = do_GET
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Interrupt) as observer:
+        thread = threading.Thread(target=observer.serve_forever, daemon=True)
+        thread.start()
+        try:
+            address = 'http://127.0.0.1:' + str(observer.server_port)
+            with channel([binary, address], folder, native_environment(runner)) as peer:
+                require(peer.line() == 'ready', 'outage window start')
+                old = connect_native(peer, daemon, 'reader')
+                require(snapshot(peer)['jobs'], 'missing jobs before outage')
+                unavailable.set()
+                eventually(lambda: not snapshot(peer)['role'], 'unavailable session still active')
+                lost = snapshot(peer)
+                require(not lost['jobs'] and 'revoke ' + old in lost['notice'], 'no logout recovery')
+                daemon.send('revoke ' + old)
+                require(daemon.line() == 'ok', 'session could not be revoked from daemon')
+                unavailable.clear()
+                code = connect_native(peer, daemon, 'reader')
+                require(code != old and job_at(peer, 'check.bin', 'complete'), 'queue lost after outage')
+                close_native(peer, daemon, code)
+        finally:
+            observer.shutdown()
+            thread.join()
+
+
+def check_native(binaries, url, daemon, folder, runner):
+    binary = binaries['native']
+    server = runner.server
+    with channel([binary, url], folder, native_environment(runner)) as peer:
+        require(peer.line() == 'ready', 'native start')
+        code = click(peer, 'connect')['code']
+        require(code and not click(peer, 'connect')['code'], 'could not cancel native pairing')
+        daemon.send('grant ' + code + ' admin')
+        require(daemon.line() == 'refused', 'cancelled pairing was accepted')
+        print('native-window: requested and withdrew pairing', flush=True)
+        code = connect_native(peer, daemon, 'reader')
+        require('閲覧' in snapshot(peer)['heading'], 'missing reader state')
+        click(peer, 'save', enabled=False)
+        click(peer, 'propose', enabled=False)
+        daemon.send('revoke ' + code)
+        require(daemon.line() == 'ok', 'failed to revoke reader')
+        eventually(lambda: not snapshot(peer)['role'], 'reader session did not end')
+        connect_native(peer, daemon)
+        bad = click(peer, 'save', parts='17', priority='0')
+        require('入力' in bad['notice'], 'invalid settings not explained')
+        saved = click(peer, 'save', parts='1', priority='4', notify=True)
+        require(saved['parts'] == '1' and saved['priority'] == '4' and saved['notify'], 'settings not saved')
+        click(peer, 'propose', file='hold.bin', url=runner.origin + '/item/alpha', plugin='test-link.dsl')
+        click(peer, 'save', enabled=False)
+        click(peer, 'discard')
+        require(not click(peer, 'connect')['role'], 'disconnect')
+        code = connect_native(peer, daemon, 'operator')
+        click(peer, 'save', enabled=False)
+        state = click(peer, 'refresh')
+        require(state['priority'] == '4' and state['notify'], 'settings lost across reconnect')
+        bad = click(peer, 'propose', url='invalid-PRIVATE')
+        require('入力' in bad['notice'] and bad['cleared'], 'invalid input not explained or retained')
+        details = dict(file='check.bin', url=runner.origin + '/pause?signed=PRIVATE', size=str(TOTAL), hash=DIGEST)
+        for decision in ('discard', 'confirm'):
+            plan = click(peer, 'propose', **details)
+            require(
+                plan['cleared'] and not plan['jobs'] and not server.events
+                and all(s in plan['review'] for s in (runner.origin, 'check.bin', DIGEST, str(TOTAL), '優先度 4')),
+                'direct native plan',
+            )
+            click(peer, decision)
+        require(server.blocked.wait(20), 'native pause checkpoint')
+        current = click(peer, 'refresh')
+        job = current['jobs'][0]
+        require('1 件' in current['title'] and 0 < job['received'] < TOTAL and job['priority'] == 4, 'progress')
+        click(peer, 'pause', job='check.bin')
+        eventually(lambda: job_at(peer, 'check.bin', 'paused'), 'native pause')
+        server.release.set()
+        click(peer, 'resume', job='check.bin')
+        eventually(lambda: job_at(peer, 'check.bin', 'complete'), 'native resume')
+        runner.check(folder, 'check.bin')
+        require(sum(p == '/pause' and offset == 0 for p, offset, *_ in server.events) == 1, 'native restarted')
+        plan = click(peer, 'propose', file='crawler.bin', url=runner.origin + '/item/alpha', plugin='test-link.dsl')
+        require(
+            'test-link.dsl' in plan['review'] and '配布 1' in plan['review']
+            and 'GET・途中再開なし' in plan['review'] and all(p != '/v1/alpha' for p, *_ in server.events),
+            'native installed plugin plan',
+        )
+        click(peer, 'confirm')
+        eventually(lambda: job_at(peer, 'crawler.bin', 'complete'), 'native plugin transfer')
+        require(
+            (folder / 'crawler.bin').read_bytes() == b'alias'
+            and sum(p == '/v1/alpha' for p, *_ in server.events) == 1,
+            'native plugin output',
+        )
+        click(peer, 'propose', file='cancel.bin', url=runner.origin + '/busy?signed=PRIVATE')
+        click(peer, 'confirm')
+        eventually(lambda: any(j['name'] == 'cancel.bin' and j['received'] > 0 for j in snapshot(peer)['jobs']),
+                   'native cancellation checkpoint')
+        with channel([binaries['cli'], 'remote', url], folder, runner.env) as seed:
+            daemon.grant(json.loads(seed.line())['code'])
+            require(json.loads(seed.line())['role'] == 'admin', 'seed session')
+            for i in range(18):
+                seed.command('add ' + json.dumps(dict(url=runner.origin + '/file/alpha', name=f'a&b-{i}.bin')))
+            seed.send('quit')
+            require(seed.proc.wait(timeout=8) == 0, 'seed exit')
+        eventually(lambda: job_at(peer, 'a&b-17.bin', 'complete'), 'long queue')
+        require('a&b-0.bin' in snapshot(peer, job='a&b-0.bin')['selected'], 'ampersand in job name')
+        snapshot(peer, job='cancel.bin')
+        position = click(peer, 'scroll', enabled=False)['scroll']
+        require(position > 0, 'queue shorter than viewport')
+        click(peer, 'cancel')
+        server.cancelled.set()
+        eventually(lambda: job_at(peer, 'cancel.bin', 'cancelled'), 'native cancel')
+        current = snapshot(peer)
+        require(current['scroll'] == position and 'cancel.bin' in current['selected'], 'lost queue position')
+        wait_for_cleanup(folder)
+        require(not (folder / 'cancel.bin').exists(), 'cancelled file published')
+        click(peer, 'propose', file='bad.bin', url=runner.origin + '/file/alpha', hash='0' * 64)
+        click(peer, 'confirm')
+        eventually(lambda: job_at(peer, 'bad.bin', 'failed'), 'native digest mismatch')
+        require('失敗' in snapshot(peer, job='bad.bin')['selected'] and not (folder / 'bad.bin').exists(),
+                'native failure guidance')
+        close_native(peer, daemon, code)
+    native_outage(binary, url, daemon, folder, runner)
+    print('native-boundary approval-lock scroll outage revoke reconnect window-close PASS', flush=True)
+    print('native-controls reader revoke reconnect operator settings plan discard pause resume digest plugin cancel failure logout PASS', flush=True)
+
+
+def populate_native(peer, daemon, runner):
+    code = connect_native(peer, daemon)
+    if not snapshot(peer)['jobs']:
+        click(peer, 'propose', file='sample.bin', url=runner.origin + '/file/alpha')
+        click(peer, 'confirm')
+    eventually(lambda: job_at(peer, 'sample.bin', 'complete'), 'sample task failed')
+    require('1 件' in snapshot(peer)['title'], 'native queue not populated')
+    return code
 
 
 def check_cli(cli, url, daemon, folder, runner):
@@ -314,6 +518,7 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
         args,
         env=env,
         cwd=folder,
+        stdin=subprocess.PIPE if mode == 'native' else None,
         stdout=subprocess.DEVNULL if mode == 'browser' else subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -330,13 +535,28 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
         )
         if mode in BENCHMARKS:
             size = []
-            if mode != 'native':
+            if mode == 'native':
+                code = populate_native(feedback, daemon, runner)
+            else:
                 viewport = re.fullmatch(r'size-(\d+)-(\d+)', feedback.line())
                 require(viewport is not None, 'unknown WebView dimensions')
                 size = list(map(int, viewport.groups()))
+                challenge = feedback.line()
+                require(challenge.startswith('pair-'), 'benchmark pairing')
+                code = challenge[5:]
+                daemon.grant(code)
+                event = feedback.line()
+                require(event == 'populated', event if event.startswith('failed-') else 'benchmark queue')
+            require((folder / 'sample.bin').read_bytes() == b'alias', 'benchmark transfer')
             time.sleep(2)
             require(proc.poll() is None and daemon.proc.poll() is None, 'window closed before sample')
             record = measure(before, daemon.proc.pid, proc.pid, native=mode == 'native')
+            record['complete'] = 1
+            if mode == 'native':
+                close_native(feedback, daemon, code)
+            else:
+                daemon.send('revoke ' + code)
+                require(daemon.line() == 'ok', 'benchmark cleanup')
             record['viewport'] = size
             record.update(
                 start_ms=round(1000 * (ready - start), 3),
@@ -379,6 +599,8 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             require(daemon.line() == 'refused', 'session survived explicit logout')
     finally:
         terminate(proc)
+        if proc.stdin:
+            proc.stdin.close()
         if proc.stdout:
             proc.stdout.close()
 
@@ -537,7 +759,8 @@ def trial(mode, folder, runner, binaries, profile):
     server.cancelled.clear()
     packaged = 'probe' not in binaries
     args = [binaries['daemon'], '-dir', folder]
-    if packaged:
+    # The fixture flag requires an unused queue. Reopen the completed task with the normal daemon.
+    if packaged or mode in BENCHMARKS and not (folder / '.jd2j').exists():
         args.extend(['-fixture-origin', runner.origin])
     elif mode not in BENCHMARKS:
         args = [binaries['probe'], folder, runner.origin, DIGEST, mode]
@@ -552,7 +775,9 @@ def trial(mode, folder, runner, binaries, profile):
             url = daemon.line()
             require(re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', url), 'listener not ready')
             result = None
-            if mode == 'cli':
+            if mode == 'device':
+                check_native(binaries, url, daemon, folder, runner)
+            elif mode == 'cli':
                 check_cli(binaries['cli'], url, daemon, folder, runner)
             else:
                 desktop = packaged and mode == 'desktop'
@@ -573,7 +798,7 @@ def trial(mode, folder, runner, binaries, profile):
                         launch,
                         before,
                     )
-            if mode not in BENCHMARKS:
+            if mode not in BENCHMARKS and mode != 'device':
                 require(
                     not (folder / 'background.bin').exists() and daemon.proc.poll() is None,
                     'background transfer gate',
@@ -654,8 +879,9 @@ def build(folder):
         subprocess.run(args, check=True, cwd=DESKTOP, env=env)
     native_env = dict(env, CGO_ENABLED='1')
     for args in [
-        ['go', 'vet', '-tags', 'interface_probe', './tests/ui/native'],
-        [*base, '-tags', 'interface_probe', '-ldflags', '-s -w', '-o', files['native'], './tests/ui/native'],
+        ['go', 'vet', '-tags', 'interface_probe', './frontend/native'],
+        ['go', 'test', '-v', '-count=1', './frontend/native'],
+        [*base, '-tags', 'interface_probe', '-ldflags', '-s -w', '-o', files['native'], './frontend/native'],
     ]:
         subprocess.run(args, check=True, cwd=ROOT, env=native_env)
     return files
@@ -671,13 +897,9 @@ def compare_windows(root, runner, binaries):
         cpus=os.cpu_count(),
         load=os.getloadavg() if hasattr(os, 'getloadavg') else None,
     )
-    with channel([binaries['daemon'], '-dir', root / 'production'], root, runner.env) as daemon:
-        endpoint = daemon.line()
-        exercise = subprocess.check_output([binaries['native'], endpoint, 'exercise'], cwd=root, timeout=30)
-        require(exercise.splitlines() == [b'ready', b'paired-and-withdrawn'], 'native controls failed')
-        daemon.send('stop')
-        require(daemon.proc.wait(timeout=15) == 0, 'test daemon shutdown')
-    print('native-window: requested and withdrew pairing', flush=True)
+    folder = root / 'transfers-native'
+    folder.mkdir(mode=0o700)
+    trial('device', folder, runner, binaries, None)
     for i in range(5):
         k = i % len(BENCHMARKS)
         for side in BENCHMARKS[k:] + BENCHMARKS[:k]:
@@ -694,9 +916,14 @@ def compare_windows(root, runner, binaries):
                 all(0 < x < y for x, y in zip(current['viewport'], old['viewport'], strict=True)),
                 'window sizes unchanged',
             )
+    for phase in ('cold', 'warm'):
+        totals = {side: [r['rss'] for r in samples[side][phase]] for side in BENCHMARKS}
+        for side, values in totals.items():
+            print('ui-budget', phase, side, 'within=' + str(sum(n <= 150_000_000 for n in values)),
+                  'median_bytes=' + str(median(values)), 'delta_vs_bench=' + str(median(values) - median(totals['bench'])))
     print(
         'ui-comparison '
-        + json.dumps(dict(context, wide=samples['wide'], native=samples['native']), separators=(',', ':')),
+        + json.dumps(dict(context, **samples), separators=(',', ':')),
         flush=True,
     )
     return dict(context, **samples['bench'])

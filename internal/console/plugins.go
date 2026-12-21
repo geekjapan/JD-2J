@@ -204,7 +204,8 @@ func (s *Server) resolve(ctx context.Context, actor, id, account, url string) (s
 	return principal, m, out, err
 }
 
-type proposal struct {
+// PlanSummary is the public portion of an immutable approval request.
+type PlanSummary struct {
 	ID       string `json:"id"`
 	Origin   string `json:"origin"`
 	Name     string `json:"name"`
@@ -218,7 +219,10 @@ type proposal struct {
 	Parts    int    `json:"parts"`
 	Priority int    `json:"priority"`
 	Expires  int64  `json:"expires_ms"`
+}
 
+type proposal struct {
+	PlanSummary
 	principal string
 	intent    download.Intent
 	spec      download.Spec
@@ -261,7 +265,7 @@ func (s *Server) propose(r *http.Request, key digest, actor string, raw []byte) 
 	if s.policy.Check(u) != nil {
 		return 403, nil
 	}
-	p := &proposal{Origin: network.Origin(u), Plugin: input.Plugin, Site: input.Site, Priority: input.Priority}
+	p := &proposal{PlanSummary: PlanSummary{Origin: network.Origin(u), Plugin: input.Plugin, Site: input.Site, Priority: input.Priority}}
 	if input.Plugin == "" {
 		if input.Site != "" {
 			return 400, nil
