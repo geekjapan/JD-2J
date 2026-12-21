@@ -110,16 +110,24 @@ def toolchain(target, env):
     return tools
 
 
-def headers(trace):
-    # Relative cgo includes belong to the Go source graph or temporary glue.
-    names = {Path(s) for s in re.findall(r'^\.+ (.+)$', trace, re.MULTILINE) if Path(s).is_absolute()}
+def headers(trace, cwd):
+    # Go may make the same include absolute or relative depending on the checkout depth.
+    names = set()
+    for value in set(re.findall(r'^\.+ (.+)$', trace, re.MULTILINE)):
+        path = Path(value)
+        if not path.is_absolute():
+            path = cwd / path
+            if not path.is_file():
+                # Package-relative headers are in the Go graph. Temporary cgo glue is already gone.
+                continue
+        names.add(path.resolve(strict=True))
     if not names:
         raise ValueError('missing compiler header trace')
     rows = sorted((p.name, sha256(p.read_bytes()).hexdigest()) for p in names)
     return dict(files=len(rows), sha256=sha256(json.dumps(rows).encode()).hexdigest())
 
 
-def link_inputs(trace):
+def link_inputs(trace, cwd):
     """Record static inputs read by the system linker, outside Go's generated object directory."""
     objects = {}
     compiler, separator, linker = trace.rpartition('host link: ')
@@ -140,7 +148,7 @@ def link_inputs(trace):
     result = {name: sha256(path.read_bytes()).hexdigest() for path, name in objects.items()}
     if not result or len(result) != len(objects):
         raise ValueError('missing or ambiguous linker input')
-    return dict(objects=result, headers=headers(compiler))
+    return dict(objects=result, headers=headers(compiler, cwd))
 
 
 def imports(root, binaries, target):

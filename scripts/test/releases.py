@@ -451,10 +451,8 @@ def test(root, tag, keep):
             imports = release_inputs.imports(ROOT, programs, PLATFORM)
             profile = sha256(encoded(dict(static=static, imports=imports))).hexdigest()
             libraries = sorted({Path(lib).name for values in imports.values() for lib in values})
-            programs_used = static['programs']
-            names = sorted({name for row in programs_used.values() for name in row['objects']})
-            print('native-inputs', profile, names, libraries, {k: v['headers'] for k, v in programs_used.items()},
-                  static['toolchain'], flush=True)
+            print('native-inputs', profile, json.dumps(dict(libraries=libraries, **static),
+                                                       sort_keys=True, separators=(',', ':')), flush=True)
             if not tag:
                 trial, _ = package(programs, root / 'version-test', head, static=static, version='v0.0.0')
                 with ZipFile(trial) as z:

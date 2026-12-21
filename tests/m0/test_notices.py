@@ -88,13 +88,15 @@ class Notices(unittest.TestCase):
             lib = root / 'libsample.a'
             lib.write_bytes(b'runtime')
             trace = f'. {lib}\nhost link: test\n{root}/go-link-1/000002.o\n{lib}(part.o)\n{root}/libc.so.6\n{lib}\n'
-            report = dist.release_inputs.link_inputs(trace)
+            report = dist.release_inputs.link_inputs(trace, root)
+            relative = trace.replace('. ' + str(lib), '. ' + lib.name)
+            self.assertEqual(report, dist.release_inputs.link_inputs(relative, root))
             self.assertEqual(report['objects'], {lib.name: sha256(b'runtime').hexdigest()})
             lib.write_bytes(b'updated')
-            self.assertNotEqual(report['headers'], dist.release_inputs.link_inputs(trace)['headers'])
+            self.assertNotEqual(report['headers'], dist.release_inputs.link_inputs(trace, root)['headers'])
             for changed in ('', trace + str(root / 'extra.o'), trace + str(root / 'script.ld')):
                 with self.assertRaises(ValueError):
-                    dist.release_inputs.link_inputs(changed)
+                    dist.release_inputs.link_inputs(changed, root)
 
     def test_canonical_members(self):
         docs = {name: b'record' for name in dist.RECORDS}

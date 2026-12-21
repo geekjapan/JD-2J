@@ -101,12 +101,13 @@ def build(folder):
                 env['CGO_CFLAGS'] = env.get('CGO_CFLAGS', '-O2 -g') + ' -H'
                 env['CGO_CXXFLAGS'] = '-O2 -g -H'
             extra += ['-ldflags', flags]
+        cwd = ROOT / path if desktop else ROOT
         trace = subprocess.check_output(
             [*BASE, *extra, '-o', target, '.' if desktop else './' + path],
-            cwd=ROOT / path if desktop else ROOT, env=env, stderr=subprocess.STDOUT, timeout=600,
+            cwd=cwd, env=env, stderr=subprocess.STDOUT, timeout=600,
         )
         if env['CGO_ENABLED'] == '1':
-            static['programs'][key] = release_inputs.link_inputs(trace.decode())
+            static['programs'][key] = release_inputs.link_inputs(trace.decode(), cwd)
         binaries[key] = target
     return binaries, static
 
