@@ -26,7 +26,7 @@ def combine(records, groups, entry_map):
     required = {'L1'}
     for latest in (
         ('L2',), (cohort.IDENTIFIERS,), cohort.EXTENDED_IDENTIFIERS,
-        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,),
+        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,), (cohort.RESUME_POLICY,),
     ):
         required.update(latest)
         if groups.keys() == required:
@@ -147,7 +147,7 @@ def combine(records, groups, entry_map):
 
 def run(
     cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
-    identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None,
+    identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None, resume_policy=None,
 ):
     plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
     if extended_identifiers is not None:
@@ -162,6 +162,10 @@ def run(
         if crawler_status is None:
             raise Rejected('incomplete_comparison')
         plans[cohort.END_ANCHORS] = end_anchors
+    if resume_policy is not None:
+        if end_anchors is None:
+            raise Rejected('incomplete_comparison')
+        plans[cohort.RESUME_POLICY] = resume_policy
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -236,17 +240,27 @@ def run(
     return summary
 
 
+class StudyPath(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise Rejected('duplicate_study')
+        setattr(namespace, self.dest, values)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False)
     for name in ('cache', 'inventory', 'ledger', 'edges', 'comparison', 'review', 'l1', 'l2', 'destination'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--identifiers', type=Path, help='also compare the reviewed L2 getFID study')
-    parser.add_argument('--extended-identifiers', nargs=2, type=Path, metavar=('L3', 'L4'),
+    parser.add_argument('--identifiers', type=Path, action=StudyPath,
+                        help='also compare the reviewed L2 getFID study')
+    parser.add_argument('--extended-identifiers', nargs=2, type=Path, action=StudyPath, metavar=('L3', 'L4'),
                         help='add the reviewed L3 and L4 getFID studies after --identifiers')
-    parser.add_argument('--crawler-status', type=Path,
+    parser.add_argument('--crawler-status', type=Path, action=StudyPath,
                         help='add the reviewed Crawler isOffline study after --extended-identifiers')
-    parser.add_argument('--end-anchors', type=Path,
+    parser.add_argument('--end-anchors', type=Path, action=StudyPath,
                         help='add the reviewed end-anchored getFID study after --crawler-status')
+    parser.add_argument('--resume-policy', type=Path, action=StudyPath,
+                        help='add offline resume decisions by synthetic category after --end-anchors')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:

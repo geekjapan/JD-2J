@@ -22,6 +22,7 @@ IDENTIFIERS = 'L2-identifiers'
 EXTENDED_IDENTIFIERS = ('L3-identifiers', 'L4-identifiers')
 CRAWLER_STATUS = 'crawler-status'
 END_ANCHORS = 'end-anchors'
+RESUME_POLICY = 'resume-policy'
 STATUS_CODES = (200, 403, 404, 410, 502)
 
 
@@ -30,7 +31,7 @@ def study_key(level, prior_l2):
         if level != 'L2':
             raise Rejected('unapproved_study')
         return IDENTIFIERS
-    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS):
+    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS, RESUME_POLICY):
         return level
     key = f'{level}-identifiers'
     if key not in EXTENDED_IDENTIFIERS:
@@ -55,6 +56,16 @@ def anchored_identifier(item):
 
 def assigned(key, row, item):
     entry = item['entry']
+    if entry == feature.RESUME or key == RESUME_POLICY:
+        return (
+            key == RESUME_POLICY and entry == feature.RESUME and row['level'] in ('L2', 'L4')
+            and row['kind'] == 'HostPlugin' and item['kind'] == 'hoster'
+            and item['origins'] == ['https://fixture.invalid']
+            and item['registered'] is None and item['patterns'] == []
+            and item['cases'] == [
+                dict(url='https://fixture.invalid/resume', args=[mode], page=None) for mode in feature.RESUME_MODES
+            ]
+        )
     if anchored_identifier(item) != (key == END_ANCHORS):
         return False
     if key == CRAWLER_STATUS:
@@ -66,9 +77,15 @@ def assigned(key, row, item):
     )
 
 
-def check_anchor_cases(item, java):
+def check_case_results(item, java, responses):
     if anchored_identifier(item) and [r['scalar']['kind'] for r in java] != ['text', 'text', 'null', 'null']:
         raise Rejected('invalid_anchor_cases')
+    if item['entry'] == feature.RESUME and (
+        len(java) != len(feature.RESUME_MODES) or responses != [[] for _ in java]
+        or any(not valid_reference(feature.RESUME, r) or r['requests'] != [] for r in java)
+        or {r['scalar']['value'] for r in java} != {'true', 'false'}
+    ):
+        raise Rejected('invalid_resume_cases')
 
 
 def check_scope(study, records, rights, level, *, prior_l2=None):
@@ -287,7 +304,7 @@ def valid_reference(entry, record):
     value = record['scalar']
     if entry == 'getFileTitle' and value == dict(kind='null-receiver', value=''):
         return True
-    if entry in feature.PAGE:
+    if entry in feature.PAGE or entry == feature.RESUME:
         return value in (dict(kind='bool', value='true'), dict(kind='bool', value='false'))
     return value == dict(kind='null', value='') or (
         value.keys() == {'kind', 'value'} and value['kind'] == 'text' and isinstance(value['value'], str)
@@ -314,7 +331,7 @@ def read_references(item, folder):
             raise
         java.append(record)
         responses.append(receipt)
-    check_anchor_cases(item, java)
+    check_case_results(item, java, responses)
     return java, responses, steps
 
 
@@ -453,7 +470,7 @@ def finalize(study, outcomes):
         equal = generated
         if not n or len(record['java']) != n:
             raise Rejected('missing_reference')
-        check_anchor_cases(item, record['java'])
+        check_case_results(item, record['java'], record.get('responses'))
         for rt, cases in tests.items():
             if len(cases) != n:
                 raise Rejected('missing_outcome')

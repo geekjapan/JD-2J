@@ -82,6 +82,11 @@ def validate(node, depth=0, scope=None, *, features=False):
         children = args[1:]
     elif kind == 'BLOCK':
         scope = scope.copy()
+    elif features and kind == 'ACCOUNT_IS':
+        if (result_type != 'boolean' or len(args) != 2 or type(args[1]) is not bool
+                or args[0] not in ('FREE', 'PREMIUM', 'LIFETIME')):
+            raise ValueError('invalid account category')
+        return
     elif features and kind == 'COMPILED_PATTERN':
         if (len(args) != 2 or result_type != 'java.util.regex.Pattern' or not isinstance(args[0], str)
                 or type(args[1]) is not int or args[1] not in (0, 2)):

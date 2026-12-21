@@ -119,6 +119,8 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 - 8ディレクトリを別名で再生成し、相対パス・ハッシュと各試験の件数を照合する。`progress-01/dashboard.html` は[ローカルの一覧](#study)と同じ操作で絞り込める。実行の有無、登録の有無、権利判断は異なる軸。未試験理由の集計では権利保留を優先し、画面の状態欄では未登録を優先する。いずれも外部公開しない。
 - 合成データの検査には `python3 -m unittest discover -s tests/compiler -p test_progress.py -v` を使う。
 
+各追加計画のオプションは1回ずつ指定する。同じオプションを複数回指定した場合、最後の値で上書きせず、比較前に `duplicate_study` で停止する。
+
 ### 追加の識別子取得を含める場合
 
 `IDENTIFIER_STUDY` に[追加審査](verification/data/studies.json)の `L2-identifiers` に対応する非公開の計画を指定する。M14 の `L2_STUDY` も必要になる。
@@ -169,3 +171,15 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 対象は L2・L3・L4 の自クラス宣言に限定する。式とフラグを組で照合し、末尾指定を保持する。Java の `$` は最終改行の直前にも一致し得るため、この指定を含む変換物には入力全体を ASCII の `!` から `~` までに制限する条件を付ける。文字列中の `\$` は従来どおり文字として扱う。本文や任意の文字列には適用しない。
 
 末尾指定を含む式では、先頭以外の開始アンカーと括弧の外の選択を拒否する。各メソッドに、一致する2入力、どちらかの末尾に文字を加えた不一致、別の不一致を順に与える。初回の比較と再集計の両方で Java の戻り値が順に文字列、文字列、`null`、`null` となることを要求する。URL は文字列としてのみ使い、要求が0件であることも照合する。
+
+### 利用区分による再開可否を含める場合
+
+`--resume-policy` に、L2・L4 の Hoster が自クラスで宣言する `isResumeable` の個別審査計画を指定する。先行計画をすべて再実行し、`progress-06-resume-policy` を含む14ディレクトリを新規に作る。`before` は URL の末尾指定の比較までの累計。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-06" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS" \
+  --crawler-status "$CRAWLER_STATUS_STUDY" --end-anchors "$END_ANCHOR_STUDY" --resume-policy "$RESUME_POLICY_STUDY"
+```
+
+アカウントなし（`GUEST`）と合成した `FREE`、`PREMIUM`、`LIFETIME` の順で4条件を固定する。Java の戻り値に真と偽の両方があり、通信要求と応答がともに空であることを確認する。再集計でも個別の Java 記録を照合し、両方式で4件すべてが一致したメソッドを数える。[変換範囲](COMPILER.md#利用区分による再開可否)は試験用の判定に限る。実サイトでの認証状態、転送、再開の成否は測定しない。

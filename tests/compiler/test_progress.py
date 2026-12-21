@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -213,7 +215,7 @@ class Progress(unittest.TestCase):
         self.studies['crawler-status'] = dict(entries=[item]), dict(report, results={owner: report['results']['owner1']})
         return owner, item
 
-    def test_end_anchor_progress(self):
+    def add_end_anchors(self):
         self.add_status_study()
         owner = 'owner8'
         self.records[owner] = dict(self.records['owner5'], source=dict(sha256=owner), rank=8)
@@ -229,6 +231,10 @@ class Progress(unittest.TestCase):
         plan = dict(entries=[item])
         results = {owner: dict(conversion='generated', java=java, variants=dict(dsl=trials, wasm=trials))}
         self.studies['end-anchors'] = plan, dict(results=results, summary=cohort.finalize(plan, results))
+        return owner, item, java
+
+    def test_end_anchor_progress(self):
+        owner, item, java = self.add_end_anchors()
         summary, details, _ = progress.combine(self.records, self.studies, self.prior)
         self.assertEqual((summary['total']['before'], summary['total']['verified']), (7, 8))
         self.assertTrue(details['owner7']['before'])
@@ -243,6 +249,48 @@ class Progress(unittest.TestCase):
         del self.studies['crawler-status']
         with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
             progress.combine(self.records, self.studies, self.prior)
+
+    def test_duplicate_study_flags(self):
+        with TemporaryDirectory() as tmp:
+            args = [sys.executable, '-B', '-m', 'compiler.progress', *([tmp] * 8), str(Path(tmp) / 'out')]
+            for flag in ('--identifiers', '--extended-identifiers', '--crawler-status', '--end-anchors', '--resume-policy'):
+                count = 2 if flag == '--extended-identifiers' else 1
+                with self.subTest(flag=flag):
+                    result = subprocess.run(
+                        [*args, flag, *(['first'] * count), flag, *(['second'] * count)],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (1, '', 'duplicate_study\n'))
+                    self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_resume_progress(self):
+        self.add_end_anchors()
+        owner = 'owner9'
+        self.records[owner] = dict(self.records['owner6'], source=dict(sha256=owner), rank=9)
+        cases = [
+            dict(url='https://fixture.invalid/resume', args=[mode], page=None)
+            for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
+        ]
+        item = dict(owner=owner, sha256=owner, entry='isResumeable', kind='hoster', patterns=[],
+                    origins=['https://fixture.invalid'], registered=None, cases=cases)
+        java = [dict(requests=[], scalar=dict(kind='bool', value=v)) for v in ('false', 'true', 'true', 'false')]
+        trials = [dict(status='equal', result=r) for r in java]
+        plan = dict(entries=[item])
+        results = {owner: dict(conversion='generated', java=java, responses=[[], [], [], []],
+                               variants=dict(dsl=trials, wasm=trials))}
+        self.studies['resume-policy'] = plan, dict(results=results, summary=cohort.finalize(plan, results))
+        summary, details, _ = progress.combine(self.records, self.studies, self.prior)
+        self.assertEqual((summary['total']['before'], summary['total']['verified']), (8, 9))
+        self.assertTrue(details['owner8']['before'])
+        self.assertFalse(details[owner]['before'])
+        self.assertEqual(details[owner]['methods'], ['isResumeable'])
+        with patch.dict(cases[0], args=['OTHER']), self.assertRaisesRegex(Rejected, 'invalid_assignment'):
+            progress.combine(self.records, self.studies, self.prior)
+        del self.studies['end-anchors']
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.combine(self.records, self.studies, self.prior)
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.run(*([None] * 9), resume_policy='policy')
 
     def test_crawler_status_is_separate_from_l1_history(self):
         owner, item = self.add_status_study()
