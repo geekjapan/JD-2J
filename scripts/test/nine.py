@@ -69,6 +69,16 @@ def rehearse(source, work, reports, assembly_only):
             return
         raise RuntimeError('changed set accepted')
 
+    archive = folder / next(iter(expected))
+    with archive.open('r+b') as edited:
+        original = edited.read(1)
+        edited.seek(0)
+        edited.write(bytes([original[0] ^ 1]))
+        edited.flush()
+        refused()
+        edited.seek(0)
+        edited.write(original)
+
     first, second = receipts[:2]
     stamp = folder / (first.name + '.sig')
     stamp.rename(work / 'held')
@@ -78,7 +88,7 @@ def rehearse(source, work, reports, assembly_only):
     refused()
     hosts = sorted(k for k, v in reports.items() if v['host_tested'])
     print('offline-set ' + json.dumps(dict(head=head, hashes=hashes, assets=9, verified=3, host_tested=hosts, missing='denied',
-                                          mixed='denied', publication='denied', uploaded=0), sort_keys=True))
+                                          mixed='denied', tampered='denied', publication='denied', uploaded=0), sort_keys=True))
 
 
 if __name__ == '__main__':
