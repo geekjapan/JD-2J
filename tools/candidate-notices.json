@@ -23,7 +23,7 @@
       "windows"
     ]
   },
-  "GNU C Library (system dependency)": {
+  "GNU C Library (startup files and system dependency)": {
     "url": "https://raw.githubusercontent.com/bminor/glibc/a0ce8b0779e290596e99ca6d96c301684a2d7cfe/COPYING.LESSERv2",
     "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95",
     "targets": [
@@ -171,6 +171,34 @@
     "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
     "targets": [
       "darwin"
+    ]
+  },
+  "MinGW-w64 runtime (MinGW-Builds copy)": {
+    "url": "https://raw.githubusercontent.com/niXman/mingw-builds/078568912c10e931f8f3dab153e948b90edb44dc/licenses/mingw-w64/COPYING.MinGW-w64-runtime.txt",
+    "sha256": "36a4857b6557a97baa82762444ffd6a74c7575015595dc26ff02215c299f81f6",
+    "targets": [
+      "windows"
+    ]
+  },
+  "MinGW-w64 winpthreads": {
+    "url": "https://raw.githubusercontent.com/niXman/mingw-builds/078568912c10e931f8f3dab153e948b90edb44dc/licenses/winpthreads/COPYING",
+    "sha256": "63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177",
+    "targets": [
+      "windows"
+    ]
+  },
+  "GNU libiconv (MinGW-Builds copy)": {
+    "url": "https://raw.githubusercontent.com/niXman/mingw-builds/078568912c10e931f8f3dab153e948b90edb44dc/licenses/libiconv/COPYING.LIB",
+    "sha256": "56bdea73b6145ef6ac5259b3da390b981d840c24cb03b8e1cbc678de7ecfa18d",
+    "targets": [
+      "windows"
+    ]
+  },
+  "GNU libiconv 1.17 (source release)": {
+    "url": "https://raw.githubusercontent.com/arthenica/libiconv/v1.17/COPYING.LIB",
+    "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "targets": [
+      "windows"
     ]
   }
 }

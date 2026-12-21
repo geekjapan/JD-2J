@@ -48,6 +48,9 @@ class Notices(unittest.TestCase):
                     return dist.materials('go', module, 'linux', arch, {'jd2j': binary}, {'cli': deps}, profile)
 
                 self.assertIn('inventory.json', audit()[0])
+                with patch.object(notices, 'texts', return_value=({}, {})):
+                    with self.assertRaisesRegex(ValueError, 'missing notices'):
+                        audit()
                 for change in [dict(arch='arm64'), dict(binary=b'changed'), dict(deps=set()), dict(profile={})]:
                     with self.assertRaises(ValueError):
                         audit(**change)

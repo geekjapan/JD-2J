@@ -2,6 +2,16 @@
 
 候補の識別子は `v0.1.0-beta.1`。同じ候補で再試験するため、各ビルドは Git コミット、OS、CPU、ZIP の SHA-256 で識別する。これは内部検査用で、配布は保留中。タグ、公開鍵の登録、GitHub Releases、実行ファイルのアップロードは行わない。
 
+## 検証対象の OS と CPU
+
+| 対象 | 確認した条件 |
+|---|---|
+| macOS arm64 | Apple Silicon。画面2本の起動対象は 12.0。macOS 12 実機での起動は未検証 |
+| Windows amd64 | x64。WebView2 と、MinGW-Builds で作った `native.exe` の [Universal CRT](https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment) は OS 側で用意する |
+| Linux amd64 | Ubuntu 26.04 の `amd64v3` パッケージを使った画面2本は x86-64-v3 を要する。Ubuntu 24.04 での別ビルドは x86-64-baseline を記録した |
+
+Linux では ZIP 名の `amd64` や Go の `GOAMD64=v1` だけで CPU の適合を決めない。展開後、起動前に `readelf -n native desktop` で各ファイルの `x86 ISA needed` を確認する。OS が供給するライブラリにも実行条件がある。旧世代 CPU での起動や、表にない OS・CPU の組み合わせは未検証。
+
 ## 手元で再現する
 
 1. [開発環境](../CONTRIBUTING.md)を用意し、ローカルの変更がない独立した clone で対象コミットを選ぶ。Go が Git リビジョンを記録できない場合は停止する。追加の worktree では `.git` がファイルになり、ビルドに版が入らない場合がある。

@@ -22,7 +22,7 @@
     "runtime_notices": [
       "GCC runtime library exception",
       "GCC runtime terms, read with the exception",
-      "GNU C Library (system dependency)"
+      "GNU C Library (startup files and system dependency)"
     ]
   },
   "windows": {
@@ -30,12 +30,17 @@
     "sha256": "f75fb92ae286aa17037d9850097a214b591d2a76e863858d06972193c12f385c",
     "retained": "00e73d1e23394b6ba59cbb0fccc633d4cffbc4e8f95b7d20d62bb905e20033ff",
     "native": [
-      "84c0faaee2e8268ff50a42e67cedd85737c2141228b947eb01a77325a6ce81a0"
+      "84c0faaee2e8268ff50a42e67cedd85737c2141228b947eb01a77325a6ce81a0",
+      "c61a115110d209ba01942c4037d1c2b77924d8eb1f8da6468d4195f231486649"
     ],
     "runtime_notices": [
       "GCC runtime library exception",
       "GCC runtime terms, read with the exception",
-      "MinGW-w64 runtime"
+      "MinGW-w64 runtime",
+      "MinGW-w64 runtime (MinGW-Builds copy)",
+      "MinGW-w64 winpthreads",
+      "GNU libiconv (MinGW-Builds copy)",
+      "GNU libiconv 1.17 (source release)"
     ]
   }
 }
