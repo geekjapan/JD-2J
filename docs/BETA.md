@@ -5,20 +5,22 @@
 ## 手元で再現する
 
 1. [開発環境](../CONTRIBUTING.md)を用意し、ローカルの変更がない独立した clone で対象コミットを選ぶ。Go が Git リビジョンを記録できない場合は停止する。追加の worktree では `.git` がファイルになり、ビルドに版が入らない場合がある。
-2. `python3 scripts/test/interface.py` で、CLI、ブラウザー、実 WebView 内の操作とメモリを検査する。完了後、同じ環境で `python3 scripts/test/releases.py` を実行する。Linux の仮想ディスプレイでは各コマンドの先頭に `xvfb-run -a` を付ける。通常のキューや実アカウントを使わない。
+2. `python3 scripts/test/interface.py` で、CLI、ブラウザー、実 WebView とネイティブ画面の操作とメモリを検査する。完了後、同じ環境で `python3 scripts/test/releases.py` を実行する。Linux の仮想ディスプレイでは各コマンドの先頭に `xvfb-run -a` を付ける。通常のキューや実アカウントを使わない。
 3. 末尾の `release-dry-run` でコミット、版、サイズ、ハッシュ、再生成一致、公開拒否、アップロード0を確認する。試験用の ZIP と鍵は使い捨て。保管用の未署名アーカイブをローカルに作る手順は[配布準備](UPDATES.md)を参照。
 
 Windows のメモリ測定では、[Win32_Process の親 ID と作成日時](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process#properties) を同じ標本から読み取る。子のほうが親より先に作成されていた場合だけ、ID の再利用で生じた親子関係を除外する。時刻が同じか子の時刻が不明なら除外しない。ヘッドレス測定では対象の作成時刻が不明な場合や子プロセスが残る場合に停止する。
 
 ## 配布前の確認
 
-- `jd2j`、`daemon`、`desktop`、`pluginctl` の4本と `NOTICE.txt`、`sbom.json`、`provenance.json` だけを同梱する。Windows の実行ファイルには `.exe` が付く。SBOM の製品版、来歴の候補名、NOTICE の版を照合し、各実行ファイルのダイジェストを再計算する。ZIP と同じ場所にチェックサムを置き、試験ではその内容に署名する。実際の配布には独立した信頼経路と本番署名が必要。
+- `jd2j`、`daemon`、`desktop`、`native`、`pluginctl` の5本と `NOTICE.txt`、`sbom.json`、`provenance.json` だけを同梱する。Windows の実行ファイルには `.exe` が付く。SBOM の製品版、来歴の候補名、NOTICE の版を照合し、各実行ファイルのダイジェストを再計算する。ZIP と同じ場所にチェックサムを置き、試験ではその内容に署名する。実際の配布には独立した信頼経路と本番署名が必要。
 - Go 1.26.12 と、実行ファイルの情報に現れる外部 Go モジュールを点検する。[確認表](../tools/candidate-dependencies.json)には3 OS 合計16モジュールの版、対象 OS、主なライセンス表示、配布条件に関係する直下31ファイルの SHA-256 を記録した。照合するファイル名の先頭は `LICENSE`、`NOTICE`、`PATENTS`、`AUTHORS`、`COPYING`、`COPYRIGHT`。ビルド前に両モジュールで `go mod download` と `go mod verify` を実行し、ビルドに使った両モジュールの `go.sum` と突合する。版、リンクされたモジュールの集合、チェックサム、表示ファイルに相違や欠落があれば、個別に確認し直すまで候補を作らない。
 - [MIT](https://opensource.org/license/mit) の表示、[BSD 2条項](https://opensource.org/license/bsd-2-clause)の表示と免責、[BSD 3条項](https://opensource.org/license/bsd-3-clause)の追加の名称利用条件、[Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) のライセンス本文・改変と NOTICE の扱いを部品ごとに確認する。YAML は複数の表示があり、modernc の関連ファイルには SQLite や第三者の条件も含まれる。主な表示だけで派生部分の条件を確定しない。Go 本体、埋込み素材、生成コード、下位ディレクトリや同梱文書、必要な著作権表示・ライセンス全文の確認と収録、[本体のライセンス決定](LICENSE_POLICY.md)が公開前に残る。
-- macOS のデスクトップ版は [Go 1.26 の最小要件](https://go.dev/wiki/MinimumRequirements) に合わせて、C のコンパイルとリンクに `-mmacosx-version-min=12.0` を指定する。候補の生成時と再検査時に `xcrun vtool -show-build` で起動対象の OS バージョンを照合する。これはビルド設定の検査で、macOS 12 実機での起動は未検証。
-- WebView2、WebKit、GTK 3 と WebKitGTK 4.1 などは OS 側で用意する。[対象環境](CONSOLE.md)と OS ごとの配布・署名要件を配布時に再確認する。Java、上流コード、非公開試験の変換結果、ネイティブ GUI 試作、試験用ドライバーは同梱しない。ビルド用の JDK と通常の利用環境を区別する。
+- macOS の desktop と native は [Go 1.26 の最小要件](https://go.dev/wiki/MinimumRequirements) に合わせて、C のコンパイルとリンクに `-mmacosx-version-min=12.0` を指定する。候補の生成時と再検査時に `xcrun vtool -show-build` で起動対象の OS バージョンを照合する。これはビルド設定の検査で、macOS 12 実機での起動は未検証。
+- WebView2、WebKit、GTK 3 と WebKitGTK 4.1 などは OS 側で用意する。[対象環境](CONSOLE.md)と OS ごとの配布・署名要件を配布時に再確認する。Java、上流コード、非公開試験の変換結果、試験用ドライバーは同梱しない。ビルド用の JDK と通常の利用環境を区別する。
 
 ## 展開後に確認する範囲
+
+- `native` は空の PATH で実ウィンドウが開くことと、標準入力の試験命令で終了しないことを確認する。認証、転送と設定の操作は `interface_probe` 付きの別ビルドで OS の実ボタンを作動させて調べる。配布候補に試験命令の読取り処理を組み込まない。
 
 合成配信元で HTTP/HTTPS、並列取得、リダイレクト、信頼されない証明書、破損、再起動後の再開を検証する。展開した CLI、デーモンの Web 画面、デスクトップのローカル配信経路で、計画の中止・承認、停止・再開、ファイル照合、クライアント終了後の転送を確認する。
 

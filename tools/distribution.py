@@ -21,6 +21,7 @@ PROGRAMS = {
     'cli': 'cmd/jd2j',
     'daemon': 'cmd/daemon',
     'desktop': 'frontend/desktop',
+    'native': 'frontend/native',
     'pluginctl': 'cmd/pluginctl',
 }
 DESKTOP_TAGS = 'production,release'
@@ -30,8 +31,13 @@ MACOS_TARGET = '12.0'
 NOTICE = (
     f'JD-2J {CANDIDATE}. Internal verification only. No redistribution approval.\n'
     'See sbom.json for linked Go modules. System components are provided by the OS.\n'
+    'The native window uses Cocoa on macOS, Win32 on Windows, or GTK 3 on Linux.\n'
     'The desktop requires WebView2 on Windows, WebKit on macOS, or GTK 3 and WebKitGTK 4.1 on Linux.\n'
 )
+
+
+def cgo(program, target):
+    return '1' if program == 'native' or program == 'desktop' and target != 'windows' else '0'
 
 
 def gui_environment():
@@ -77,7 +83,10 @@ def build(folder):
             if desktop
             else []
         )
-        env = gui_environment() if desktop else dict(os.environ, CGO_ENABLED='0', GOWORK='off')
+        if key == 'native':
+            extra = ['-ldflags', '-s -w' + (' -H windowsgui' if EXE else '')]
+        env = gui_environment() if desktop or key == 'native' else os.environ.copy()
+        env.update(CGO_ENABLED=cgo(key, PLATFORM), GOWORK='off')
         subprocess.run(
             [*BASE, *extra, '-o', target, '.' if desktop else './' + path],
             cwd=ROOT / path if desktop else ROOT,
@@ -126,13 +135,13 @@ def records(head, hashes, compiler, modules, target, arch, candidate):
         raise ValueError('missing Go checksum')
     files, subjects, components, settings = {}, [], [], {}
     for name, digest in sorted(hashes.items()):
-        desktop = name in {'desktop', 'desktop.exe'}
-        flags = dict(GOOS=target, GOARCH=arch, CGO_ENABLED='1' if desktop and target != 'windows' else '0')
+        program = name.removesuffix('.exe')
+        flags = dict(GOOS=target, GOARCH=arch, CGO_ENABLED=cgo(program, target))
         flags['-trimpath'] = 'true'
-        if desktop:
+        if program == 'desktop':
             flags['-tags'] = DESKTOP_TAGS + (',gtk3' if target == 'linux' else '')
-            if candidate and target == 'darwin':
-                flags['macosDeploymentTarget'] = MACOS_TARGET
+        if program in ('native', 'desktop') and candidate and target == 'darwin':
+            flags['macosDeploymentTarget'] = MACOS_TARGET
         settings[name] = flags
         subjects.append(dict(name=name, digest=dict(sha256=digest)))
         components.append(
@@ -203,10 +212,10 @@ def inspect_binaries(binaries, head, target, *, candidate=False):
             or flags['GOOS'] != target
             or flags.get('-tags', '')
             != (DESKTOP_TAGS + (',gtk3' if target == 'linux' else '') if key == 'desktop' else '')
-            or flags['CGO_ENABLED'] != ('1' if key == 'desktop' and not suffix else '0')
+            or flags['CGO_ENABLED'] != cgo(key, target)
         ):
             raise ValueError('unexpected binary')
-        if candidate and key == 'desktop' and target == 'darwin':
+        if candidate and key in ('native', 'desktop') and target == 'darwin':
             verify_macos_target(exe)
         toolchains.add((info['GoVersion'], flags['GOARCH']))
         for dep in info['Deps']:
