@@ -51,6 +51,11 @@ def common_pattern(pattern):
     return not inside
 
 
+def end_anchored(pattern):
+    # Removing a literal escaped dollar leaves a dangling escape, rejected by common_pattern.
+    return len(pattern) <= 1024 and pattern.endswith('$') and common_pattern(pattern[:-1])
+
+
 def identifier_block(block):
     # Validate the whole body so an eager capture or a write cannot bypass the null guard.
     def check(condition):
@@ -106,10 +111,11 @@ class Feature(Lower):
     signatures = SIGNALS
     features = True
 
-    def __init__(self, registered, patterns):
+    def __init__(self, registered, patterns, *, identifier=False):
         super().__init__()
         self.registered = registered
         self.patterns = patterns
+        self.anchored = {p for p, _ in patterns if identifier and end_anchored(p)}
         self.used = set()
 
     def method(self, entry):
@@ -131,7 +137,7 @@ class Feature(Lower):
         require(
             (pattern, flags) in self.patterns and flags in (0, 2, 32, 34, 322), node, 'unreviewed_pattern'
         )
-        require(common_pattern(pattern), node)
+        require(pattern in self.anchored or common_pattern(pattern), node)
         self.used.add((pattern, flags))
         if full:
             pattern = r'\A(?:' + pattern + r')\z'
@@ -291,9 +297,12 @@ def translate(typed, source, provenance, origins, plugin_id, entry, kind, patter
     method = {'decryptIt': 'crawl_links', 'requestFileInformation': 'fetch_metadata'}.get(
         entry, 'check_availability'
     )
-    lower = Feature(registered, set(patterns))
+    identifier = kind == 'hoster' and entry == 'getFID' and registered is None
+    lower = Feature(registered, set(patterns), identifier=identifier)
+    # Java's $ can also match before a final line terminator. Bound the entire URL at execution.
+    subject = r'https?://[!-~]+' if lower.anchored else r'https?://.+'
     result = document(
-        lower, methods, provenance, origins, r'https?://.+', plugin_id, '1.3', kind, method, features
+        lower, methods, provenance, origins, subject, plugin_id, '1.3', kind, method, features
     )
     if lower.used != lower.patterns:
         raise Rejected('unexpected_pattern')

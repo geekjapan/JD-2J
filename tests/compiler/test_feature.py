@@ -290,7 +290,7 @@ public class Availability {
         for runtime in ('dsl', 'wasm'):
             self.assertEqual([trial['status'] for trial in report['variants'][runtime]], ['equal'] * 5)
 
-    def test_identifier_fallback(self):
+    def identifier_fixture(self):
         files = self.regex_fixture({
             'jd/plugins/DownloadLink.java': """
 package jd.plugins;
@@ -317,21 +317,8 @@ public class Catalog {
 """
         source = self.root / 'fixture/Catalog.java'
         source.parent.mkdir(exist_ok=True)
-        fallback = 'id = new Regex(link.getPluginPatternMatcher(), "/old/([0-9]+)/").getMatch(0);'
-        patterns = [('/(item)/([a-z]*)/', 34), ('/old/([0-9]+)/', 34)]
-        origin = 'https://fixture.invalid'
 
-        fields = """
-    private static final Pattern FIRST = Pattern.compile("/(item)/([a-z]*)/", Pattern.CASE_INSENSITIVE);
-    private static final Pattern OTHER = Pattern.compile("/old/([0-9]+)/");
-"""
-        compiled = [(patterns[0][0], 2), (patterns[1][0], 0)]
-        early = 'if (id != null) { return id; } ' + fallback.replace('"/old/([0-9]+)/"', 'OTHER')
-
-        def compile_case(body, approved=patterns, declarations='', result_expr='id'):
-            first = 'FIRST' if declarations else '"/(item)/([a-z]*)/"'
-            capture = f'new Regex(link.getPluginPatternMatcher(), {first}).getMatch(1)'
-            method = f'return {capture};' if body is None else f'String id = {capture}; {body} return {result_expr};'
+        def compile_method(method, approved, declarations=''):
             source.write_bytes((code % (declarations, method)).encode())
             subprocess.run(['javac', '-proc:none', '-d', self.root, *files, source], check=True, timeout=30)
             result = subprocess.run(
@@ -343,8 +330,73 @@ public class Catalog {
                 raise diagnose(result.stderr)
             meta = dict(self.source, file='fixture/Catalog.java', sha256=sha256(source.read_bytes()).hexdigest())
             return feature.translate(
-                result.stdout, source.read_bytes(), meta, [origin], 'demo', 'getFID', 'hoster', approved
+                result.stdout, source.read_bytes(), meta, ['https://fixture.invalid'], 'demo', 'getFID', 'hoster', approved
             )[0]
+
+        return source, compile_method
+
+    def check_identifiers(self, program, cases, denied=()):
+        raw, dsl, _ = generate(self.compiler, program)
+        binaries = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
+        for path, expected in cases:
+            address = 'https://fixture.invalid/' + path
+            java = subprocess.check_output([*self.java, 'fixture.Catalog', address], timeout=15).decode()
+            self.assertEqual(java, expected)
+            ref = dict(requests=[], scalar=dict(kind=java.partition('=')[0], value=java.partition('=')[2]))
+            case = dict(url=address, args=[], page=None)
+            for rt, doc in binaries:
+                message = cohort.packet(program, case, [])
+                message[rt] = b64encode(doc).decode()
+                actual = cohort.observe(self.observer, message, 'getFID', case, ref)
+                self.assertEqual(actual['status'], 'equal', (path, rt, actual))
+
+        for ending in denied:
+            case = dict(url='https://fixture.invalid/unit/42' + ending, args=[], page=None)
+            for rt, doc in binaries:
+                message = cohort.packet(program, case, [])
+                message[rt] = b64encode(doc).decode()
+                with self.subTest(ending=ending, runtime=rt), self.assertRaisesRegex(Rejected, 'runtime_denied'):
+                    invoke(self.observer, message, '-feature')
+
+    def test_identifier_end_anchor(self):
+        _, compile_method = self.identifier_fixture()
+
+        def capture(pattern):
+            return 'return new Regex(link.getPluginPatternMatcher(), ' + json.dumps(pattern) + ').getMatch(0);'
+
+        pattern = '/unit/([0-9]*)$'
+        program = compile_method(capture(pattern), [(pattern, 34)])
+        self.check_identifiers(program, (
+            ('unit/42', 'text=42'), ('UNIT/7', 'text=7'), ('unit/', 'text='),
+            ('unit/42/extra', 'null'), ('unit/42x', 'null'), ('other/42', 'null'),
+        ), denied=('\n', '\r', '\r\n', '\u0085', '\u2028', '\u2029', ' ', 'é'))
+
+        literal = r'/unit/([0-9]*)\$'
+        old = compile_method(capture(literal), [(literal, 34)])
+        self.assertEqual(old['manifest']['pattern'], r'https?://.+')
+        self.check_identifiers(old, (('unit/42$', 'text=42'), ('unit/42', 'null'), ('unit/42$/more', 'text=42')))
+        with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
+            compile_method(capture(pattern), [(pattern, 0)])
+        for invalid in ('/unit/([0-9]+)$/', '/unit/([0-9]+)$$', '(?m)/unit/([0-9]+)$'):
+            with self.subTest(pattern=invalid), self.assertRaisesRegex(Rejected, 'semantic_mismatch'):
+                compile_method(capture(invalid), [(invalid, 34)])
+
+    def test_identifier_fallback(self):
+        source, compile_method = self.identifier_fixture()
+        fallback = 'id = new Regex(link.getPluginPatternMatcher(), "/old/([0-9]+)/").getMatch(0);'
+        patterns = [('/(item)/([a-z]*)/', 34), ('/old/([0-9]+)/', 34)]
+        fields = """
+    private static final Pattern FIRST = Pattern.compile("/(item)/([a-z]*)/", Pattern.CASE_INSENSITIVE);
+    private static final Pattern OTHER = Pattern.compile("/old/([0-9]+)/");
+"""
+        compiled = [(patterns[0][0], 2), (patterns[1][0], 0)]
+        early = 'if (id != null) { return id; } ' + fallback.replace('"/old/([0-9]+)/"', 'OTHER')
+
+        def compile_case(body, approved=patterns, declarations='', result_expr='id'):
+            first = 'FIRST' if declarations else '"/(item)/([a-z]*)/"'
+            capture = f'new Regex(link.getPluginPatternMatcher(), {first}).getMatch(1)'
+            method = f'return {capture};' if body is None else f'String id = {capture}; {body} return {result_expr};'
+            return compile_method(method, approved, declarations)
 
         for body, reviewed, declarations, result_expr in (
             (None, compiled[:1], fields, 'id'),
@@ -365,25 +417,13 @@ public class Catalog {
                 self.assertEqual([s['op'] for s in steps], ['let', 'if', 'observe.optional', 'return'])
                 self.assertEqual(steps[1]['args'][0]['op'], 'is.null')
                 self.assertEqual(steps[1]['body'][0]['args'][0]['op'], 'capture')
-            raw, dsl, _ = generate(self.compiler, program)
-            binaries = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
-            for path, expected in (
+            self.check_identifiers(program, (
                 ('item/Blue/old/42/', 'text=Blue'),
                 ('item//old/42/', 'text='),
                 ('old/42/', 'text=42' if body else 'null'),
                 ('OLD/42/', 'text=42' if body and not declarations else 'null'),
                 ('unmatched/', 'null'),
-            ):
-                address = origin + '/' + path
-                java = subprocess.check_output([*self.java, 'fixture.Catalog', address], timeout=15).decode()
-                self.assertEqual(java, expected)
-                case = dict(url=address, args=[], page=None)
-                for rt, doc in binaries:
-                    message = cohort.packet(program, case, [])
-                    message[rt] = b64encode(doc).decode()
-                    ref = dict(requests=[], scalar=dict(kind=java.partition('=')[0], value=java.partition('=')[2]))
-                    actual = cohort.observe(self.observer, message, 'getFID', case, ref)
-                    self.assertEqual(actual['status'], 'equal', (body, path, rt, actual))
+            ))
 
         legacy = subprocess.run(
             ['java', '-Djd2j.typed=true', '-cp', self.root, 'Translate', source, self.root,

@@ -177,6 +177,8 @@ class Progress(unittest.TestCase):
                 progress.run(*([None] * 9), identifiers=previous, extended_identifiers=extra)
         with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
             progress.run(*([None] * 9), identifiers='L2', crawler_status='status')
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.run(*([None] * 9), identifiers='L2', extended_identifiers=['L3', 'L4'], end_anchors='anchor')
 
     def test_repeated_owner_stops_before_replay(self):
         def review(cache, path, key):
@@ -198,7 +200,7 @@ class Progress(unittest.TestCase):
                 progress.run(*([root] * 9), identifiers=root, extended_identifiers=[root, root], crawler_status=root)
             replay.assert_not_called()
 
-    def test_crawler_status_is_separate_from_l1_history(self):
+    def add_status_study(self):
         self.add_identifiers(4, 'L2')
         self.add_identifiers(5, 'L3')
         self.add_identifiers(6, 'L4')
@@ -209,6 +211,26 @@ class Progress(unittest.TestCase):
         plan, report = self.studies['L1']
         item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='isOffline')
         self.studies['crawler-status'] = dict(entries=[item]), dict(report, results={owner: report['results']['owner1']})
+        return owner, item
+
+    def test_end_anchor_progress(self):
+        self.add_status_study()
+        owner = 'owner8'
+        self.records[owner] = dict(self.records['owner5'], source=dict(sha256=owner), rank=8)
+        plan, report = self.studies['L3-identifiers']
+        item = dict(plan['entries'][0], owner=owner, sha256=owner)
+        self.studies['end-anchors'] = dict(entries=[item]), dict(report, results={owner: report['results']['owner5']})
+        summary, details, _ = progress.combine(self.records, self.studies, self.prior)
+        self.assertEqual((summary['total']['before'], summary['total']['verified']), (7, 8))
+        self.assertTrue(details['owner7']['before'])
+        self.assertFalse(details[owner]['before'])
+        self.assertEqual(details[owner]['methods'], ['getFID'])
+        del self.studies['crawler-status']
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.combine(self.records, self.studies, self.prior)
+
+    def test_crawler_status_is_separate_from_l1_history(self):
+        owner, item = self.add_status_study()
         summary, details, _ = progress.combine(self.records, self.studies, self.prior)
         self.assertEqual((summary['total']['before'], summary['total']['verified']), (6, 7))
         self.assertTrue(details['owner6']['before'])

@@ -155,3 +155,17 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 追加するのは L1・L2・L4 の未試験クラスで、応答コードだけを読む宣言に限る。各メソッドで同じ合成本文に 200、403、404、410、502 を順に付け、毎回新しい状態で検査する。隔離した Java はループバックの `/page` を1回だけ GET し、DSL・WASM は同じ応答をメモリから再生する。真偽値、要求内容と回数、応答コード、本文の SHA-256 を照合する。認証や再試行、通常の転送、合成 HTTPS 記録用 API の許可範囲は変更しない。
 
 `progress-04-crawler-status` を含む12ディレクトリを再生成する。各計画の集計前に Java の個別記録から戻り値と通信を再照合する。`before` は L3・L4 の識別子取得を含む検証までの累計。M13 の L1 入口調査で当時試験したメソッドはそのまま保持する。
+
+### URL の末尾で終わる識別子を含める場合
+
+`--end-anchors` には、`getFID` が URL の末尾を `$` で指定する Hoster の個別審査計画を渡す。先行する比較をすべて再実行し、`progress-05-end-anchors` を含む13ディレクトリを新たに作る。`before` は Crawler の応答コード判定までの累計。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-05" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS" \
+  --crawler-status "$CRAWLER_STATUS_STUDY" --end-anchors "$END_ANCHOR_STUDY"
+```
+
+対象は L2・L3・L4 の自クラス宣言に限定する。式とフラグを組で照合し、末尾指定を保持する。Java の `$` は最終改行の直前にも一致し得るため、この指定を含む変換物には入力全体を ASCII の `!` から `~` までに制限する条件を付ける。文字列中の `\$` は従来どおり文字として扱う。本文や任意の文字列には適用しない。
+
+各メソッドで一致する2入力、どちらかの末尾に文字を加えた不一致、別の不一致を調べる。URL は文字列としてのみ使い、要求が0件であることも照合する。

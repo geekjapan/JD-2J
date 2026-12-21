@@ -145,6 +145,39 @@ class Cohort(unittest.TestCase):
         with self.assertRaises(Rejected):
             cohort.check_scope(plan, records, rights, 'L5')
 
+    def test_end_anchor_scope(self):
+        plan, records, rights = sample()
+        item = plan['entries'][0]
+        owner = item['owner']
+        cases = [
+            dict(url='https://fixture.invalid/' + path, args=[], page=None)
+            for path in ('u/1', 'u/23', 'u/1/extra', 'other')
+        ]
+        item.update(entry='getFID', patterns=[['/u/([0-9]+)$', 34]], cases=cases)
+
+        def check(key='end-anchors', **changes):
+            return cohort.check_scope(dict(plan, entries=[dict(item, **changes)]), records, rights, key)
+
+        for level in ('L2', 'L3', 'L4'):
+            records[owner]['level'] = level
+            self.assertIn(owner, check())
+            with self.assertRaises(Rejected):
+                check(level)
+        for change in (
+            dict(entry='getURLTitle'), dict(kind='crawler'), dict(registered=item['patterns'][0]),
+            dict(patterns=[]), dict(patterns=[[r'/u/([0-9]+)\$', 34]]), dict(cases=cases[:-1]),
+            dict(cases=cases[::-1]),
+        ):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                check(**change)
+        for invalid in (' ', '\n', '\r', '\u0085', '\u2028', '\u2029', '?q=1', '#x'):
+            with self.subTest(invalid=invalid), self.assertRaises(Rejected):
+                check(cases=[*cases[:-1], dict(cases[-1], url=cases[-1]['url'] + invalid)])
+        for level in ('L1', 'L5'):
+            records[owner]['level'] = level
+            with self.assertRaises(Rejected):
+                check()
+
     def test_crawler_status_scope(self):
         plan, records, rights = sample()
         item = next(e for e in plan['entries'] if e['entry'] == 'isOffline')
@@ -206,7 +239,10 @@ class Cohort(unittest.TestCase):
             study = root / 'identifiers'
             study.write_bytes(b'{"entries":[]}')
             digest = cohort.batch.digest(study)
-            pins = {'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest, 'crawler-status': 'c' * 64}
+            pins = {
+                'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest,
+                'crawler-status': 'c' * 64, 'end-anchors': 'd' * 64,
+            }
             args = root, root, root, root, root, study, digest, root / 'new'
             with patch.object(cohort.batch, 'read', return_value=pins):
                 for key in pins:
