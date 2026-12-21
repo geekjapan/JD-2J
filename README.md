@@ -2,7 +2,9 @@
 
 JD-2J は Windows、macOS、Linux で動く開発中のダウンロードマネージャーです。Go 製の転送エンジンを CLI、Web ブラウザー、Wails、[ネイティブ画面](docs/CONSOLE.md#ネイティブ画面)から操作できます。一般の HTTP/HTTPS 転送と下記の検査は Java や外部 LLM を使わずに実行できます。
 
-検証用の[ベータ版候補](docs/BETA.md)を3 OS で試験しました。一般配布は保留中です。完了した転送を1件表示し、3 OS で各構成を計30回測定しました。150 MB 以内に収まったのはネイティブで30回、小型 Wails で0回、大型 Wails で0回でした。[測定条件と機能差](docs/verification/M19.md)を参照してください。
+検証用の[ベータ版候補](docs/BETA.md)は、macOS arm64、Linux amd64、Windows amd64 で[再ビルド、転送、復旧](docs/verification/M21.md)を確認しました。一般配布は保留中です。
+
+完了した転送を1件表示し、3 OS で各構成を計30回測定しました。150 MB 以内に収まったのはネイティブで30回、小型 Wails で0回、大型 Wails で0回でした。[測定条件と機能差](docs/verification/M19.md)を参照してください。
 
 ## ファイルをダウンロードする
 
@@ -39,7 +41,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 - [M4 DSL 実行](docs/verification/M4.md) ・ [M5 変換と比較](docs/verification/M5.md) ・ [M6 WASM](docs/verification/M6.md) ・ [M7 一括検証](docs/verification/M7.md)
 - [M8 操作画面](docs/verification/M8.md) ・ [M9 署名付き更新](docs/verification/M9.md) ・ [M10 Java なしでの実行](docs/verification/M10.md)
 - [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md) ・ [M13 L1 の入口調査](docs/verification/M13.md) ・ [M14 L2 と全候補の集計](docs/verification/M14.md) ・ [M15 ベータ版候補の判定](docs/verification/M15.md)
-- [第3期計画](docs/PROJECT_PLAN_V3.md) ・ [M16 署名付き Crawler からの保存](docs/verification/M16.md) ・ [M17 共通親での比較](docs/verification/M17.md) ・ [M18 クラス単位の判定](docs/verification/M18.md) ・ [M19 ネイティブ画面の操作とメモリ](docs/verification/M19.md) ・ [M20 更新と復旧](docs/verification/M20.md)
+- [第3期計画](docs/PROJECT_PLAN_V3.md) ・ [M16 署名付き Crawler からの保存](docs/verification/M16.md) ・ [M17 共通親での比較](docs/verification/M17.md) ・ [M18 クラス単位の判定](docs/verification/M18.md) ・ [M19 ネイティブ画面の操作とメモリ](docs/verification/M19.md) ・ [M20 更新と復旧](docs/verification/M20.md) ・ [M21 配布候補と再現性](docs/verification/M21.md)
 
 ## M0 で分かったこと
 
