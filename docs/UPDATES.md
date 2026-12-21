@@ -49,7 +49,7 @@ set -- -dir "$QUEUE" -id "$ID" -runtime dsl -key "$PUBLIC_HEX" -origin https://f
 
 ### オフラインの予行
 
-同一コミットで、各 OS の担当者が `python3 scripts/test/releases.py --keep "$NEW_HOST_DIR"` を実行します。Linux は `xvfb-run -a` を付けます。出力先は checkout 外の新しいディレクトリです。2回のビルドが一致し、展開、通常起動、合成転送、復旧と拒否の試験を通った場合に、同じハッシュの未署名 ZIP、`.sha256`、OS 名の JSON を残します。CI は保存先を指定せず、集計 `release-dry-run` だけを残します。
+同一コミットで、各 OS の担当者が `python3 scripts/test/releases.py --keep "$NEW_HOST_DIR"` を実行します。Linux は `xvfb-run -a` を付けます。出力先は checkout 外の新しいディレクトリです。2回のビルドが一致し、展開、通常起動、合成転送、復旧と拒否の試験を通った場合に、同じハッシュの未署名 ZIP、`.sha256`、OS 名の JSON を残します。CI は保存先を指定せず、集計 `release-dry-run` だけを残します。各 OS の `test_assets` は現物の ZIP、チェックサム、使い捨ての試験署名の SHA-256 です。3 OS でコミットが同じこと、対象ごとに3件、合計9件が重複なくそろうことを確認します。試験署名は保管しません。次の組合せ試験では同一の ZIP に別の試験鍵を使用します。
 
 3 OS 分の ZIP と各 `.sha256` の計6ファイルだけをリポジトリ外の空のディレクトリに集めます。信頼した試験担当者から別経路で受け取った `darwin.json`、`linux.json`、`windows.json` は専用の別ディレクトリに保管します。macOS arm64 の変更のない同じ clone で、依存ファイルと Go モジュールを準備してから次を実行します。macOS の対象版の確認に Xcode の `vtool` を使います。
 

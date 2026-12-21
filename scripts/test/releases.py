@@ -474,6 +474,10 @@ def test(root, tag, keep):
     )
     signature.write_bytes(original)
     subprocess.run(cmd, check=True, timeout=30)
+    tested = files(archive.parent)
+    require(set(tested) == {archive.name, receipt.name, signature.name}
+            and receipt.read_bytes() == f'{tested[archive.name]}  {archive.name}\n'.encode()
+            and signature.stat().st_size == 64, 'inconsistent host test assets')
     approvals = json.loads((ROOT / 'upstream/manifests/redistribution.json').read_bytes())
     try:
         verify(archive.parent, approvals)
@@ -489,7 +493,7 @@ def test(root, tag, keep):
     require(subprocess.run(cmd, timeout=30, capture_output=True).returncode == 1, 'tampering accepted')
     rehearsal(root / 'rehearsal', verifier)
     report = dict(name=archive.name, candidate=version, commit=head, bytes=size, components=components,
-                  sha256=receipt.read_text().split()[0], binaries=len(PROGRAMS), audit=audit,
+                  sha256=tested[archive.name], binaries=len(PROGRAMS), audit=audit, test_assets=tested,
                   repeat=True, host_tested=True, denied=True, uploaded=0)
     if keep:
         keep.mkdir(mode=0o700)
