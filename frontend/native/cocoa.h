@@ -174,10 +174,25 @@ static int nw_selection(int key) {
                                  : (int)[(NSPopUpButton *)widgets[key] indexOfSelectedItem];
     }
 }
+static void nw_update(int key,int at,const char *s) {
+    @autoreleasepool {
+        rows[at]=[NSString stringWithUTF8String:s];
+        [(NSTableView *)widgets[key] reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:at]
+            columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+    }
+}
 #ifdef JD2J_PROBE
+static int nw_scroll(int key,int end) {
+    @autoreleasepool {
+        NSTableView *v=(NSTableView *)widgets[key];
+        if(end && rows.count) [v scrollRowToVisible:rows.count-1];
+        return (int)v.visibleRect.origin.y;
+    }
+}
 static int nw_press(int key) {
     @autoreleasepool {
         action=0;
+        if (key<0) { [panel performClose:nil]; return panel.isVisible ? 0 : -1; }
         if ([(NSButton *)widgets[key] isEnabled]) [(NSButton *)widgets[key] performClick:nil];
         return action;
     }

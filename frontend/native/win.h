@@ -75,7 +75,7 @@ static int nw_add(int id,int kind,const char *s,int x,int y,int w,int h) {
     } else if(kind==Queue) {
         name=L"LISTBOX"; ex=WS_EX_CLIENTEDGE; caption=L"";
         style|=LBS_NOINTEGRALHEIGHT|LBS_NOTIFY|WS_VSCROLL|WS_HSCROLL;
-    } else style|=SS_CENTERIMAGE|SS_LEFTNOWORDWRAP;
+    } else style|=SS_CENTERIMAGE|SS_LEFTNOWORDWRAP|SS_NOPREFIX;
     HWND v=CreateWindowExW(ex,name,caption,style,pixels(x),pixels(y),pixels(w),pixels(h),
         panel,(HMENU)(INT_PTR)id,GetModuleHandleW(NULL),NULL);
     free(title);
@@ -133,9 +133,27 @@ static void nw_select(int id,int at) {
 static int nw_selection(int id) {
     return (int)SendMessageW(widgets[id],kinds[id]==Queue ? LB_GETCURSEL : CB_GETCURSEL,0,0);
 }
+static void nw_update(int id,int at,const char *s) {
+    HWND list=widgets[id];
+    wchar_t *text=wide(s);
+    if (!text) return;
+    int first=SendMessageW(list,LB_GETTOPINDEX,0,0);
+    int selected=nw_selection(id);
+    if(SendMessageW(list,LB_INSERTSTRING,at,(LPARAM)text)>=0) {
+        SendMessageW(list,LB_DELETESTRING,at+1,0);
+        if (selected==at) nw_select(id,at);
+        SendMessageW(list,LB_SETTOPINDEX,first,0);
+    }
+    free(text);
+}
 #ifdef JD2J_PROBE
+static int nw_scroll(int id,int end) {
+    if(end) SendMessageW(widgets[id],LB_SETTOPINDEX,SendMessageW(widgets[id],LB_GETCOUNT,0,0)-1,0);
+    return (int)SendMessageW(widgets[id],LB_GETTOPINDEX,0,0);
+}
 static int nw_press(int id) {
     action=0;
+    if(id<0) { SendMessageW(panel,WM_CLOSE,0,0); return IsWindow(panel) ? 0 : -1; }
     if(IsWindowEnabled(widgets[id])) SendMessageW(widgets[id],BM_CLICK,0,0);
     return action;
 }

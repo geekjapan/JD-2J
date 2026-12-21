@@ -129,9 +129,20 @@ static int nw_selection(int id) {
     GtkListBoxRow *row=gtk_list_box_get_selected_row(GTK_LIST_BOX(widgets[id]));
     return row ? gtk_list_box_row_get_index(row) : -1;
 }
+static void nw_update(int id,int at,const char *s) {
+    GtkListBoxRow *row=gtk_list_box_get_row_at_index(GTK_LIST_BOX(widgets[id]),at);
+    gtk_label_set_text(GTK_LABEL(gtk_bin_get_child(GTK_BIN(row))),s);
+}
 #ifdef JD2J_PROBE
+static int nw_scroll(int id,int end) {
+    GtkWidget *box=gtk_widget_get_ancestor(widgets[id],GTK_TYPE_SCROLLED_WINDOW);
+    GtkAdjustment *a=gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(box));
+    if (end) gtk_adjustment_set_value(a,gtk_adjustment_get_upper(a));
+    return (int)gtk_adjustment_get_value(a);
+}
 static int nw_press(int id) {
     action=0;
+    if(id<0) { gtk_window_close(GTK_WINDOW(panel)); return closed ? -1 : 0; }
     if(gtk_widget_get_sensitive(widgets[id])) gtk_button_clicked(GTK_BUTTON(widgets[id]));
     return action;
 }

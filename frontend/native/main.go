@@ -138,7 +138,7 @@ func rowText(j download.Job) string {
 
 func (s *screen) buttons() {
 	writer := !s.busy && (s.role == "admin" || s.role == "operator")
-	admin := !s.busy && s.role == "admin"
+	admin := !s.busy && s.role == "admin" && s.plan == nil
 	enable(connect, !s.busy)
 	enable(refresh, !s.busy && s.role != "")
 	for _, id := range []int{address, file, size, hash, source, site, propose} {
@@ -217,7 +217,13 @@ func (s *screen) apply(v view, op int) {
 		}
 		set(review, text)
 	}
-	if !slices.Equal(v.jobs, s.jobs) || s.jobs == nil {
+	if s.jobs != nil && slices.EqualFunc(v.jobs, s.jobs, func(a, b download.Job) bool { return a.ID == b.ID }) {
+		for i, j := range v.jobs {
+			if j != s.jobs[i] {
+				updateRow(i, rowText(j))
+			}
+		}
+	} else {
 		current := s.job().ID
 		labels := make([]string, len(v.jobs))
 		index := -1
@@ -264,9 +270,13 @@ func (s *screen) capture(id int) command {
 
 func init() { runtime.LockOSThread() }
 
-func run(origin string) bool {
+func local(origin string) bool {
 	u, err := console.Endpoint(origin)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || !openWindow() {
+	return err == nil && u.Scheme == "http" && u.Hostname() == "127.0.0.1"
+}
+
+func run(origin string) bool {
+	if !openWindow() {
 		return false
 	}
 	layout()
@@ -331,7 +341,12 @@ func run(origin string) bool {
 }
 
 func main() {
-	if len(os.Args) != 2 || !run(os.Args[1]) {
+	if len(os.Args) != 2 || !local(os.Args[1]) {
+		fmt.Fprintln(os.Stderr, "usage: native http://127.0.0.1:PORT")
+		os.Exit(2)
+	}
+	if !run(os.Args[1]) {
+		fmt.Fprintln(os.Stderr, "native: could not open the application window")
 		os.Exit(1)
 	}
 }

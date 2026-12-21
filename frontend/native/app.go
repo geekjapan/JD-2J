@@ -46,6 +46,12 @@ func fill(id int, values []string, at int) {
 	}
 	C.nw_select(C.int(id), C.int(at))
 }
+func updateRow(i int, text string) {
+	s := C.CString(text)
+	defer C.free(unsafe.Pointer(s))
+	C.nw_update(C.int(queue), C.int(i), s)
+}
+func scroll(end int) int   { return int(C.nw_scroll(C.int(queue), C.int(end))) }
 func selection(id int) int { return int(C.nw_selection(C.int(id))) }
 func choose(id, at int)    { C.nw_select(C.int(id), C.int(at)) }
 func poll() int            { return int(C.nw_poll()) }

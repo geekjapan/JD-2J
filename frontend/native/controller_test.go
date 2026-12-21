@@ -96,3 +96,16 @@ func TestNativeStaleDisconnect(t *testing.T) {
 		t.Fatal("re-paired after session expiry")
 	}
 }
+
+func TestNativeAddress(t *testing.T) {
+	for _, raw := range []string{"http://127.0.0.1", "http://127.0.0.1:8765"} {
+		if !local(raw) {
+			t.Error("refused daemon origin")
+		}
+	}
+	for _, raw := range []string{"http://127.0.0.1:0", "http://127.0.0.1:80", "https://127.0.0.1", "http://127.0.0.1:1234/", "http://test@127.0.0.1", "http://example.org"} {
+		if local(raw) {
+			t.Error("accepted invalid daemon origin")
+		}
+	}
+}

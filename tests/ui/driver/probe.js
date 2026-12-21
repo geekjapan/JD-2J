@@ -68,6 +68,25 @@ async function run() {
   await signal("ready");
   if (["bench","wide"].includes(config.mode)) {
     await signal("size-"+document.documentElement.clientWidth+"-"+window.innerHeight);
+    click(id("connect"));
+    await until("challenge",()=>id("grant").textContent.length);
+    await signal("pair-"+id("grant").textContent.split(" ")[1]);
+    await until("login",()=>id("identity").textContent==="管理者" && id("plugin-list").children.length===2);
+    if (id("finished").textContent==="0") {
+      click(id("add"));
+      const form=id("composer");
+      form.elements.url.value=config.origin+"/file/alpha";
+      form.elements.name.value="sample.bin";
+      click(form.querySelector(".primary"));
+      await until("review",()=>id("proposal").open);
+      check(id("plan-details").textContent.includes("sample.bin"));
+      click(id("confirm"));
+    }
+    await until("saved",()=>id("finished").textContent==="1");
+    await page("done");
+    check(id("jobs").children.length===1 && find("#jobs li").dataset.state==="complete");
+    check(id("jobs").textContent.includes("sample.bin"));
+    await signal("populated");
     return;
   }
   // Exercise the window past the point where a hidden macOS WebView can suspend its driver.

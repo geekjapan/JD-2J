@@ -34,7 +34,7 @@ func newProbe() func(*screen) int {
 		if out.Encode(map[string]any{
 			"clicked": clicked, "code": s.code, "role": s.role, "heading": get(connection),
 			"notice": get(notice), "review": get(review), "cleared": get(address) == "",
-			"jobs": jobs, "title": get(queueTitle), "selected": get(selected),
+			"jobs": jobs, "title": get(queueTitle), "selected": get(selected), "scroll": scroll(0),
 			"parts": get(parts), "priority": get(priority), "notify": selection(notify) == 1,
 		}) != nil {
 			os.Exit(1)
@@ -48,8 +48,14 @@ func newProbe() func(*screen) int {
 		}
 		select {
 		case a, ok := <-in:
-			if !ok || a.Action == "quit" {
+			if !ok {
 				return -1
+			}
+			if a.Action == "quit" {
+				return press(-1)
+			}
+			if a.Action == "scroll" {
+				scroll(1)
 			}
 			id := map[string]int{"connect": connect, "refresh": refresh, "propose": propose, "confirm": confirm,
 				"discard": discard, "pause": pause, "resume": resume, "cancel": cancelJob, "save": save}[a.Action]

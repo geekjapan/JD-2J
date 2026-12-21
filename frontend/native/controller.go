@@ -55,18 +55,19 @@ type command struct {
 
 type controller struct {
 	view
-	client *consoleclient.Client
-	paired time.Time
+	client         *consoleclient.Client
+	paired         time.Time
+	revocationCode string
 }
 
-func (c *controller) leave() {
+func (c *controller) leave() bool {
 	c.view = view{message: "切断しました。転送はデーモンで続きます。"}
-	if c.client != nil {
-		if c.client.Close() != nil {
-			c.message = "切断を確認できません。デーモンで接続を取り消してください。"
-		}
-		c.client = nil
+	ok := c.client == nil || c.client.Close() == nil
+	if !ok {
+		c.message = "切断を確認できません。デーモンで revoke " + c.revocationCode + " を実行してから再接続してください。"
 	}
+	c.client, c.revocationCode = nil, ""
+	return ok
 }
 
 func (c *controller) call(ctx context.Context, route string, input, output any) error {
@@ -153,7 +154,7 @@ func (c *controller) act(ctx context.Context, a command) error {
 		if err != nil {
 			return err
 		}
-		c.client, c.paired = p, time.Now()
+		c.client, c.paired, c.revocationCode = p, time.Now(), code
 		c.view = view{code: code, message: "デーモンで上のコードを照合し、権限を付与してください。"}
 		return nil
 	}
@@ -229,6 +230,9 @@ func (c *controller) act(ctx context.Context, a command) error {
 		if c.role != "admin" {
 			return consoleclient.HTTPError(403)
 		}
+		if c.plan != nil {
+			return consoleclient.HTTPError(409)
+		}
 		n, e1 := strconv.Atoi(a.parts)
 		priority, e2 := strconv.Atoi(a.priority)
 		if e1 != nil || e2 != nil || n < 1 || n > 16 || priority < -10 || priority > 10 {
@@ -265,8 +269,9 @@ func (c *controller) run(ctx context.Context, requests <-chan command, results c
 				case errors.Is(err, consoleclient.HTTPError(403)) && a.id != idle:
 					c.message = "操作が許可されていません。権限・配信元・期限を確認してください。"
 				default:
-					c.leave()
-					c.message = "接続できません。デーモンと接続先を確認して再接続してください。"
+					if c.leave() {
+						c.message = "接続できません。デーモンと接続先を確認して再接続してください。"
+					}
 				}
 			}
 			select {

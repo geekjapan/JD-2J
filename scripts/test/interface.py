@@ -11,6 +11,7 @@ import platform
 import queue
 import re
 import shutil
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -160,7 +161,63 @@ def native_environment(runner):
     return env
 
 
-def check_native(binary, url, daemon, folder, runner):
+def native_outage(binary, url, daemon, folder, runner):
+    unavailable = threading.Event()
+
+    class Interrupt(Origin):
+        def do_GET(self):
+            if unavailable.is_set():
+                self.send_error(503)
+                return
+            require(self.path in ('/v1/pair', '/v1/session', '/v1/settings', '/v1/jobs', '/v1/leave'), 'route')
+            headers = {'Origin': url}
+            if self.headers.get('Authorization'):
+                headers['Authorization'] = self.headers['Authorization']
+            body = None
+            if self.command == 'POST':
+                require(self.headers['Content-Length'] == '2' and self.rfile.read(2) == b'{}', 'unexpected body')
+                headers.update({'X-JD2J': '1', 'Content-Type': 'application/json'})
+                body = b'{}'
+            conn = HTTPConnection('127.0.0.1', int(url.rsplit(':', 1)[1]), timeout=8)
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
+                res = conn.getresponse()
+                data = res.read()
+                self.send_response(res.status)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            finally:
+                conn.close()
+
+        do_POST = do_GET
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Interrupt) as observer:
+        thread = threading.Thread(target=observer.serve_forever, daemon=True)
+        thread.start()
+        try:
+            address = 'http://127.0.0.1:' + str(observer.server_port)
+            with channel([binary, address], folder, native_environment(runner)) as peer:
+                require(peer.line() == 'ready', 'outage window start')
+                old = connect_native(peer, daemon, 'reader')
+                require(snapshot(peer)['jobs'], 'missing jobs before outage')
+                unavailable.set()
+                eventually(lambda: not snapshot(peer)['role'], 'unavailable session still active')
+                lost = snapshot(peer)
+                require(not lost['jobs'] and 'revoke ' + old in lost['notice'], 'no logout recovery')
+                daemon.send('revoke ' + old)
+                require(daemon.line() == 'ok', 'session could not be revoked from daemon')
+                unavailable.clear()
+                code = connect_native(peer, daemon, 'reader')
+                require(code != old and job_at(peer, 'check.bin', 'complete'), 'queue lost after outage')
+                close_native(peer, daemon, code)
+        finally:
+            observer.shutdown()
+            thread.join()
+
+
+def check_native(binaries, url, daemon, folder, runner):
+    binary = binaries['native']
     server = runner.server
     with channel([binary, url], folder, native_environment(runner)) as peer:
         require(peer.line() == 'ready', 'native start')
@@ -181,6 +238,9 @@ def check_native(binary, url, daemon, folder, runner):
         require('入力' in bad['notice'], 'invalid settings not explained')
         saved = click(peer, 'save', parts='1', priority='4', notify=True)
         require(saved['parts'] == '1' and saved['priority'] == '4' and saved['notify'], 'settings not saved')
+        click(peer, 'propose', file='hold.bin', url=runner.origin + '/item/alpha', plugin='test-link.dsl')
+        click(peer, 'save', enabled=False)
+        click(peer, 'discard')
         require(not click(peer, 'connect')['role'], 'disconnect')
         code = connect_native(peer, daemon, 'operator')
         click(peer, 'save', enabled=False)
@@ -225,9 +285,23 @@ def check_native(binary, url, daemon, folder, runner):
         click(peer, 'confirm')
         eventually(lambda: any(j['name'] == 'cancel.bin' and j['received'] > 0 for j in snapshot(peer)['jobs']),
                    'native cancellation checkpoint')
-        click(peer, 'cancel', job='cancel.bin')
+        with channel([binaries['cli'], 'remote', url], folder, runner.env) as seed:
+            daemon.grant(json.loads(seed.line())['code'])
+            require(json.loads(seed.line())['role'] == 'admin', 'seed session')
+            for i in range(18):
+                seed.command('add ' + json.dumps(dict(url=runner.origin + '/file/alpha', name=f'a&b-{i}.bin')))
+            seed.send('quit')
+            require(seed.proc.wait(timeout=8) == 0, 'seed exit')
+        eventually(lambda: job_at(peer, 'a&b-17.bin', 'complete'), 'long queue')
+        require('a&b-0.bin' in snapshot(peer, job='a&b-0.bin')['selected'], 'ampersand in job name')
+        snapshot(peer, job='cancel.bin')
+        position = click(peer, 'scroll', enabled=False)['scroll']
+        require(position > 0, 'queue shorter than viewport')
+        click(peer, 'cancel')
         server.cancelled.set()
         eventually(lambda: job_at(peer, 'cancel.bin', 'cancelled'), 'native cancel')
+        current = snapshot(peer)
+        require(current['scroll'] == position and 'cancel.bin' in current['selected'], 'lost queue position')
         wait_for_cleanup(folder)
         require(not (folder / 'cancel.bin').exists(), 'cancelled file published')
         click(peer, 'propose', file='bad.bin', url=runner.origin + '/file/alpha', hash='0' * 64)
@@ -236,6 +310,8 @@ def check_native(binary, url, daemon, folder, runner):
         require('失敗' in snapshot(peer, job='bad.bin')['selected'] and not (folder / 'bad.bin').exists(),
                 'native failure guidance')
         close_native(peer, daemon, code)
+    native_outage(binary, url, daemon, folder, runner)
+    print('native-boundary approval-lock scroll outage revoke reconnect window-close PASS', flush=True)
     print('native-controls reader revoke reconnect operator settings plan discard pause resume digest plugin cancel failure logout PASS', flush=True)
 
 
@@ -465,12 +541,22 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
                 viewport = re.fullmatch(r'size-(\d+)-(\d+)', feedback.line())
                 require(viewport is not None, 'unknown WebView dimensions')
                 size = list(map(int, viewport.groups()))
+                challenge = feedback.line()
+                require(challenge.startswith('pair-'), 'benchmark pairing')
+                code = challenge[5:]
+                daemon.grant(code)
+                event = feedback.line()
+                require(event == 'populated', event if event.startswith('failed-') else 'benchmark queue')
+            require((folder / 'sample.bin').read_bytes() == b'alias', 'benchmark transfer')
             time.sleep(2)
             require(proc.poll() is None and daemon.proc.poll() is None, 'window closed before sample')
             record = measure(before, daemon.proc.pid, proc.pid, native=mode == 'native')
+            record['complete'] = 1
             if mode == 'native':
-                record['complete'] = 1
                 close_native(feedback, daemon, code)
+            else:
+                daemon.send('revoke ' + code)
+                require(daemon.line() == 'ok', 'benchmark cleanup')
             record['viewport'] = size
             record.update(
                 start_ms=round(1000 * (ready - start), 3),
@@ -674,7 +760,7 @@ def trial(mode, folder, runner, binaries, profile):
     packaged = 'probe' not in binaries
     args = [binaries['daemon'], '-dir', folder]
     # The fixture flag requires an unused queue. Reopen the completed task with the normal daemon.
-    if packaged or mode == 'native' and not (folder / '.jd2j').exists():
+    if packaged or mode in BENCHMARKS and not (folder / '.jd2j').exists():
         args.extend(['-fixture-origin', runner.origin])
     elif mode not in BENCHMARKS:
         args = [binaries['probe'], folder, runner.origin, DIGEST, mode]
@@ -690,7 +776,7 @@ def trial(mode, folder, runner, binaries, profile):
             require(re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', url), 'listener not ready')
             result = None
             if mode == 'device':
-                check_native(binaries['native'], url, daemon, folder, runner)
+                check_native(binaries, url, daemon, folder, runner)
             elif mode == 'cli':
                 check_cli(binaries['cli'], url, daemon, folder, runner)
             else:
@@ -830,9 +916,14 @@ def compare_windows(root, runner, binaries):
                 all(0 < x < y for x, y in zip(current['viewport'], old['viewport'], strict=True)),
                 'window sizes unchanged',
             )
+    for phase in ('cold', 'warm'):
+        totals = {side: [r['rss'] for r in samples[side][phase]] for side in BENCHMARKS}
+        for side, values in totals.items():
+            print('ui-budget', phase, side, 'within=' + str(sum(n <= 150_000_000 for n in values)),
+                  'median_bytes=' + str(median(values)), 'delta_vs_bench=' + str(median(values) - median(totals['bench'])))
     print(
         'ui-comparison '
-        + json.dumps(dict(context, wide=samples['wide'], native=samples['native']), separators=(',', ':')),
+        + json.dumps(dict(context, **samples), separators=(',', ':')),
         flush=True,
     )
     return dict(context, **samples['bench'])

@@ -13,4 +13,5 @@ static int action, kinds[64];
 #endif
 #ifndef JD2J_PROBE
 static int nw_press(int id) { return 0; }
+static int nw_scroll(int id,int end) { return 0; }
 #endif
