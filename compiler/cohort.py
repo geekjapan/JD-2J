@@ -19,6 +19,20 @@ from tools.m0.lab import features
 from tools.m0.run_lab import launch
 
 IDENTIFIERS = 'L2-identifiers'
+EXTENDED_IDENTIFIERS = ('L3-identifiers', 'L4-identifiers')
+
+
+def study_key(level, prior_l2):
+    if prior_l2 is not None:
+        if level != 'L2':
+            raise Rejected('unapproved_study')
+        return IDENTIFIERS
+    if level in ('L1', 'L2'):
+        return level
+    key = f'{level}-identifiers'
+    if key not in EXTENDED_IDENTIFIERS:
+        raise Rejected('unapproved_study')
+    return key
 
 
 def reviewed(cache, path, key):
@@ -33,14 +47,13 @@ def reviewed(cache, path, key):
 
 
 def check_scope(study, records, rights, level, *, prior_l2=None):
+    identifiers = study_key(level, prior_l2) != level
     if (
         study.keys() != {'schema', 'revision', 'purpose', 'redistribution', 'entries'}
         or study['schema'] != 'comparison/1'
         or study['revision'] != 54386
         or study['purpose'] != 'isolated-methods'
         or study['redistribution'] != 'HOLD'
-        or level not in ('L1', 'L2')
-        or (prior_l2 is not None and level != 'L2')
     ):
         raise Rejected('unapproved_study')
     checked = {}
@@ -54,7 +67,8 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
         if (
             not row
             or owner in checked
-            or (prior_l2 is not None and (owner in prior_l2 or entry != 'getFID'))
+            or (prior_l2 is not None and owner in prior_l2)
+            or (identifiers and entry != 'getFID')
             or row['scope']
             or row['level'] != level
             or row['rights']['decision'] != 'needs-method-review'
@@ -405,9 +419,7 @@ def finalize(study, outcomes):
 def run(cache, inventory, ledger, edges, comparison, study, digest, destination, level, *, prior_l2=None):
     os.umask(0o077)
     survey.private_output(cache, destination)
-    if level not in ('L1', 'L2') or (prior_l2 is not None and level != 'L2'):
-        raise Rejected('unapproved_study')
-    expected, plan = reviewed(cache, study, IDENTIFIERS if prior_l2 is not None else level)
+    expected, plan = reviewed(cache, study, study_key(level, prior_l2))
     if digest != expected:
         raise Rejected('unapproved_study')
     previous = None

@@ -130,3 +130,14 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 追加分は L2 Hoster の `getFID` に限る。既存の審査計画を差し替えたり、既に検査したクラスを重ねたり、変換専用の宣言位置や署名を指定したりすると、追加の Java 実行前に停止する。
 
 `progress-02-identifiers` を含む9ディレクトリを新規に生成する。集計の `before` は M14 までの機能一致を表す。オプションを省略すると従来の8ディレクトリと M11 基準の集計を再生成できる。どちらも `reviews` には実際に使った計画のダイジェストだけを残す。
+
+### L3 と L4 の識別子取得を含める場合
+
+`--extended-identifiers` に、個別審査した L3 と L4 の計画をこの順で指定する。上の L2 計画も必要になる。引数を入れ替えたり、計画が欠けたりした場合は実行を止める。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-03" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS"
+```
+
+`progress-03-l3-identifiers` と `progress-03-l4-identifiers` を加えた11ディレクトリを再生成する。各計画を別のダイジェストで照合し、元の分類に属する Hoster の `getFID` だけを許可する。すでに検証したクラスを追加分へ重ねない。集計の `before` は L2 の追加比較までの累計。L3・L4 のラベルはクラス単位の移植の難しさを表す。単一メソッドの結果で分類を変更したり、Java が不要と判断したりしない。
