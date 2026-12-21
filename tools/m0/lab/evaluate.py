@@ -82,6 +82,14 @@ def validate(node, depth=0, scope=None, *, features=False):
         children = args[1:]
     elif kind == 'BLOCK':
         scope = scope.copy()
+    elif features and kind == 'COMPILED_PATTERN':
+        if (len(args) != 2 or result_type != 'java.util.regex.Pattern' or not isinstance(args[0], str)
+                or type(args[1]) is not int or args[1] not in (0, 2)):
+            raise ValueError('invalid compiled pattern')
+        return
+    elif features and kind in ('LOCAL_ASSIGNMENT', 'NOT_EQUAL_TO'):
+        if len(args) != 2:
+            raise ValueError('bad fallback arity')
     else:
         if len(args) != ARITY.get(kind):
             raise ValueError('unknown opcode or wrong arity')
@@ -91,6 +99,14 @@ def validate(node, depth=0, scope=None, *, features=False):
         validate(child, depth + 1, scope, features=features)
     if kind == 'VARIABLE':
         scope.add(args[0])
+    if kind == 'LOCAL_ASSIGNMENT' and (
+        args[0][0] != 'IDENTIFIER' or {result_type, args[0][2], args[1][2]} != {'java.lang.String'}
+    ):
+        raise ValueError('invalid string assignment')
+    if kind == 'NOT_EQUAL_TO' and (
+        result_type != 'boolean' or {args[0][2], args[1][2]} != {'java.lang.String', '<nulltype>'}
+    ):
+        raise ValueError('invalid null comparison')
     if kind == 'METHOD_INVOCATION' and args[0] == 'replace':
         if args[1] is None or args[1][2] != 'java.lang.String' or result_type != 'java.lang.String':
             raise ValueError('invalid replace target')

@@ -18,23 +18,43 @@ from compiler.lower import Rejected
 from tools.m0.lab import features
 from tools.m0.run_lab import launch
 
+IDENTIFIERS = 'L2-identifiers'
 
-def check_scope(study, records, rights, level):
+
+def reviewed(cache, path, key):
+    coverage.private_input(cache, path)
+    digest = batch.read(batch.DATA / 'studies.json')[key]
+    if path.stat().st_size > 2**20 or path.parent != cache:
+        raise Rejected('invalid_review')
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise Rejected('changed_review')
+    return digest, lab.read_observation(raw)
+
+
+def check_scope(study, records, rights, level, *, prior_l2=None):
     if (
         study.keys() != {'schema', 'revision', 'purpose', 'redistribution', 'entries'}
         or study['schema'] != 'comparison/1'
         or study['revision'] != 54386
         or study['purpose'] != 'isolated-methods'
         or study['redistribution'] != 'HOLD'
+        or level not in ('L1', 'L2')
+        or (prior_l2 is not None and level != 'L2')
     ):
         raise Rejected('unapproved_study')
     checked = {}
     for item in study['entries']:
+        if item.keys() != {
+            'owner', 'entry', 'kind', 'sha256', 'approval', 'origins', 'registered', 'patterns', 'cases'
+        }:
+            raise Rejected('unapproved_feature')
         owner, entry = item['owner'], item['entry']
         row = records.get(owner)
         if (
             not row
             or owner in checked
+            or (prior_l2 is not None and (owner in prior_l2 or entry != 'getFID'))
             or row['scope']
             or row['level'] != level
             or row['rights']['decision'] != 'needs-method-review'
@@ -382,24 +402,22 @@ def finalize(study, outcomes):
     return dict(classes=len(outcomes), verified=verified, variants=totals)
 
 
-def run(cache, inventory, ledger, edges, comparison, study, digest, destination, level):
+def run(cache, inventory, ledger, edges, comparison, study, digest, destination, level, *, prior_l2=None):
     os.umask(0o077)
     survey.private_output(cache, destination)
-    coverage.private_input(cache, study)
-    if (
-        not re.fullmatch(r'[a-f0-9]{64}', digest)
-        or batch.read(batch.DATA / 'studies.json').get(level) != digest
-        or study.stat().st_size > 2**20
-    ):
+    if level not in ('L1', 'L2') or (prior_l2 is not None and level != 'L2'):
         raise Rejected('unapproved_study')
-    raw = study.read_bytes()
-    if sha256(raw).hexdigest() != digest:
-        raise Rejected('changed_review')
-    plan = lab.read_observation(raw)
+    expected, plan = reviewed(cache, study, IDENTIFIERS if prior_l2 is not None else level)
+    if digest != expected:
+        raise Rejected('unapproved_study')
+    previous = None
+    if prior_l2 is not None:
+        _, prior = reviewed(cache, prior_l2, 'L2')
+        previous = {item['owner'] for item in prior['entries']}
     records = survey.inspect(cache, inventory, ledger, edges, comparison)['records']
     proofs = batch.checked_rows(ledger, batch.read(batch.DATA / 'plugins.json')['sha256']['rights.jsonl'])
     rights = {r['path']: r for r in proofs if r['project'] == 'trunk'}
-    approved = check_scope(plan, records, rights, level)
+    approved = check_scope(plan, records, rights, level, prior_l2=previous)
     if batch.digest(study) != digest:
         raise Rejected('changed_review')
     launch(cache, 'features', destination, study=(study, digest))

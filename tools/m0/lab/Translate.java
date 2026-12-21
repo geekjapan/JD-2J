@@ -5,6 +5,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import javax.lang.model.element.*;
 import javax.lang.model.type.TypeKind;
@@ -52,10 +54,58 @@ public final class Translate {
         return new Rejection(reason + " at " + position(tree));
     }
 
+    private Object compiledPattern(TreePath use, VariableElement field) {
+        Tree ref = use.getLeaf();
+        var method = trees.getScope(use).getEnclosingMethod();
+        var declaration = trees.getPath(field);
+        if (method == null || !method.getSimpleName().contentEquals("getFID")
+                || !field.getEnclosingElement().equals(method.getEnclosingElement())
+                || !field.getModifiers().containsAll(Set.of(Modifier.PRIVATE, Modifier.STATIC, Modifier.FINAL))
+                || declaration == null || declaration.getCompilationUnit() != unit
+                || !(declaration.getLeaf() instanceof VariableTree variable)
+                || !(variable.getInitializer() instanceof MethodInvocationTree call)
+                || !(call.getMethodSelect() instanceof MemberSelectTree select)
+                || !select.getIdentifier().contentEquals("compile") || !patternQualifier(select)
+                || !(call.getArguments().getFirst() instanceof LiteralTree literal)
+                || !(literal.getValue() instanceof String pattern))
+            throw reject(ref, "unsupported field");
+        var args = call.getArguments();
+        if (args.size() != 1 && !(args.size() == 2 && args.getLast() instanceof MemberSelectTree flag
+                && flag.getIdentifier().contentEquals("CASE_INSENSITIVE") && patternQualifier(flag)))
+            throw reject(ref, "semantic mismatch: regex");
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(pattern))
+            throw reject(ref, "semantic mismatch: unpaired surrogate");
+        int flags = args.size() == 1 ? 0 : Pattern.CASE_INSENSITIVE;
+        validatePattern(ref, pattern, flags);
+        dependencies.add(field.getEnclosingElement() + "." + field.getSimpleName());
+        dependencies.add(signature(TreePath.getPath(unit, call)));
+        return List.of("COMPILED_PATTERN", position(ref), "java.util.regex.Pattern", pattern, flags);
+    }
+
+    private void validatePattern(Tree ref, String pattern, int flags) {
+        if (pattern.length() > 1024) throw reject(ref, "semantic mismatch: regex");
+        try {
+            // A malformed Java expression can be valid literal text in RE2.
+            Pattern.compile(pattern, flags);
+        } catch (PatternSyntaxException invalid) {
+            throw reject(ref, "semantic mismatch: regex");
+        }
+    }
+
+    private boolean patternQualifier(MemberSelectTree node) {
+        var owner = trees.getElement(TreePath.getPath(unit, node.getExpression()));
+        return owner instanceof TypeElement type && type.getQualifiedName().contentEquals("java.util.regex.Pattern");
+    }
+
+    private String signature(TreePath path) {
+        if (!(trees.getElement(path) instanceof ExecutableElement e))
+            throw reject(path.getLeaf(), "unresolved dependency");
+        return e.getEnclosingElement() + "." + e.getSimpleName() + types.erasure(e.asType());
+    }
+
     private String operation(TreePath path) {
         Tree tree = path.getLeaf();
-        if (!(trees.getElement(path) instanceof ExecutableElement e)) throw reject(tree, "unresolved dependency");
-        String signature = e.getEnclosingElement() + "." + e.getSimpleName() + types.erasure(e.asType());
+        String signature = signature(path);
         if (typed) dependencies.add(signature);
         if (features) {
             String name = switch (signature) {
@@ -132,6 +182,17 @@ public final class Translate {
             case ThrowTree t -> node.add(lower(path, t.getExpression()));
             case AssignmentTree a -> {
                 var target = trees.getElement(new TreePath(path, a.getVariable()));
+                if (features && parent.getLeaf() instanceof ExpressionStatementTree
+                        && a.getVariable() instanceof IdentifierTree && target != null
+                        && target.getKind() == ElementKind.LOCAL_VARIABLE
+                        && target.getEnclosingElement().getSimpleName().contentEquals("getFID")
+                        && target.asType().toString().equals("java.lang.String")
+                        && trees.getTypeMirror(new TreePath(path, a.getExpression())).toString().equals("java.lang.String")) {
+                    node.set(0, "LOCAL_ASSIGNMENT");
+                    node.add(lower(path, a.getVariable()));
+                    node.add(lower(path, a.getExpression()));
+                    break;
+                }
                 if (!(parent.getLeaf() instanceof ExpressionStatementTree)
                         || !(a.getVariable() instanceof IdentifierTree)
                         || target == null || target.getKind() != ElementKind.FIELD
@@ -156,7 +217,11 @@ public final class Translate {
                         && !(Set.of(TypeKind.INT, TypeKind.LONG).contains(lhs.getKind())
                         && Set.of(TypeKind.INT, TypeKind.LONG).contains(rhs.getKind())))
                     throw reject(tree, "semantic mismatch: multiplication");
-                if (!Set.of(Tree.Kind.PLUS, Tree.Kind.MULTIPLY, Tree.Kind.CONDITIONAL_OR, Tree.Kind.EQUAL_TO).contains(tree.getKind()))
+                boolean identifierTest = features && tree.getKind() == Tree.Kind.NOT_EQUAL_TO && nullTest
+                        && (lhs.toString().equals("java.lang.String") || rhs.toString().equals("java.lang.String"))
+                        && trees.getScope(path).getEnclosingMethod().getSimpleName().contentEquals("getFID");
+                if (!identifierTest
+                        && !Set.of(Tree.Kind.PLUS, Tree.Kind.MULTIPLY, Tree.Kind.CONDITIONAL_OR, Tree.Kind.EQUAL_TO).contains(tree.getKind()))
                     throw reject(tree, "unsupported operator");
                 node.add(lower(path, b.getLeftOperand()));
                 node.add(lower(path, b.getRightOperand()));
@@ -164,8 +229,12 @@ public final class Translate {
             case NewClassTree c -> {
                 if (c.getClassBody() != null || c.getEnclosingExpression() != null)
                     throw reject(tree, "unsupported class");
-                node.add(operation(path));
+                String op = operation(path);
+                node.add(op);
                 c.getArguments().forEach(a -> node.add(lower(path, a)));
+                if (op.equals("textRegex") && node.getLast() instanceof List<?> pattern
+                        && pattern.getFirst().equals("STRING_LITERAL"))
+                    validatePattern(tree, (String)pattern.getLast(), Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
             }
             case MethodInvocationTree call -> {
                 String op = operation(path);
@@ -193,6 +262,9 @@ public final class Translate {
             }
             case IdentifierTree id -> {
                 var symbol = trees.getElement(path);
+                if (features && symbol instanceof VariableElement field && field.getKind() == ElementKind.FIELD
+                        && field.asType().toString().equals("java.util.regex.Pattern"))
+                    return compiledPattern(path, field);
                 if (features && symbol instanceof VariableElement v && v.getKind() == ElementKind.FIELD
                         && v.getModifiers().contains(Modifier.STATIC) && v.getConstantValue() instanceof String text
                         && trees.getPath(v) != null && trees.getPath(v).getCompilationUnit() == unit) {
@@ -215,6 +287,9 @@ public final class Translate {
                 if (!(qualifier instanceof TypeElement) || e == null || !e.getModifiers().contains(Modifier.STATIC)
                         || !qualifier.equals(e.getEnclosingElement()))
                     throw reject(field, "unsupported constant qualifier");
+                if (features && e instanceof VariableElement variable
+                        && variable.asType().toString().equals("java.util.regex.Pattern"))
+                    return compiledPattern(path, variable);
                 if (typed && System.getProperty("jd2j.sources") != null && e instanceof VariableElement constant
                         && constant.getConstantValue() instanceof String value
                         && trees.getPath(constant) != null) {

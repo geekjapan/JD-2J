@@ -209,8 +209,177 @@ class Feature(unittest.TestCase):
         self.assertRegex(result['position'], r'^[1-9]\d*:[1-9]\d*$')
         self.assertEqual(result['variants']['dsl'][0]['status'], 'not-run')
 
+    def regex_fixture(self, fixtures):
+        files = []
+        for path, text in {
+            'org/appwork/utils/Regex.java': """
+package org.appwork.utils;
+import java.util.regex.*;
+public class Regex {
+    private final Matcher m;
+    public Regex(String value, Pattern pattern) { m = pattern.matcher(value); }
+    public String getMatch(int index) { return m.find() ? m.group(index + 1) : null; }
+}
+""",
+            'jd/parser/Regex.java': """
+package jd.parser;
+public class Regex extends org.appwork.utils.Regex {
+    public Regex(String value, String pattern) { super(value, java.util.regex.Pattern.compile(pattern, 34)); }
+    public Regex(Object value, java.util.regex.Pattern pattern) { super((String) value, pattern); }
+}
+""",
+            **fixtures,
+        }.items():
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(text.encode())
+            files.append(file)
+        return files
+
+    def test_identifier_fallback(self):
+        files = self.regex_fixture({
+            'jd/plugins/DownloadLink.java': """
+package jd.plugins;
+public record DownloadLink(String getPluginPatternMatcher) {
+    public void setUrlDownload(String value) {}
+}
+""",
+        })
+        code = """
+package fixture;
+import jd.plugins.DownloadLink;
+import jd.parser.Regex;
+import java.util.regex.Pattern;
+public class Catalog {
+    %s
+    String getFID(DownloadLink link) {
+        %s
+    }
+    public static void main(String[] args) {
+        String id = new Catalog().getFID(new DownloadLink(args[0]));
+        System.out.print(id == null ? "null" : "text=" + id);
+    }
+}
+"""
+        source = self.root / 'fixture/Catalog.java'
+        source.parent.mkdir(exist_ok=True)
+        fallback = 'id = new Regex(link.getPluginPatternMatcher(), "/old/([0-9]+)/").getMatch(0);'
+        patterns = [('/(item)/([a-z]*)/', 34), ('/old/([0-9]+)/', 34)]
+        origin = 'https://fixture.invalid'
+
+        fields = """
+    private static final Pattern FIRST = Pattern.compile("/(item)/([a-z]*)/", Pattern.CASE_INSENSITIVE);
+    private static final Pattern OTHER = Pattern.compile("/old/([0-9]+)/");
+"""
+        compiled = [(patterns[0][0], 2), (patterns[1][0], 0)]
+        early = 'if (id != null) { return id; } ' + fallback.replace('"/old/([0-9]+)/"', 'OTHER')
+
+        def compile_case(body, approved=patterns, declarations='', result_expr='id'):
+            first = 'FIRST' if declarations else '"/(item)/([a-z]*)/"'
+            capture = f'new Regex(link.getPluginPatternMatcher(), {first}).getMatch(1)'
+            method = f'return {capture};' if body is None else f'String id = {capture}; {body} return {result_expr};'
+            source.write_bytes((code % (declarations, method)).encode())
+            subprocess.run(['javac', '-proc:none', '-d', self.root, *files, source], check=True, timeout=30)
+            result = subprocess.run(
+                [*self.java, 'Translate', source, self.root, 'r1', 'fixture.Catalog', 'getFID'],
+                capture_output=True,
+                timeout=30,
+            )
+            if result.returncode:
+                raise diagnose(result.stderr)
+            meta = dict(self.source, file='fixture/Catalog.java', sha256=sha256(source.read_bytes()).hexdigest())
+            return feature.translate(
+                result.stdout, source.read_bytes(), meta, [origin], 'demo', 'getFID', 'hoster', approved
+            )[0]
+
+        for body, reviewed, declarations, result_expr in (
+            (None, compiled[:1], fields, 'id'),
+            ('', patterns[:1], '', 'id'),
+            ('if (id == null) { ' + fallback + ' }', patterns, '', 'id'),
+            ('if (null != id) return id; ' + fallback, patterns, '', 'id'),
+            (early, compiled, fields, 'id'),
+            (
+                'if (id != null) return id;',
+                compiled,
+                fields,
+                'new Regex(link.getPluginPatternMatcher(), Catalog.OTHER).getMatch(0)',
+            ),
+        ):
+            program = compile_case(body, reviewed, declarations, result_expr)
+            if body:
+                steps = program['functions'][0]['body']
+                self.assertEqual([s['op'] for s in steps], ['let', 'if', 'observe.optional', 'return'])
+                self.assertEqual(steps[1]['args'][0]['op'], 'is.null')
+                self.assertEqual(steps[1]['body'][0]['args'][0]['op'], 'capture')
+            raw, dsl, _ = generate(self.compiler, program)
+            binaries = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
+            for path, expected in (
+                ('item/Blue/old/42/', 'text=Blue'),
+                ('item//old/42/', 'text='),
+                ('old/42/', 'text=42' if body else 'null'),
+                ('OLD/42/', 'text=42' if body and not declarations else 'null'),
+                ('unmatched/', 'null'),
+            ):
+                address = origin + '/' + path
+                java = subprocess.check_output([*self.java, 'fixture.Catalog', address], timeout=15).decode()
+                self.assertEqual(java, expected)
+                case = dict(url=address, args=[], page=None)
+                for rt, doc in binaries:
+                    message = cohort.packet(program, case, [])
+                    message[rt] = b64encode(doc).decode()
+                    ref = dict(requests=[], scalar=dict(kind=java.partition('=')[0], value=java.partition('=')[2]))
+                    actual = cohort.observe(self.observer, message, 'getFID', case, ref)
+                    self.assertEqual(actual['status'], 'equal', (body, path, rt, actual))
+
+        legacy = subprocess.run(
+            ['java', '-Djd2j.typed=true', '-cp', self.root, 'Translate', source, self.root,
+             'r1', 'fixture.Catalog', 'getFID'],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual((legacy.returncode, legacy.stdout), (2, b''))
+        self.assertIn(b'JD2J_REJECT unsupported', legacy.stderr)
+        with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
+            compile_case('if (id == null) ' + fallback, patterns[:1])
+        with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
+            compile_case(early, patterns, fields)
+        with self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
+            compile_case('', patterns[:1], result_expr='"ignored"')
+        other = 'new Regex(link.getPluginPatternMatcher(), OTHER).getMatch(0)'
+        for body in (
+            'if (id == null) { link.setUrlDownload("https://fixture.invalid/changed"); return ' + other + '; }',
+            'String backup = ' + other + '; if (id == null) return backup;',
+            'if (id == null || true) return ' + other + ';',
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
+                compile_case(body, compiled, fields)
+        for body in ('if (link != null) return id;', 'if (id == null) id = null;'):
+            with self.subTest(body=body), self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
+                compile_case(body, patterns[:1])
+        # RE2 treats the braces as literals but the Java class cannot initialize.
+        invalid = '/old/(a{b})/'
+        with self.assertRaisesRegex(Rejected, 'semantic_mismatch at'):
+            compile_case(early, [compiled[0], (invalid, 0)], fields.replace(patterns[1][0], invalid))
+        with self.assertRaisesRegex(Rejected, 'semantic_mismatch at'):
+            compile_case('if (id == null) ' + fallback.replace(patterns[1][0], invalid), [patterns[0], (invalid, 34)])
+        for altered in (
+            fields.replace('static final', 'static'),
+            fields.replace('static final', 'final'),
+            fields.replace('Pattern.CASE_INSENSITIVE', 'Pattern.DOTALL'),
+            fields.replace('"/old/([0-9]+)/"', 'System.getProperty("example")'),
+        ):
+            with self.subTest(declarations=altered), self.assertRaises(Rejected):
+                compile_case(early, compiled, altered)
+        for body in (
+            'if (id == null) { ' + fallback + ' id = "overwrite"; }',
+            'if (id != null) { ' + fallback + ' }',
+            'String other = id; if (other == null) { ' + fallback + ' }',
+            'if (id == null) { ' + fallback + ' } else { return null; }',
+        ):
+            with self.subTest(body=body), self.assertRaises(Rejected):
+                compile_case(body)
+
     def test_trimmed_capture(self):
-        fixtures = {
+        files = self.regex_fixture({
             'jd/plugins/CryptedLink.java': 'package jd.plugins; public record CryptedLink(String getCryptedUrl) {}',
             'jd/http/Browser.java': 'package jd.http; public class Browser {}',
             'jd/plugins/PluginForDecrypt.java': """
@@ -218,25 +387,6 @@ package jd.plugins;
 import java.util.regex.Pattern;
 public class PluginForDecrypt {
     protected Pattern getSupportedLinks() { return Pattern.compile("/note/([a-z]+)/"); }
-}
-""",
-            'org/appwork/utils/Regex.java': """
-package org.appwork.utils;
-import java.util.regex.*;
-public class Regex {
-    private final String input;
-    private final Pattern rule;
-    public Regex(String input, Pattern rule) { this.input = input; this.rule = rule; }
-    public String getMatch(int index) {
-        Matcher match = rule.matcher(input);
-        return match.find() ? match.group(index + 1) : null;
-    }
-}
-""",
-            'jd/parser/Regex.java': """
-package jd.parser;
-public class Regex extends org.appwork.utils.Regex {
-    public Regex(String input, String rule) { super(input, java.util.regex.Pattern.compile(rule, 34)); }
 }
 """,
             'fixture/Notebook.java': """
@@ -257,13 +407,7 @@ public class Notebook extends PluginForDecrypt {
     }
 }
 """,
-        }
-        files = []
-        for path, code in fixtures.items():
-            file = self.root / path
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(code.encode())
-            files.append(file)
+        })
         subprocess.run(['javac', '-proc:none', '-d', self.root, *files], check=True, timeout=30)
         source = files[-1].read_bytes()
         meta = dict(self.source, file='fixture/Notebook.java', sha256=sha256(source).hexdigest())

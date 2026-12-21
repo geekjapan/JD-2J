@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -297,25 +296,14 @@ def summarize(index, previous, results):
     )
 
 
-def reviewed(cache, path, key):
-    coverage.private_input(cache, path)
-    digest = batch.read(batch.DATA / 'studies.json')[key]
-    if path.stat().st_size > 2**20 or path.parent != cache:
-        raise Rejected('invalid_review')
-    raw = path.read_bytes()
-    if sha256(raw).hexdigest() != digest:
-        raise Rejected('changed_review')
-    return digest, lab.read_observation(raw)
-
-
 def run(cache, inventory, ledger, edges, comparison, review, baseline, destination):
     os.umask(0o077)
     compiled = destination.with_name(destination.name + '-translation')
     tested = destination.with_name(destination.name + '-regression')
     for directory in (destination, compiled, tested):
         survey.private_output(cache, directory)
-    digest, selection = reviewed(cache, review, 'entries')
-    previous_digest, plan = reviewed(cache, baseline, 'L1')
+    digest, selection = cohort.reviewed(cache, review, 'entries')
+    previous_digest, plan = cohort.reviewed(cache, baseline, 'L1')
     inputs = (cache, inventory, ledger, edges, comparison)
     records = survey.inspect(*inputs)['records']
     proofs = batch.checked_rows(ledger, batch.read(batch.DATA / 'plugins.json')['sha256']['rights.jsonl'])

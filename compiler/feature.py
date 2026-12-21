@@ -51,6 +51,57 @@ def common_pattern(pattern):
     return not inside
 
 
+def identifier_block(block):
+    # Validate the whole body so an eager capture or a write cannot bypass the null guard.
+    def check(condition):
+        require(condition, block, 'unsupported_syntax')
+
+    def capture(node):
+        return node[0] == 'METHOD_INVOCATION' and node[3] == 'capture'
+
+    check(block[0] == 'BLOCK')
+    if len(block) == 4:
+        check(block[3][0] == 'RETURN' and capture(block[3][3]))
+        return block
+    check(len(block) in (5, 6, 7))
+    local = block[3]
+    check(local[0] == 'VARIABLE' and capture(local[4]))
+
+    def same(node):
+        return node[0] == 'IDENTIFIER' and node[3] == local[3]
+
+    if len(block) == 5:
+        check(block[4][0] == 'RETURN' and same(block[4][3]))
+        return block
+    branch, *tail = block[4:]
+    check(branch[0] == 'IF' and branch[5] is None and tail[-1][0] == 'RETURN')
+    test, arm = branch[3:5]
+    if arm[0] == 'BLOCK':
+        check(len(arm) == 4)
+        arm = arm[3]
+
+    check(test[0] in ('EQUAL_TO', 'NOT_EQUAL_TO'))
+    check(any(same(x) for x in test[3:]) and any(x[0] == 'NULL_LITERAL' for x in test[3:]))
+    original = tail[-1]
+    if test[0] == 'NOT_EQUAL_TO':
+        check(arm[0] == 'RETURN' and same(arm[3]))
+        fallback = tail[0]
+        if len(tail) == 1:
+            original = arm
+        else:
+            check(fallback[0] == 'LOCAL_ASSIGNMENT')
+    else:
+        check(len(tail) == 1)
+        fallback = arm
+    check(same(original[3]))
+    if fallback[0] == 'LOCAL_ASSIGNMENT':
+        check(same(fallback[3]))
+        fallback = ['RETURN', fallback[1], '', fallback[4]]
+    check(fallback[0] == 'RETURN' and capture(fallback[3]))
+    missing = ['EQUAL_TO', *test[1:]]
+    return [*block[:3], local, [*branch[:3], missing, fallback, None], original]
+
+
 class Feature(Lower):
     signatures = SIGNALS
     features = True
@@ -69,6 +120,11 @@ class Feature(Lower):
             fetch = emit(source, 'http.get', 'string', emit(source, 'input', 'string'))
             init.append(emit(source, 'let', 'void', fetch, name='page'))
         return init + super().method(entry)
+
+    def block(self, source, outer):
+        if self.method_name == 'getFID' and source[0] != 'RETURN':
+            source = identifier_block(source)
+        return super().block(source, outer)
 
     def regex(self, node, pattern, flags, full=False):
         # Only individually reviewed expressions are candidates for the bounded RE2 comparison.
@@ -112,7 +168,12 @@ class Feature(Lower):
         if op == 'capture':
             require(target is not None and target[0] == 'NEW_CLASS' and args[0][0] == 'INT_LITERAL', src)
             ctor, subject, pattern = target[3:]
-            if ctor == 'registeredRegex':
+            if self.method_name == 'getFID':
+                require(subject[0] == 'METHOD_INVOCATION' and subject[3] == 'matcher', src, 'unsupported_syntax')
+            if ctor == 'registeredRegex' and pattern[0] == 'COMPILED_PATTERN':
+                require(self.method_name == 'getFID', src)
+                re_literal = self.regex(pattern, *pattern[3:])
+            elif ctor == 'registeredRegex':
                 require(
                     pattern[0] == 'METHOD_INVOCATION'
                     and pattern[3] == 'registered'
