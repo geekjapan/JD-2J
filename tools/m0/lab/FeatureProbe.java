@@ -63,8 +63,10 @@ public final class FeatureProbe {
                 browser.getPage("http://127.0.0.1:" + port + "/page");
                 value = call(plugin, method, new Class<?>[]{Browser.class}, browser);
             }
-            case "isResumeable" -> {
-                if (!url.equals("https://fixture.invalid/resume") || fields[4] != null || fields[5] != null
+            case "isResumeable", "getMaxChunks" -> {
+                boolean chunks = method.equals("getMaxChunks");
+                String target = chunks ? "https://fixture.invalid/chunks" : "https://fixture.invalid/resume";
+                if (!url.equals(target) || fields[4] != null || fields[5] != null
                         || !registered.isEmpty()) throw new IllegalArgumentException();
                 Account account = null;
                 switch (fields[3]) {
@@ -78,6 +80,12 @@ public final class FeatureProbe {
                     default -> throw new IllegalArgumentException();
                 }
                 var host = (PluginForHost) plugin;
+                if (chunks) {
+                    value = call(host, method, new Class<?>[]{Account.class}, account);
+                    if (!(value instanceof Integer)) throw new IllegalStateException();
+                    record.put("scalar", Map.of("kind", "i32", "value", value.toString()));
+                    return record;
+                }
                 var link = new DownloadLink(host, null, host.getHost(), url, true);
                 value = call(host, method, new Class<?>[]{DownloadLink.class, Account.class}, link, account);
             }

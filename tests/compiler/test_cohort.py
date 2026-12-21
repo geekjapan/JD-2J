@@ -206,22 +206,28 @@ class Cohort(unittest.TestCase):
                     self.assertRaisesRegex(Rejected, 'invalid_anchor_cases', cohort.finalize, *args)
 
     def test_resume_policy_scope(self):
+        self.check_account_scope('isResumeable', 'resume-policy', '/resume', ('L2', 'L4'))
+
+    def test_chunk_policy_scope(self):
+        self.check_account_scope('getMaxChunks', 'chunk-policy', '/chunks', ('L2', 'L3', 'L4'))
+
+    def check_account_scope(self, entry, study, path, levels):
         plan, records, rights = sample()
         item = plan['entries'][0]
         owner = item['owner']
         cases = [
-            dict(url='https://fixture.invalid/resume', args=[mode], page=None)
+            dict(url='https://fixture.invalid' + path, args=[mode], page=None)
             for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
         ]
-        item.update(entry='isResumeable', cases=cases)
+        item.update(entry=entry, cases=cases)
 
-        def check(key='resume-policy', **changes):
+        def check(key=study, **changes):
             return cohort.check_scope(dict(plan, entries=[dict(item, **changes)]), records, rights, key)
 
-        for level in ('L2', 'L4'):
+        for level in levels:
             records[owner]['level'] = level
             self.assertIn(owner, check())
-            for key in ('L2', 'L4', 'crawler-status', 'end-anchors'):
+            for key in {'L2', 'L3', 'L4', 'crawler-status', 'end-anchors', 'resume-policy', 'chunk-policy'} - {study}:
                 with self.assertRaises(Rejected):
                     check(key)
         for change in (
@@ -237,7 +243,7 @@ class Cohort(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(Rejected):
                 check(cases=[dict(cases[0], **bad), *cases[1:]])
-        for level in ('L1', 'L3', 'L5'):
+        for level in {'L1', 'L2', 'L3', 'L4', 'L5'} - set(levels):
             records[owner]['level'] = level
             with self.assertRaises(Rejected):
                 check()
@@ -261,6 +267,29 @@ class Cohort(unittest.TestCase):
                 cohort.finalize(*args)
         for bad in (dict(java=[values[1]] * 4), dict(responses=[[], [], [], [{}]])):
             with patch.dict(record, **bad), self.assertRaisesRegex(Rejected, 'invalid_resume_cases'):
+                cohort.finalize(*args)
+
+    def test_chunk_policy_receipts(self):
+        item = dict(entry='getMaxChunks', owner='test', cases=[1, 2, 3, 4])
+        values = [dict(requests=[], scalar=dict(kind='i32', value=v)) for v in ('-2147483648', '0', '1', '2147483647')]
+        trials = [dict(status='equal', result=v) for v in values]
+        result = dict(conversion='generated', java=values, responses=[[], [], [], []],
+                      variants=dict(dsl=trials, wasm=trials))
+        args = dict(entries=[item]), dict(test=result)
+        self.assertEqual(cohort.finalize(*args)['verified'], 1)
+        self.assertFalse(cohort.valid_reference('isResumeable', values[0]))
+        self.assertFalse(cohort.valid_reference('getFID', values[0]))
+        for value in ('-2147483649', '2147483648', '-0', '01', '1\n', '１２', '+1', '2.0', '', '9' * 5000, 1, True):
+            with self.subTest(value=str(value)[:16]), patch.dict(values[0]['scalar'], value=value):
+                self.assertRaisesRegex(Rejected, 'invalid_chunk_cases', cohort.finalize, *args)
+        for change in (
+            dict(requests=[['GET', '/page', False]]), dict(scalar=dict(kind='text', value='1')),
+            dict(scalar=dict(kind='bool', value='true')), dict(scalar=dict(kind='null', value='')),
+        ):
+            with patch.dict(values[0], **change), self.assertRaisesRegex(Rejected, 'invalid_chunk_cases'):
+                cohort.finalize(*args)
+        for bad in (dict(java=[values[0]] * 4), dict(responses=[[], [], [], [{}]])):
+            with patch.dict(result, **bad), self.assertRaisesRegex(Rejected, 'invalid_chunk_cases'):
                 cohort.finalize(*args)
 
     def test_crawler_status_scope(self):

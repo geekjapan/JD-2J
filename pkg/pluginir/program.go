@@ -111,6 +111,7 @@ var featureOps = map[string]signature{
 	"observe.text":     {"void", []string{"string"}, ""},
 	"observe.optional": {"void", []string{"optional"}, ""},
 	"observe.bool":     {"void", []string{"bool"}, ""},
+	"observe.i32":      {"void", []string{"i32"}, ""},
 	"observe.null":     {"void", nil, ""},
 	"observe.defect":   {"void", nil, ""},
 }
@@ -301,6 +302,10 @@ func (v *validator) node(n Node, env map[string]string, depth int, statement boo
 			}
 		case "bool":
 			if n.Text != "true" && n.Text != "false" {
+				return bad
+			}
+		case "observe.i32":
+			if n.Args[0].Op != "i32" {
 				return bad
 			}
 		case "regex", "find", "capture":

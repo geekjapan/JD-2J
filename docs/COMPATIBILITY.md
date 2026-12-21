@@ -183,3 +183,16 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 ```
 
 アカウントなし（`GUEST`）と合成した `FREE`、`PREMIUM`、`LIFETIME` の順で4条件を固定する。Java の戻り値に真と偽の両方があり、通信要求と応答がともに空であることを確認する。再集計でも個別の Java 記録を照合し、両方式で4件すべてが一致したメソッドを数える。[変換範囲](COMPILER.md#利用区分による再開可否)は試験用の判定に限る。実サイトでの認証状態、転送、再開の成否は測定しない。
+
+### 分割数の比較を含める場合
+
+`--chunk-policy` に、L2・L3・L4 の Hoster が自クラスで宣言する [`getMaxChunks(Account)`](COMPILER.md#分割数の戻り値) の審査計画を指定する。再開可否までの比較を再実行し、`progress-07-chunk-policy` を含む15ディレクトリを新規に作る。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-07" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS" \
+  --crawler-status "$CRAWLER_STATUS_STUDY" --end-anchors "$END_ANCHOR_STUDY" --resume-policy "$RESUME_POLICY_STUDY" \
+  --chunk-policy "$CHUNK_POLICY_STUDY"
+```
+
+4区分の順序は再開可否と同じ。各メソッドについて Java が少なくとも2種類の整数を返し、通信要求と応答がともに空であることを確認する。両方式で戻り値の型と値を比較し、集計時にも元の観測記録と照合する。`before` は再開可否までの累計。分割転送や実サイトの制限は検査対象外とする。

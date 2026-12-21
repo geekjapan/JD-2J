@@ -4,9 +4,12 @@ from compiler.lower import Bound, Lower, Rejected, SIGNATURES, checked_methods, 
 
 STRING = 'java.lang.String'
 RESUME = 'isResumeable'
-RESUME_MODES = ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
+CHUNKS = 'getMaxChunks'
+ACCOUNT_MODES = ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
+POLICY_RESULTS = {RESUME: 'BOOLEAN_LITERAL', CHUNKS: 'INT_LITERAL'}
 SIGNALS = {
     RESUME: ('(jd.plugins.DownloadLink,jd.plugins.Account)boolean', ['unused', 'arg0']),
+    CHUNKS: ('(jd.plugins.Account)int', ['arg0']),
     'getFID': ('(jd.plugins.DownloadLink)' + STRING, ['link']),
     'getURLTitle': ('(' + STRING + ')' + STRING, ['arg0']),
     'generateContentURL': ('(' + ','.join([STRING] * 3) + ')' + STRING, ['arg0', 'arg1', 'arg2']),
@@ -135,23 +138,23 @@ class Feature(Lower):
         name, params, source = entry[:3]
         require(name in self.signatures, source, 'unsupported_entry')
         init = []
-        if name == RESUME:
-            self.resume_forms = set()
-            self.resume_refs = {'jd.plugins.Account.getType()jd.plugins.Account.AccountType'}
+        if name in POLICY_RESULTS:
+            self.policy_forms = set()
+            self.policy_refs = {'jd.plugins.Account.getType()jd.plugins.Account.AccountType'}
             # Require one synthetic value, including an explicit GUEST for a null Java parameter.
             key = emit(source, 'text', 'string', text='arg0')
             mode = emit(source, 'required', 'string', emit(source, 'property.text', 'optional', key))
-            allowed = emit(source, 'text', 'string', text=r'\A(' + '|'.join(RESUME_MODES) + r')\z')
+            allowed = emit(source, 'text', 'string', text=r'\A(' + '|'.join(ACCOUNT_MODES) + r')\z')
             checked = emit(source, 'capture', 'optional', mode, allowed, emit(source, 'i32', 'i32', text='0'))
             init.append(emit(source, 'let', 'void', emit(source, 'required', 'string', checked), name='mode'))
         if name in PAGE:
             fetch = emit(source, 'http.get', 'string', emit(source, 'input', 'string'))
             init.append(emit(source, 'let', 'void', fetch, name='page'))
         body = super().method(entry)
-        if name == RESUME:
+        if name in POLICY_RESULTS:
             require(source[0] == 'BLOCK' and not source[2] and len(source) == 4 and source[3][0] == 'IF', source)
-            require(len(self.resume_forms) == 1, source, 'unsupported_syntax')
-            require(sorted(self.resume_refs) == entry[5], source, 'unresolved_dependency')
+            require(len(self.policy_forms) == 1, source, 'unsupported_syntax')
+            require(sorted(self.policy_refs) == entry[5], source, 'unresolved_dependency')
         return init + body
 
     def block(self, source, outer):
@@ -174,17 +177,17 @@ class Feature(Lower):
     def expr(self, src, env):
         kind, _, typ, *a = src
         if kind == 'ACCOUNT_IS':
-            require(self.method_name == RESUME, src, 'unsupported_api')
+            require(self.method_name in POLICY_RESULTS, src, 'unsupported_api')
             category, via_equals = a
-            self.resume_forms.add(via_equals)
-            self.resume_refs.add('jd.plugins.Account.AccountType.' + category)
+            self.policy_forms.add(via_equals)
+            self.policy_refs.add('jd.plugins.Account.AccountType.' + category)
             if via_equals:
-                self.resume_refs.add('java.lang.Enum.equals(java.lang.Object)boolean')
+                self.policy_refs.add('java.lang.Enum.equals(java.lang.Object)boolean')
             mode = emit(src, 'var', 'string', name='mode')
             return emit(src, 'eq', 'bool', mode, emit(src, 'text', 'string', text=category))
-        if self.method_name == RESUME:
+        if self.method_name in POLICY_RESULTS:
             require(
-                kind == 'BOOLEAN_LITERAL' or (
+                kind == POLICY_RESULTS[self.method_name] or (
                     kind == 'CONDITIONAL_OR' and typ == 'boolean'
                     and all(x[0] in ('ACCOUNT_IS', 'CONDITIONAL_OR') for x in a)
                 ), src, 'unsupported_syntax',
@@ -289,12 +292,12 @@ class Feature(Lower):
 
     def statement(self, src, env):
         kind, _, _, *a = src
-        if self.method_name == RESUME:
-            # The Java frontend removes single-statement blocks. Every arm must produce a boolean.
+        if self.method_name in POLICY_RESULTS:
+            # The Java frontend removes single-statement blocks. Every arm must produce the declared type.
             branch = kind == 'IF' and a[0][0] in ('ACCOUNT_IS', 'CONDITIONAL_OR') and all(
                 arm and arm[0] in ('IF', 'RETURN') for arm in a[1:]
             )
-            leaf = kind == 'RETURN' and a[0][0] == 'BOOLEAN_LITERAL'
+            leaf = kind == 'RETURN' and a[0][0] == POLICY_RESULTS[self.method_name]
             require(not src[2] and (branch or leaf), src, 'unsupported_syntax')
         if kind == 'RETURN' and self.method_name not in ('decryptIt', 'requestFileInformation'):
             if a[0][0] == 'NULL_LITERAL':
@@ -302,6 +305,8 @@ class Feature(Lower):
             if a[0][0] == 'METHOD_INVOCATION' and a[0][3] == 'trim':
                 return self.trimmed_title(src, a[0], env)
             v = self.expr(a[0], env)
+            if self.method_name == CHUNKS:
+                return [emit(src, 'observe.i32', 'void', v), emit(src, 'return')]
             tag = {'string': 'text', 'optional': 'optional', 'bool': 'bool'}.get(v['type'])
             require(tag is not None, src)
             return [emit(src, 'observe.' + tag, 'void', v), emit(src, 'return')]
@@ -335,7 +340,7 @@ def translate(typed, source, provenance, origins, plugin_id, entry, kind, patter
     _, methods = checked_methods(typed, source, provenance, 'features/1')
     if entry not in SIGNALS or [m[0] for m in methods] != [entry] or kind not in ('hoster', 'crawler'):
         raise Rejected('unsupported_entry')
-    if entry == RESUME and (kind != 'hoster' or registered is not None or origins != ['https://fixture.invalid']):
+    if entry in POLICY_RESULTS and (kind != 'hoster' or registered is not None or origins != ['https://fixture.invalid']):
         raise Rejected('unsupported_entry')
     features = []
     if 'arg0' in SIGNALS[entry][1]:
@@ -353,8 +358,8 @@ def translate(typed, source, provenance, origins, plugin_id, entry, kind, patter
     lower = Feature(registered, set(patterns), identifier=identifier)
     # Java's $ can also match before a final line terminator. Bound the entire URL at execution.
     subject = r'https?://[!-~]+' if lower.anchored else r'https?://.+'
-    if entry == RESUME:
-        subject = r'https://fixture\.invalid/resume'
+    if entry in POLICY_RESULTS:
+        subject = r'https://fixture\.invalid/' + ('resume' if entry == RESUME else 'chunks')
     result = document(
         lower, methods, provenance, origins, subject, plugin_id, '1.3', kind, method, features
     )

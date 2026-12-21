@@ -158,16 +158,19 @@ public final class Translate {
     }
 
     // The offline observer supplies only a category. Never lower an Account object or a link read.
-    private final class ResumePolicy {
+    private final class AccountPolicy {
         private static final String CATEGORY = "jd.plugins.Account.AccountType";
         private final Element account;
+        private final Tree.Kind resultKind;
         private Element local;
 
-        ResumePolicy(MethodTree method) {
+        AccountPolicy(MethodTree method) {
             var entry = (ExecutableElement) element(method);
-            if (!entry.asType().toString().equals("(jd.plugins.DownloadLink,jd.plugins.Account)boolean")
-                    || entry.getModifiers().contains(Modifier.STATIC))
+            boolean chunks = method.getName().contentEquals("getMaxChunks");
+            String signature = chunks ? "(jd.plugins.Account)int" : "(jd.plugins.DownloadLink,jd.plugins.Account)boolean";
+            if (!entry.asType().toString().equals(signature) || entry.getModifiers().contains(Modifier.STATIC))
                 throw reject(method, "unsupported method modifiers");
+            resultKind = chunks ? Tree.Kind.INT_LITERAL : Tree.Kind.BOOLEAN_LITERAL;
             account = entry.getParameters().getLast();
         }
 
@@ -236,7 +239,7 @@ public final class Translate {
                 return List.of("IF", position(test), "", condition(test.getCondition()),
                         branch(test.getThenStatement()), branch(test.getElseStatement()));
             if (statement instanceof ReturnTree ret && ret.getExpression() instanceof LiteralTree literal
-                    && literal.getValue() instanceof Boolean)
+                    && literal.getKind() == resultKind)
                 return lower(TreePath.getPath(unit, ret).getParentPath(), ret);
             throw reject(statement, "unsupported syntax");
         }
@@ -447,8 +450,9 @@ public final class Translate {
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
                 var path = TreePath.getPath(unit, method);
                 dependencies.clear();
-                Object body = features && name.equals("isResumeable") && selected == null
-                        ? new ResumePolicy(method).body(method.getBody()) : lower(path, method.getBody());
+                boolean policy = name.equals("isResumeable") || name.equals("getMaxChunks");
+                Object body = features && policy && selected == null
+                        ? new AccountPolicy(method).body(method.getBody()) : lower(path, method.getBody());
                 if (typed) {
                     var executable = (ExecutableElement) trees.getElement(path);
                     if (executable.getModifiers().contains(Modifier.SYNCHRONIZED) || executable.isVarArgs()

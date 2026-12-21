@@ -26,7 +26,7 @@ def combine(records, groups, entry_map):
     required = {'L1'}
     for latest in (
         ('L2',), (cohort.IDENTIFIERS,), cohort.EXTENDED_IDENTIFIERS,
-        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,), (cohort.RESUME_POLICY,),
+        (cohort.CRAWLER_STATUS,), (cohort.END_ANCHORS,), (cohort.RESUME_POLICY,), (cohort.CHUNK_POLICY,),
     ):
         required.update(latest)
         if groups.keys() == required:
@@ -148,6 +148,7 @@ def combine(records, groups, entry_map):
 def run(
     cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
     identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None, resume_policy=None,
+    chunk_policy=None,
 ):
     plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
     if extended_identifiers is not None:
@@ -166,6 +167,10 @@ def run(
         if end_anchors is None:
             raise Rejected('incomplete_comparison')
         plans[cohort.RESUME_POLICY] = resume_policy
+    if chunk_policy is not None:
+        if resume_policy is None:
+            raise Rejected('incomplete_comparison')
+        plans[cohort.CHUNK_POLICY] = chunk_policy
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -261,6 +266,8 @@ if __name__ == '__main__':
                         help='add the reviewed end-anchored getFID study after --crawler-status')
     parser.add_argument('--resume-policy', type=Path, action=StudyPath,
                         help='add offline resume decisions by synthetic category after --end-anchors')
+    parser.add_argument('--chunk-policy', type=Path, action=StudyPath,
+                        help='add signed chunk values by synthetic category after --resume-policy')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:

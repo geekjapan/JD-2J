@@ -23,6 +23,11 @@ EXTENDED_IDENTIFIERS = ('L3-identifiers', 'L4-identifiers')
 CRAWLER_STATUS = 'crawler-status'
 END_ANCHORS = 'end-anchors'
 RESUME_POLICY = 'resume-policy'
+CHUNK_POLICY = 'chunk-policy'
+POLICIES = {
+    RESUME_POLICY: (feature.RESUME, 'resume', ('L2', 'L4')),
+    CHUNK_POLICY: (feature.CHUNKS, 'chunks', ('L2', 'L3', 'L4')),
+}
 STATUS_CODES = (200, 403, 404, 410, 502)
 
 
@@ -31,7 +36,7 @@ def study_key(level, prior_l2):
         if level != 'L2':
             raise Rejected('unapproved_study')
         return IDENTIFIERS
-    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS, RESUME_POLICY):
+    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS) or level in POLICIES:
         return level
     key = f'{level}-identifiers'
     if key not in EXTENDED_IDENTIFIERS:
@@ -56,17 +61,18 @@ def anchored_identifier(item):
 
 def assigned(key, row, item):
     entry = item['entry']
-    if entry == feature.RESUME or key == RESUME_POLICY:
+    if key in POLICIES:
+        expected, path, levels = POLICIES[key]
         return (
-            key == RESUME_POLICY and entry == feature.RESUME and row['level'] in ('L2', 'L4')
+            entry == expected and row['level'] in levels
             and row['kind'] == 'HostPlugin' and item['kind'] == 'hoster'
             and item['origins'] == ['https://fixture.invalid']
             and item['registered'] is None and item['patterns'] == []
             and item['cases'] == [
-                dict(url='https://fixture.invalid/resume', args=[mode], page=None) for mode in feature.RESUME_MODES
+                dict(url='https://fixture.invalid/' + path, args=[mode], page=None) for mode in feature.ACCOUNT_MODES
             ]
         )
-    if anchored_identifier(item) != (key == END_ANCHORS):
+    if entry in feature.POLICY_RESULTS or anchored_identifier(item) != (key == END_ANCHORS):
         return False
     if key == CRAWLER_STATUS:
         return row['kind'] == 'DecrypterPlugin' and row['level'] in ('L1', 'L2', 'L4') and entry == 'isOffline'
@@ -80,12 +86,13 @@ def assigned(key, row, item):
 def check_case_results(item, java, responses):
     if anchored_identifier(item) and [r['scalar']['kind'] for r in java] != ['text', 'text', 'null', 'null']:
         raise Rejected('invalid_anchor_cases')
-    if item['entry'] == feature.RESUME and (
-        len(java) != len(feature.RESUME_MODES) or responses != [[] for _ in java]
-        or any(not valid_reference(feature.RESUME, r) or r['requests'] != [] for r in java)
-        or {r['scalar']['value'] for r in java} != {'true', 'false'}
+    entry = item['entry']
+    if entry in feature.POLICY_RESULTS and (
+        len(java) != len(feature.ACCOUNT_MODES) or responses != [[] for _ in java]
+        or any(not valid_reference(entry, r) or r['requests'] != [] for r in java)
+        or len({r['scalar']['value'] for r in java}) < 2
     ):
-        raise Rejected('invalid_resume_cases')
+        raise Rejected('invalid_resume_cases' if entry == feature.RESUME else 'invalid_chunk_cases')
 
 
 def check_scope(study, records, rights, level, *, prior_l2=None):
@@ -250,7 +257,7 @@ def projection(entry, case, reply):
     if scalar is not None:
         if (
             scalar.keys() != {'kind', 'value'}
-            or scalar['kind'] not in ('text', 'bool', 'null', 'defect', 'null-receiver')
+            or scalar['kind'] not in ('text', 'bool', 'i32', 'null', 'defect', 'null-receiver')
             or not isinstance(scalar['value'], str)
         ):
             raise Rejected('invalid_scalar')
@@ -287,6 +294,8 @@ def same(expected, actual):
 
 
 def valid_reference(entry, record):
+    if not isinstance(record, dict):
+        return False
     if entry == 'requestFileInformation':
         flags = {'available', 'exclusive', 'follow'}
         return record.keys() == flags | {'requests'} and all(type(record[k]) is bool for k in flags)
@@ -302,6 +311,14 @@ def valid_reference(entry, record):
     if record.keys() != {'requests', 'scalar'}:
         return False
     value = record['scalar']
+    if entry == feature.CHUNKS:
+        if not isinstance(value, dict) or value.keys() != {'kind', 'value'} or value['kind'] != 'i32':
+            return False
+        text = value['value']
+        return (
+            isinstance(text, str) and re.fullmatch(r'0|-?[1-9][0-9]{0,9}', text) is not None
+            and -(1 << 31) <= int(text) < (1 << 31)
+        )
     if entry == 'getFileTitle' and value == dict(kind='null-receiver', value=''):
         return True
     if entry in feature.PAGE or entry == feature.RESUME:

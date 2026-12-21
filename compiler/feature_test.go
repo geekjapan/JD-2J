@@ -28,8 +28,9 @@ func title(group string) ir.Program {
 	return p
 }
 
-func TestFeatureCapture(t *testing.T) {
-	p := title("1")
+func loadFeatures(t *testing.T, p ir.Program) []api.Plugin {
+	t.Helper()
+	var plugins []api.Plugin
 	raw, err := p.Canonical()
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +60,13 @@ func TestFeatureCapture(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		plugins = append(plugins, plugin)
+	}
+	return plugins
+}
+
+func TestFeatureCapture(t *testing.T) {
+	for _, plugin := range loadFeatures(t, title("1")) {
 		req := api.Request{API: api.Version, URL: base + "/item/a", Method: api.FetchMetadata}
 		for _, x := range []struct{ body, kind, text string }{
 			{"<title>first</title><title>second</title>", "text", "first"},
@@ -71,6 +79,50 @@ func TestFeatureCapture(t *testing.T) {
 				out.Result.Plan != nil || len(out.Requests) != 1 {
 				t.Fatal("wrong observation", out, err)
 			}
+		}
+	}
+}
+
+func integerObservation(text string) ir.Program {
+	n := node("i32", "i32")
+	n.Text = text
+	p := input(node("observe.i32", "void", n), node("return", "void"))
+	p.Schema = ir.FeatureVersion
+	p.Manifest.Permissions.Features = []string{"metadata"}
+	p.Manifest.Limits.Requests = 0
+	return p
+}
+
+func TestFeatureInteger(t *testing.T) {
+	for _, value := range []string{"-2147483648", "-1", "0", "1", "2147483647"} {
+		p := integerObservation(value)
+		for _, plugin := range loadFeatures(t, p) {
+			req := api.Request{API: api.Version, URL: base + "/item/a", Method: api.FetchMetadata}
+			out, err := broker.Inspect(t.Context(), plugin, req, observation.Input{}, broker.Replay{Clock: 1})
+			if err != nil || out.Scalar == nil || *out.Scalar != (observation.Scalar{Kind: "i32", Value: value}) ||
+				len(out.Requests) != 0 || out.Result.Plan != nil {
+				t.Fatal("integer observation", value, out, err)
+			}
+		}
+	}
+	for _, value := range []string{"-2147483649", "2147483648", "00", "+1", "-0", "1.0", ""} {
+		if integerObservation(value).Validate() == nil {
+			t.Fatal("invalid i32", value)
+		}
+	}
+	for _, schema := range []string{ir.Version, ir.ObservationVersion, ir.InspectionVersion} {
+		p := integerObservation("1")
+		p.Schema = schema
+		if p.Validate() == nil {
+			t.Fatal("wrong schema", schema)
+		}
+	}
+	p := integerObservation("0")
+	n := p.Functions[0].Body[0].Args[0]
+	for _, invalid := range []ir.Node{literal("0"), node("multiply", "i32", n, n)} {
+		p.Functions[0].Body[0].Args[0] = invalid
+		if p.Validate() == nil {
+			t.Fatal("expected an integer literal", invalid.Op)
 		}
 	}
 }
@@ -122,12 +174,13 @@ func TestFeatureSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, invalid := range []bool{false, true} {
-		p := title("1")
-		if invalid {
-			p.Functions[0].Body[0].Op = "download"
-		}
-		raw, err := json.Marshal(p)
+	bad := title("1")
+	bad.Functions[0].Body[0].Op = "download"
+	for _, test := range []struct {
+		program ir.Program
+		valid   bool
+	}{{title("1"), true}, {integerObservation("-1"), true}, {bad, false}} {
+		raw, err := json.Marshal(test.program)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +188,7 @@ func TestFeatureSchema(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (s.Validate(obj) != nil) != invalid {
+		if (s.Validate(obj) == nil) != test.valid {
 			t.Fatal("mismatched feature schema")
 		}
 	}

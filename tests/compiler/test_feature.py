@@ -291,6 +291,13 @@ public class Availability {
             self.assertEqual([trial['status'] for trial in report['variants'][runtime]], ['equal'] * 5)
 
     def test_resume_policy(self):
+        self.check_account_policy('isResumeable')
+
+    def test_chunk_policy(self):
+        self.check_account_policy('getMaxChunks')
+
+    def check_account_policy(self, entry):
+        chunks = entry == 'getMaxChunks'
         account_stub = """
 package jd.plugins;
 public class Account {
@@ -311,21 +318,25 @@ public class Account {
                 'jd/plugins/Account.java': account_stub % getter,
             })
             declaration, account, instance = ('<T extends Account>', 'T', '<Account>') if generic else ('', 'Account', '')
-            source.write_bytes(("""
+            signature = f'int getMaxChunks({account} profile)' if chunks else (
+                f'boolean isResumeable(DownloadLink file, {account} profile)'
+            )
+            args = 'value' if chunks else 'new DownloadLink(), value'
+            source.write_bytes(f"""
 package fixture;
 import jd.plugins.*;
 import jd.plugins.Account.AccountType;
-class Policy%s {
-    %s boolean isResumeable(DownloadLink file, %s profile) { %s }
-    public static void main(String[] args) {
+class Policy{declaration} {{
+    {modifiers} {signature} {{ {body} }}
+    public static void main(String[] args) {{
         Account value = args[0].equals("GUEST") ? null : new Account(AccountType.valueOf(args[0]));
-        System.out.print(new Policy%s().isResumeable(new DownloadLink(), value));
-    }
-}
-""" % (declaration, modifiers, account, body, instance)).encode())
+        System.out.print(new Policy{instance}().{entry}({args}));
+    }}
+}}
+""".encode())
             subprocess.run(['javac', '-proc:none', '-d', self.root, *files, source], check=True, timeout=30)
             result = subprocess.run(
-                [*self.java, 'Translate', source, self.root, 'r1', 'fixture.Policy', 'isResumeable'],
+                [*self.java, 'Translate', source, self.root, 'r1', 'fixture.Policy', entry],
                 capture_output=True, timeout=30,
             )
             if result.returncode:
@@ -334,7 +345,7 @@ class Policy%s {
 
             def convert(tree):
                 return feature.translate(
-                    tree, source.read_bytes(), meta, [origin], 'demo', 'isResumeable', 'hoster'
+                    tree, source.read_bytes(), meta, [origin], 'demo', entry, 'hoster'
                 )[0]
 
             for ref in ('jd.plugins.Account.unknown()boolean', None):
@@ -359,31 +370,47 @@ class Policy%s {
                 condition[4][4] = False
                 with self.subTest(mixed=True), self.assertRaises(Rejected):
                     convert(json.dumps(tree).encode())
+            invalid = [('BOOLEAN_LITERAL', 'boolean', True)] if chunks else [('INT_LITERAL', 'int', 1)]
+            if chunks:
+                invalid.extend(('INT_LITERAL', 'int', x) for x in (True, '1', 1.0, 2**31, -(2**31) - 1))
+            for kind, typ, value in invalid:
+                tree = json.loads(result.stdout)
+                leaf = tree[4][0][2][3][4][3]
+                leaf[:] = [kind, leaf[1], typ, value]
+                with self.subTest(value=value), self.assertRaises(Rejected):
+                    convert(json.dumps(tree).encode())
             return convert(result.stdout)
 
         guard = 'profile != null && profile.getType() == AccountType.LIFETIME'
         local = 'AccountType tag = profile != null ? profile.getType() : null; '
-        for body, hits in (
-            ('if (' + guard + ') return true; else return false;', {'LIFETIME'}),
+        examples = (
+            ('if (' + guard + ') return -2147483648; else return 2147483647;',
+             (2147483647, 2147483647, 2147483647, -2147483648)),
+            (local + 'if (AccountType.FREE.equals(tag) || AccountType.LIFETIME.equals(tag)) '
+             'return -6; else if (AccountType.PREMIUM.equals(tag)) return 0; else return 3;',
+             (3, -6, 0, -6)),
+        ) if chunks else (
+            ('if (' + guard + ') return true; else return false;', (False, False, False, True)),
             ('if (' + guard + ') return true; else if (' + guard.replace('LIFETIME', 'FREE') +
-             ') return true; else return false;', {'FREE', 'LIFETIME'}),
+             ') return true; else return false;', (False, True, False, True)),
             (local + 'if (AccountType.FREE.equals(tag) || AccountType.PREMIUM.equals(tag)) '
-             'return false; else return true;', {'GUEST', 'LIFETIME'}),
-        ):
+             'return false; else return true;', (True, False, False, True)),
+        )
+        for body, expected_values in examples:
             program = compile_policy(body)
             self.assertEqual(program['manifest']['permissions']['features'], ['metadata'])
             self.assertEqual(program['manifest']['limits']['requests'], 0)
             raw, dsl, _ = generate(self.compiler, program)
             modules = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
-            for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME'):
+            for mode, want in zip(('GUEST', 'FREE', 'PREMIUM', 'LIFETIME'), expected_values, strict=True):
                 value = subprocess.check_output([*self.java, 'fixture.Policy', mode], timeout=15).decode()
-                self.assertEqual(value, str(mode in hits).lower())
-                case = dict(url=origin + '/resume', args=[mode], page=None)
-                expected = dict(requests=[], scalar=dict(kind='bool', value=value))
+                self.assertEqual(value, str(want).lower())
+                case = dict(url=origin + ('/chunks' if chunks else '/resume'), args=[mode], page=None)
+                expected = dict(requests=[], scalar=dict(kind='i32' if chunks else 'bool', value=value))
                 for rt, artifact in modules:
                     packet = cohort.packet(program, case, [])
                     packet[rt] = b64encode(artifact).decode()
-                    result = cohort.observe(self.observer, packet, 'isResumeable', case, expected)
+                    result = cohort.observe(self.observer, packet, entry, case, expected)
                     self.assertEqual(result['status'], 'equal', (mode, rt, result))
             for wrong in ('', 'OTHER', 'PREMIUM\n', 'free', None):
                 for rt, artifact in modules:
@@ -401,7 +428,7 @@ class Policy%s {
 
         legacy = subprocess.run(
             ['java', '-Djd2j.typed=true', '-cp', self.root, 'Translate', source, self.root,
-             'r1', 'fixture.Policy', 'isResumeable'],
+             'r1', 'fixture.Policy', entry],
             capture_output=True, timeout=30,
         )
         self.assertEqual((legacy.returncode, legacy.stdout), (2, b''))
@@ -410,6 +437,18 @@ class Policy%s {
             compile_policy(body, 'static')
         with self.subTest(generic=True), self.assertRaises(Rejected):
             compile_policy(body, generic=True)
+        if chunks:
+            for bad in (
+                'return 2;', 'if (' + guard + ') return 1; return 2;',
+                'if (' + guard + ') return 1 + 1; else return -2;',
+                'if (' + guard + ') return Integer.MIN_VALUE; else return 0;',
+                'if (' + guard + ') return (int) 7L; else return -2;',
+                'if (profile.getType() == AccountType.FREE) return -1; else return 0;',
+                'System.out.print("unexpected"); if (' + guard + ') return 1; else return 0;',
+            ):
+                with self.subTest(bad=bad), self.assertRaises(Rejected):
+                    compile_policy(bad)
+            return
         for bad in (
             'if (' + guard.replace('getType', '<String>getType') + ') return true; else return false;',
             local + 'if (AccountType.FREE.<String>equals(tag)) return true; else return false;',

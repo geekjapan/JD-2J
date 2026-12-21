@@ -253,7 +253,8 @@ class Progress(unittest.TestCase):
     def test_duplicate_study_flags(self):
         with TemporaryDirectory() as tmp:
             args = [sys.executable, '-B', '-m', 'compiler.progress', *([tmp] * 8), str(Path(tmp) / 'out')]
-            for flag in ('--identifiers', '--extended-identifiers', '--crawler-status', '--end-anchors', '--resume-policy'):
+            for flag in ('--identifiers', '--extended-identifiers', '--crawler-status', '--end-anchors',
+                         '--resume-policy', '--chunk-policy'):
                 count = 2 if flag == '--extended-identifiers' else 1
                 with self.subTest(flag=flag):
                     result = subprocess.run(
@@ -263,22 +264,29 @@ class Progress(unittest.TestCase):
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (1, '', 'duplicate_study\n'))
                     self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_resume_progress(self):
-        self.add_end_anchors()
-        owner = 'owner9'
-        self.records[owner] = dict(self.records['owner6'], source=dict(sha256=owner), rank=9)
+    def add_policy(self, rank, key, entry, path, kind, values):
+        owner = f'owner{rank}'
+        self.records[owner] = dict(self.records['owner6'], source=dict(sha256=owner), rank=rank)
         cases = [
-            dict(url='https://fixture.invalid/resume', args=[mode], page=None)
+            dict(url='https://fixture.invalid' + path, args=[mode], page=None)
             for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
         ]
-        item = dict(owner=owner, sha256=owner, entry='isResumeable', kind='hoster', patterns=[],
+        item = dict(owner=owner, sha256=owner, entry=entry, kind='hoster', patterns=[],
                     origins=['https://fixture.invalid'], registered=None, cases=cases)
-        java = [dict(requests=[], scalar=dict(kind='bool', value=v)) for v in ('false', 'true', 'true', 'false')]
+        java = [dict(requests=[], scalar=dict(kind=kind, value=v)) for v in values]
         trials = [dict(status='equal', result=r) for r in java]
         plan = dict(entries=[item])
         results = {owner: dict(conversion='generated', java=java, responses=[[], [], [], []],
                                variants=dict(dsl=trials, wasm=trials))}
-        self.studies['resume-policy'] = plan, dict(results=results, summary=cohort.finalize(plan, results))
+        self.studies[key] = plan, dict(results=results, summary=cohort.finalize(plan, results))
+        return owner, cases
+
+    def add_resume(self):
+        self.add_end_anchors()
+        return self.add_policy(9, 'resume-policy', 'isResumeable', '/resume', 'bool', ('false', 'true', 'true', 'false'))
+
+    def test_resume_progress(self):
+        owner, cases = self.add_resume()
         summary, details, _ = progress.combine(self.records, self.studies, self.prior)
         self.assertEqual((summary['total']['before'], summary['total']['verified']), (8, 9))
         self.assertTrue(details['owner8']['before'])
@@ -291,6 +299,22 @@ class Progress(unittest.TestCase):
             progress.combine(self.records, self.studies, self.prior)
         with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
             progress.run(*([None] * 9), resume_policy='policy')
+
+    def test_chunk_progress(self):
+        self.add_resume()
+        owner, cases = self.add_policy(10, 'chunk-policy', 'getMaxChunks', '/chunks', 'i32', ('1', '-2', '0', '3'))
+        summary, details, _ = progress.combine(self.records, self.studies, self.prior)
+        self.assertEqual((summary['total']['before'], summary['total']['verified']), (9, 10))
+        self.assertTrue(details['owner9']['before'])
+        self.assertFalse(details[owner]['before'])
+        self.assertEqual(details[owner]['methods'], ['getMaxChunks'])
+        with patch.dict(cases[0], url='https://fixture.invalid/resume'), self.assertRaisesRegex(Rejected, 'invalid_assignment'):
+            progress.combine(self.records, self.studies, self.prior)
+        del self.studies['resume-policy']
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.combine(self.records, self.studies, self.prior)
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.run(*([None] * 9), chunk_policy='policy')
 
     def test_crawler_status_is_separate_from_l1_history(self):
         owner, item = self.add_status_study()

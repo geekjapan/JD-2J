@@ -148,6 +148,7 @@
             "observe.text",
             "observe.optional",
             "observe.bool",
+            "observe.i32",
             "observe.null",
             "observe.defect",
             "java.trim",

@@ -100,6 +100,7 @@ HTTP は `http`、セッションは追加で `session`、リンクは `links`�
 | `capture` | 文字列、定数の式、i32 定数 | 0から数えた捕捉グループの文字列。未一致と参加しなかったグループは欠損。空文字と区別する |
 | `observe.text`、`observe.optional` | 文字列、または欠損可能な文字列 | 型 `text` と値、または型 `null` と空文字を記録 |
 | `observe.bool` | 真偽値 | 型 `bool` と `true` か `false` の文字列を記録 |
+| `observe.i32` | i32 定数 | [分割数の比較](adr/0013-integer-observations.md)で型 `i32` と符号付き10進文字列を記録。範囲は −2,147,483,648 から 2,147,483,647。正の符号、余分な先頭の 0、`-0` は拒否 |
 | `observe.null`、`observe.defect` | なし | 欠損、または対象のプラグイン例外を記録 |
 | `java.trim` | 文字列 | 両端で U+0020 以下の文字だけを取り除く。結果の空文字を保持する |
 | `observe.npe` | なし | [選定したタイトル処理](adr/0012-title-observations.md) で、欠損した受け手への呼出しを型 `null-receiver` と空の値で記録 |
