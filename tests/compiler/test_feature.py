@@ -291,22 +291,25 @@ public class Availability {
             self.assertEqual([trial['status'] for trial in report['variants'][runtime]], ['equal'] * 5)
 
     def test_resume_policy(self):
-        files = self.java_files({
-            'jd/plugins/DownloadLink.java': 'package jd.plugins; public final class DownloadLink {}',
-            'jd/plugins/Account.java': """
+        account_stub = """
 package jd.plugins;
 public class Account {
     public enum AccountType { FREE, LIFETIME, PREMIUM, OTHER }
     private final AccountType category;
     public Account(AccountType category) { this.category = category; }
-    public AccountType getType() { return category; }
+    %s
 }
-""",
-        })
+"""
         source = self.root / 'fixture/Policy.java'
         origin = 'https://fixture.invalid'
 
-        def compile_policy(body, modifiers='', *, generic=False):
+        def compile_policy(
+            body, modifiers='', *, generic=False, getter='public AccountType getType() { return category; }',
+        ):
+            files = self.java_files({
+                'jd/plugins/DownloadLink.java': 'package jd.plugins; public final class DownloadLink {}',
+                'jd/plugins/Account.java': account_stub % getter,
+            })
             declaration, account, instance = ('<T extends Account>', 'T', '<Account>') if generic else ('', 'Account', '')
             source.write_bytes(("""
 package fixture;
@@ -408,6 +411,13 @@ class Policy%s {
         ):
             with self.subTest(bad=bad), self.assertRaises(Rejected):
                 compile_policy(bad)
+
+        for getter in (
+            'public <T extends AccountType> T getType() { return null; }',
+            'public static AccountType getType() { return AccountType.FREE; }',
+        ):
+            with self.subTest(getter=getter), self.assertRaisesRegex(Rejected, 'unsupported_api'):
+                compile_policy('if (' + guard + ') return true; else return false;', getter=getter)
 
     def identifier_fixture(self):
         files = self.regex_fixture({

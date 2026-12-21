@@ -181,13 +181,21 @@ public final class Translate {
                     && b.getRightOperand().getKind() == Tree.Kind.NULL_LITERAL;
         }
 
+        private void checkCall(MethodInvocationTree call, String expected) {
+            // Erasure hides inferred type parameters. Java also allows static calls through instances.
+            if (!call.getTypeArguments().isEmpty() || !(element(call) instanceof ExecutableElement target)
+                    || target.getModifiers().contains(Modifier.STATIC) || !target.getTypeParameters().isEmpty()
+                    || !expected.equals(target.getEnclosingElement() + "." + target.getSimpleName() + target.asType()))
+                throw reject(call, "unsupported API");
+            dependencies.add(expected);
+        }
+
         private void getter(ExpressionTree tree) {
-            if (!(tree instanceof MethodInvocationTree call) || !call.getTypeArguments().isEmpty()
+            if (!(tree instanceof MethodInvocationTree call)
                     || !(call.getMethodSelect() instanceof MemberSelectTree select)
-                    || !(select.getExpression() instanceof IdentifierTree id) || !account.equals(element(id))
-                    || !signature(TreePath.getPath(unit, call)).equals("jd.plugins.Account.getType()" + CATEGORY))
+                    || !(select.getExpression() instanceof IdentifierTree id) || !account.equals(element(id)))
                 throw reject(tree, "unsupported API");
-            dependencies.add("jd.plugins.Account.getType()" + CATEGORY);
+            checkCall(call, "jd.plugins.Account.getType()" + CATEGORY);
         }
 
         private Object condition(ExpressionTree tree) {
@@ -202,11 +210,10 @@ public final class Translate {
                 getter(eq.getLeftOperand());
                 constant = eq.getRightOperand();
             } else if (local != null && tree instanceof MethodInvocationTree call
-                    && call.getTypeArguments().isEmpty() && call.getMethodSelect() instanceof MemberSelectTree select
+                    && call.getMethodSelect() instanceof MemberSelectTree select
                     && call.getArguments().size() == 1 && call.getArguments().getFirst() instanceof IdentifierTree id
-                    && local.equals(element(id))
-                    && signature(TreePath.getPath(unit, call)).equals("java.lang.Enum.equals(java.lang.Object)boolean")) {
-                dependencies.add("java.lang.Enum.equals(java.lang.Object)boolean");
+                    && local.equals(element(id))) {
+                checkCall(call, "java.lang.Enum.equals(java.lang.Object)boolean");
                 constant = select.getExpression();
             } else {
                 throw reject(tree, "unsupported syntax");
