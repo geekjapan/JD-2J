@@ -306,19 +306,20 @@ public class Account {
         source = self.root / 'fixture/Policy.java'
         origin = 'https://fixture.invalid'
 
-        def compile_policy(body, modifiers=''):
+        def compile_policy(body, modifiers='', *, generic=False):
+            declaration, account, instance = ('<T extends Account>', 'T', '<Account>') if generic else ('', 'Account', '')
             source.write_bytes(("""
 package fixture;
 import jd.plugins.*;
 import jd.plugins.Account.AccountType;
-class Policy {
-    %s boolean isResumeable(DownloadLink file, Account profile) { %s }
+class Policy%s {
+    %s boolean isResumeable(DownloadLink file, %s profile) { %s }
     public static void main(String[] args) {
         Account value = args[0].equals("GUEST") ? null : new Account(AccountType.valueOf(args[0]));
-        System.out.print(new Policy().isResumeable(new DownloadLink(), value));
+        System.out.print(new Policy%s().isResumeable(new DownloadLink(), value));
     }
 }
-""" % (modifiers, body)).encode())
+""" % (declaration, modifiers, account, body, instance)).encode())
             subprocess.run(['javac', '-proc:none', '-d', self.root, *files, source], check=True, timeout=30)
             result = subprocess.run(
                 [*self.java, 'Translate', source, self.root, 'r1', 'fixture.Policy', 'isResumeable'],
@@ -392,7 +393,11 @@ class Policy {
         self.assertIn(b'JD2J_REJECT unsupported', legacy.stderr)
         with self.assertRaises(Rejected):
             compile_policy(body, 'static')
+        with self.subTest(generic=True), self.assertRaises(Rejected):
+            compile_policy(body, generic=True)
         for bad in (
+            'if (' + guard.replace('getType', '<String>getType') + ') return true; else return false;',
+            local + 'if (AccountType.FREE.<String>equals(tag)) return true; else return false;',
             'if (' + guard + ') return true; return false;',
             'if (' + guard + ') return file != null; else return false;',
             'if (profile.getType() == AccountType.FREE) return true; else return false;',

@@ -165,7 +165,7 @@ public final class Translate {
 
         ResumePolicy(MethodTree method) {
             var entry = (ExecutableElement) element(method);
-            if (!types.erasure(entry.asType()).toString().equals("(jd.plugins.DownloadLink,jd.plugins.Account)boolean")
+            if (!entry.asType().toString().equals("(jd.plugins.DownloadLink,jd.plugins.Account)boolean")
                     || entry.getModifiers().contains(Modifier.STATIC))
                 throw reject(method, "unsupported method modifiers");
             account = entry.getParameters().getLast();
@@ -182,7 +182,7 @@ public final class Translate {
         }
 
         private void getter(ExpressionTree tree) {
-            if (!(tree instanceof MethodInvocationTree call)
+            if (!(tree instanceof MethodInvocationTree call) || !call.getTypeArguments().isEmpty()
                     || !(call.getMethodSelect() instanceof MemberSelectTree select)
                     || !(select.getExpression() instanceof IdentifierTree id) || !account.equals(element(id))
                     || !signature(TreePath.getPath(unit, call)).equals("jd.plugins.Account.getType()" + CATEGORY))
@@ -202,7 +202,7 @@ public final class Translate {
                 getter(eq.getLeftOperand());
                 constant = eq.getRightOperand();
             } else if (local != null && tree instanceof MethodInvocationTree call
-                    && call.getMethodSelect() instanceof MemberSelectTree select
+                    && call.getTypeArguments().isEmpty() && call.getMethodSelect() instanceof MemberSelectTree select
                     && call.getArguments().size() == 1 && call.getArguments().getFirst() instanceof IdentifierTree id
                     && local.equals(element(id))
                     && signature(TreePath.getPath(unit, call)).equals("java.lang.Enum.equals(java.lang.Object)boolean")) {
