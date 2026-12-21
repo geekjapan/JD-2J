@@ -33,11 +33,14 @@ func installedTransfer(t *testing.T, runtime string) {
 	var requests atomic.Int32
 	started := make(chan struct{})
 	redirect, release := make(chan struct{}), make(chan struct{})
+	cancelling, released := make(chan struct{}), make(chan struct{})
 	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := requests.Add(1)
 		path := "/v1/alpha"
 		if n == 3 {
 			path = "/v3/alpha"
+		} else if n == 4 {
+			path = "/v4/alpha"
 		}
 		if r.URL.Path != path || r.Method != "GET" || r.Header.Get("Range") != "" || r.Header.Get("Cookie") != "" {
 			t.Error("unapproved request")
@@ -49,6 +52,15 @@ func installedTransfer(t *testing.T, runtime string) {
 			case <-release:
 			}
 			http.Redirect(w, r, "/v1/alpha", http.StatusFound)
+			return
+		}
+		if n == 4 {
+			close(cancelling)
+			select {
+			case <-ctx.Done():
+			case <-released:
+			}
+			http.Redirect(w, r, "/v4/alpha", http.StatusFound)
 			return
 		}
 		w.Header().Set("Content-Length", "5")
@@ -232,6 +244,25 @@ func installedTransfer(t *testing.T, runtime string) {
 	if err := <-result; err == nil || requests.Load() != 3 {
 		t.Fatal("redirect used revoked plan")
 	}
+	job = confirm(preparePlan(t, s, token, strings.Replace(input, "result.bin", "cancel.bin", 1)))
+	go func() { result <- s.db.Run(ctx, job.ID) }()
+	select {
+	case <-cancelling:
+	case err := <-result:
+		t.Fatal("cancel gate", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err = s.db.Control(job.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	close(released)
+	if err := <-result; err != nil || requests.Load() != 4 {
+		t.Fatal("redirect after cancellation", err)
+	}
+	if job, err := s.db.Get(job.ID); err != nil || job.State != "cancelled" {
+		t.Fatal("cancellation not durable")
+	}
 	if runtime == "dsl" {
 		short, err := linkfixture.Sign(p, key, 6, 5, 0, 2)
 		if err != nil || p.Install(ctx, s.db, short) != nil {
@@ -242,7 +273,7 @@ func installedTransfer(t *testing.T, runtime string) {
 		<-time.After(time.Until(time.UnixMilli(pending.Expires)))
 		call(t, s, token, "confirm", decision(pending, true), 403)
 		call(t, s, token, "plan", input, 403)
-		if s.db.Run(ctx, approved.ID) == nil || requests.Load() != 3 {
+		if s.db.Run(ctx, approved.ID) == nil || requests.Load() != 4 {
 			t.Fatal("expired package sent")
 		}
 	}

@@ -238,9 +238,19 @@ func (t *transfer) authorize() (time.Time, error) {
 	t.client = network.Client(network.Policy{
 		FixtureOrigin: t.opt.FixtureOrigin, FixtureRoots: t.opt.FixtureRoots, Origins: x.Manifest.Permissions.Origins, MaxConnections: min(t.opt.Connections, p.Connections),
 		Reauthorize: func(u *url.URL) bool {
+			if !x.Manifest.Permissions.Allows(u.String(), "download") || t.check(principal, x) != nil {
+				return false
+			}
+			// A cancel or an update can commit during signature verification. Take one final snapshot.
 			var state string
-			return t.db.QueryRow("SELECT state FROM jobs WHERE id=?", t.job.ID).Scan(&state) == nil && state == "running" &&
-				t.check(principal, x) == nil && x.Manifest.Permissions.Allows(u.String(), "download")
+			var row *sql.Row
+			if x.Trust != "" {
+				row = t.db.QueryRow(`SELECT state FROM jobs JOIN installed ON slot=? AND CAST(sequence AS TEXT)=?
+					WHERE id=?`, x.Manifest.ID, x.Manifest.Source.Revision, t.job.ID)
+			} else {
+				row = t.db.QueryRow("SELECT state FROM jobs WHERE id=?", t.job.ID)
+			}
+			return row.Scan(&state) == nil && state == "running" && time.Now().UnixMilli() < p.ExpiresMS
 		},
 	})
 	t.raw = p.URL

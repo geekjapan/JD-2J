@@ -91,10 +91,6 @@ func (s *Server) authorize(principal string, x download.Intent, current download
 		}
 		return g, nil
 	}
-	c := s.live.Load()
-	if x.Trust == "" || x.Trust != c.Trust[fingerprint(policy)] || !c.operator(principal) {
-		return api.Grant{}, api.Denied
-	}
 	plan := x.Plan
 	if plan == nil || plan.Resume || plan.Split || plan.Connections != 1 || plan.Retries > 1 {
 		return api.Grant{}, api.Denied
@@ -110,5 +106,10 @@ func (s *Server) authorize(principal string, x download.Intent, current download
 	if plan.ExpiresMS > expires*1000 {
 		return api.Grant{}, api.Denied
 	}
-	return grantFor(linkManifest(policy, state, p)), nil
+	g := grantFor(linkManifest(policy, state, p))
+	c := s.live.Load()
+	if x.Trust == "" || x.Trust != c.Trust[fingerprint(policy)] || !c.operator(principal) {
+		return api.Grant{}, api.Denied
+	}
+	return g, nil
 }
