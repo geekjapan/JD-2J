@@ -81,8 +81,6 @@ def build(item, folder):
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
     save_translation(result, folder, item if 'signature' in item else None)
-    if result.returncode and name in ('isResumeable', 'getMaxChunks') and item['cases']:
-        raise ValueError('rejected account policy')
 
 
 def receipt(item, case, observed):
@@ -107,12 +105,27 @@ def main():
     if sha256(raw).hexdigest() != os.environ['REVIEW']:
         raise ValueError('changed review')
     doc = replay.read_record(raw)
+    policies = ('isResumeable', 'getMaxChunks')
+    mask = os.environ.get('JD2J_POLICY_MASK')
+    if mask is not None and (
+        doc.get('purpose') != 'isolated-methods' or len(mask) != len(doc['entries'])
+        or '1' not in mask or set(mask) - {'0', '1'}
+        or any(item['entry'] not in policies or 'signature' in item for item in doc['entries'])
+    ):
+        raise ValueError('invalid reference selection')
     for i, item in enumerate(doc['entries']):
+        if mask is not None and mask[i] == '0':
+            continue
         folder = Path('/out', str(i))
         folder.mkdir()
-        build(item, folder)
-        if doc.get('purpose') == 'translation-only':
-            (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
+        if mask is None:
+            build(item, folder)
+            if doc.get('purpose') == 'translation-only':
+                (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
+                continue
+            if item['entry'] in policies:
+                # Only a second, independently isolated pass may call a successfully compiled policy.
+                continue
         for j, case in enumerate(item['cases']):
             observed = reference(item, case)
             observed['receipt'] = receipt(item, case, observed)

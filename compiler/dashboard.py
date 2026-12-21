@@ -68,6 +68,8 @@ def listing(records, entries, results):
                 'not-run': '未実行',
             }
             reasons = [value['reason']] if value['conversion'] == 'refused' else []
+            if value.get('reference') == 'not-run':
+                reasons.append(f'Java 未実行 {n}')
             counts = Counter()
             for rt in batch.RUNTIMES:
                 trials = value['variants'][rt]

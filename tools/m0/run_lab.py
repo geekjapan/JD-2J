@@ -40,7 +40,10 @@ def check_runtime(cache, approved_digest):
     return build
 
 
-def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, candidate=None, mapper=None, study=None, entry_owners=None):
+def launch(
+    cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *,
+    candidate=None, mapper=None, study=None, entry_owners=None, policy_mask=None,
+):
     if os.name != 'posix' or os.getuid() == 0 or os.environ.get('DOCKER_HOST'):
         raise RuntimeError('requires a local Docker context and an unprivileged user')
     endpoint = subprocess.check_output(
@@ -121,6 +124,8 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
                 or type(revision) is not int or not 1 <= revision <= 999999999):
             raise ValueError('invalid crawler entry')
         command.extend(['-e', 'MAPPER=' + owner, '-e', f'REVISION=r{revision}'])
+    if policy_mask is not None and job != 'features':
+        raise ValueError('invalid reference job')
     if job == 'features':
         if not study or len(study)!=2:
             raise ValueError('missing review')
@@ -132,6 +137,11 @@ def launch(cache, job, out, approved_image=IMAGE, approved_runtime=RUNTIME, *, c
                 or not re.fullmatch(r'[0-9a-f]{64}',expected)):
             raise ValueError('invalid review')
         command.extend(['--mount',f'type=bind,src={path},dst=/study.json,readonly','-e','REVIEW='+expected])
+        if policy_mask is not None:
+            if (expected not in (accepted['resume-policy'], accepted['chunk-policy'])
+                    or not re.fullmatch('[01]{1,1782}', policy_mask) or '1' not in policy_mask):
+                raise ValueError('invalid reference selection')
+            command.extend(['-e', 'JD2J_POLICY_MASK=' + policy_mask])
     if job == 'diff':
         receipt = ROOT / 'docs/verification/data/comparison.json'
         command.extend(['--mount', f'type=bind,src={receipt},dst=/expected.json,readonly'])

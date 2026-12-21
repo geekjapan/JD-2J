@@ -360,7 +360,16 @@ def check_references(item, folder, result):
 
 
 def prepare(item, source, folder):
-    java, responses, steps = read_references(item, folder)
+    if 'signature' in item and not item['cases']:
+        if any(folder.glob('*.json')):
+            raise Rejected('unexpected_reference')
+        observed = [], [], []
+    else:
+        observed = read_references(item, folder)
+    return *translation(item, source, folder), *observed
+
+
+def translation(item, source, folder):
     original = source.read_bytes()
     if sha256(original).hexdigest() != item['source']['sha256']:
         raise Rejected('source_mismatch')
@@ -374,7 +383,7 @@ def prepare(item, source, folder):
         translation = driver.diagnose(data)
     else:
         translation = tree.read_bytes()
-    return original, translation, java, responses, steps
+    return original, translation
 
 
 def observe(executable, message, entry, case, reference):
@@ -405,8 +414,7 @@ def observe(executable, message, entry, case, reference):
     return dict(status='execution-error', reason=reason, result=None)
 
 
-def compare(item, prepared, folder, tools):
-    original, typed, java, responses, replay = prepared
+def compile_method(item, original, typed, folder, tools):
     registered = item['registered']
     try:
         if isinstance(typed, Rejected):
@@ -423,10 +431,14 @@ def compare(item, prepared, folder, tools):
             tuple(registered) if registered else None,
         )
         raw, dsl, _ = driver.generate(tools[0], program)
+        binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
     except Rejected as fault:
         if fault.reason == 'unsupported' and fault.position and item['patterns']:
             fault = Rejected('semantic_mismatch', fault.position)
-        if fault.reason not in (
+        policy_refusal = item['entry'] in feature.POLICY_RESULTS and fault.reason in (
+            'invalid_tree', 'unsupported', 'invalid', 'limit'
+        )
+        if not policy_refusal and fault.reason not in (
             'unsupported_syntax',
             'unsupported_api',
             'unsupported_control_flow',
@@ -436,20 +448,30 @@ def compare(item, prepared, folder, tools):
             'unreachable',
         ):
             raise
-        return dict(
-            conversion='refused',
-            reason=fault.reason,
-            position=fault.position,
-            java=java,
-            responses=responses,
-            variants={rt: [dict(status='not-run') for _ in java] for rt in batch.RUNTIMES},
-        )
-    binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
+        return dict(conversion='refused', reason=fault.reason, position=fault.position), None, None
     hashes = {}
     for name, value in dict(ir=raw, typed=typed, **binaries).items():
         hashes[name] = sha256(value).hexdigest()
         if name != 'typed':
             (folder / ('module.' + name)).write_bytes(value)
+    return dict(conversion='generated', hashes=hashes, analysis=report), program, binaries
+
+
+def not_run(n):
+    return {rt: [dict(status='not-run') for _ in range(n)] for rt in batch.RUNTIMES}
+
+
+def compare(item, prepared, folder, tools):
+    original, typed, *observed = prepared
+    compiled = compile_method(item, original, typed, folder, tools)
+    return replay_method(item, compiled, observed, tools)
+
+
+def replay_method(item, compiled, observed, tools):
+    result, program, binaries = compiled
+    java, responses, replay = observed
+    if result['conversion'] == 'refused':
+        return dict(result, java=java, responses=responses, variants=not_run(len(java)))
     results = {}
     for rt, artifact in binaries.items():
         outcomes = []
@@ -458,14 +480,47 @@ def compare(item, prepared, folder, tools):
             message[rt] = b64encode(artifact).decode()
             outcomes.append(observe(tools[1], message, item['entry'], case, reference))
         results[rt] = outcomes
-    return dict(
-        conversion='generated',
-        hashes=hashes,
-        analysis=report,
-        java=java,
-        responses=responses,
-        variants=results,
-    )
+    return dict(result, java=java, responses=responses, variants=results)
+
+
+def compare_policies(cache, study, entries, tools, temp):
+    compiled = []
+    for item, source, folder in entries:
+        original, typed = translation(item, source, folder)
+        if {p.name for p in folder.iterdir()} not in ({'rejected'}, {'method.typed'}):
+            raise Rejected('unexpected_reference')
+        compiled.append(compile_method(item, original, typed, folder, tools))
+    mask = ''.join('1' if result['conversion'] == 'generated' else '0' for result, _, _ in compiled)
+    if '1' in mask:
+        # The second lab gets the same pinned plan and only the indices with both binaries.
+        refs = temp.with_name(temp.name + '-references')
+        launch(cache, 'features', refs, study=study, policy_mask=mask)
+        coverage.private_input(cache, refs, tree=True)
+        expected = {'guard.json'} | {str(i) for i, flag in enumerate(mask) if flag == '1'}
+        guard = entries[0][2].parent / 'guard.json'
+        if (
+            {f.name for f in refs.iterdir()} != expected
+            or (refs / 'guard.json').read_bytes() != guard.read_bytes()
+        ):
+            raise Rejected('unexpected_reference')
+        for i, (item, _, folder) in enumerate(entries):
+            if mask[i] == '0':
+                continue
+            records = refs / str(i)
+            if {p.name for p in records.iterdir()} != {f'{j}.json' for j in range(len(item['cases']))}:
+                raise Rejected('unexpected_reference')
+            for p in records.iterdir():
+                with (folder / p.name).open('xb') as out:
+                    out.write(p.read_bytes())
+        refs.rename(temp / 'references')
+    outcomes = {}
+    for (item, _, folder), ready in zip(entries, compiled, strict=True):
+        if ready[0]['conversion'] == 'refused':
+            result = dict(ready[0], reference='not-run', java=[], responses=[], variants=not_run(len(item['cases'])))
+        else:
+            result = replay_method(item, ready, read_references(item, folder), tools)
+        outcomes[item['owner']] = result
+    return outcomes
 
 
 def finalize(study, outcomes):
@@ -485,9 +540,19 @@ def finalize(study, outcomes):
         if not generated and (record['conversion'] != 'refused' or not record.get('reason')):
             raise Rejected('invalid_conversion')
         equal = generated
-        if not n or len(record['java']) != n:
-            raise Rejected('missing_reference')
-        check_case_results(item, record['java'], record.get('responses'))
+        if 'reference' in record:
+            if (
+                generated or record['reference'] != 'not-run' or item['entry'] not in feature.POLICY_RESULTS
+                or n != len(feature.ACCOUNT_MODES) or record['java'] != [] or record.get('responses') != []
+                or tests != not_run(n) or record.keys() != {
+                    'conversion', 'reason', 'position', 'reference', 'java', 'responses', 'variants'
+                }
+            ):
+                raise Rejected('invalid_refusal')
+        else:
+            if not n or len(record['java']) != n:
+                raise Rejected('missing_reference')
+            check_case_results(item, record['java'], record.get('responses'))
         for rt, cases in tests.items():
             if len(cases) != n:
                 raise Rejected('missing_outcome')
@@ -528,11 +593,15 @@ def run(cache, inventory, ledger, edges, comparison, study, digest, destination,
     for i, item in enumerate(plan['entries']):
         item = dict(item, source=approved[item['owner']])
         folder = destination / str(i)
-        prepared = prepare(item, cache / 'full/trunk' / item['source']['file'], folder)
-        entries.append((item, prepared, folder))
+        source = cache / 'full/trunk' / item['source']['file']
+        entries.append((item, source, folder))
     with TemporaryDirectory(dir=cache) as directory:
         tools = driver.build(Path(directory))
-        outcomes = {item['owner']: compare(item, data, folder, tools) for item, data, folder in entries}
+        if level in POLICIES:
+            outcomes = compare_policies(cache, (study, digest), entries, tools, Path(directory))
+        else:
+            prepared = [(item, prepare(item, source, folder), folder) for item, source, folder in entries]
+            outcomes = {item['owner']: compare(item, data, folder, tools) for item, data, folder in prepared}
     summary = finalize(plan, outcomes)
     with (destination / 'results.json').open('x') as out:
         json.dump(dict(review=digest, results=outcomes, summary=summary), out, sort_keys=True)
