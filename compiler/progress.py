@@ -23,17 +23,24 @@ def repeat_baseline(cache, inventory, ledger, comparison, fresh):
 def combine(records, groups, entry_map):
     counts = {level: Counter() for level in {r['level'] for r in records.values()}}
     selected, outcomes = {}, {}
-    if set(groups) not in ({'L1', 'L2'}, {'L1', 'L2', cohort.IDENTIFIERS}):
+    base = {'L1', 'L2'}
+    with_identifiers = base | {cohort.IDENTIFIERS}
+    if groups.keys() == base:
+        latest = ('L2',)
+    elif groups.keys() == with_identifiers:
+        latest = (cohort.IDENTIFIERS,)
+    elif groups.keys() == with_identifiers.union(cohort.EXTENDED_IDENTIFIERS):
+        latest = cohort.EXTENDED_IDENTIFIERS
+    else:
         raise Rejected('incomplete_comparison')
-    latest = cohort.IDENTIFIERS if cohort.IDENTIFIERS in groups else 'L2'
-    added = groups[latest][1]['results']
+    added = {owner for key in latest for owner in groups[key][1]['results']}
     if set(entry_map) != {owner for owner, r in records.items() if r['level'] == 'L1'}:
         raise Rejected('incomplete_entries')
     for key, (plan, report) in groups.items():
-        level = 'L2' if key == cohort.IDENTIFIERS else key
+        level = key.removesuffix('-identifiers')
         results = report['results']
         summary = cohort.finalize(plan, results)
-        if summary != report['summary'] or summary['verified'] != summary['classes']:
+        if not results or summary != report['summary'] or summary['verified'] != summary['classes']:
             raise Rejected('incomplete_comparison')
         for item in plan['entries']:
             owner = item['owner']
@@ -44,7 +51,7 @@ def combine(records, groups, entry_map):
                 or row['scope']
                 or owner in selected
                 or row['rights']['decision'] != 'needs-method-review'
-                or (key == cohort.IDENTIFIERS and (row['kind'] != 'HostPlugin' or item['entry'] != 'getFID'))
+                or (key != level and (row['kind'] != 'HostPlugin' or item['entry'] != 'getFID'))
                 or item['sha256'] != row['source']['sha256']
             ):
                 raise Rejected('invalid_assignment')
@@ -139,7 +146,15 @@ def combine(records, groups, entry_map):
     return summary, details, dashboard.render(records, list(selected.values()), outcomes)
 
 
-def run(cache, inventory, ledger, edges, comparison, review, l1, l2, destination, identifiers=None):
+def run(
+    cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
+    identifiers=None, extended_identifiers=None,
+):
+    plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
+    if extended_identifiers is not None:
+        if not plans or len(extended_identifiers) != len(cohort.EXTENDED_IDENTIFIERS):
+            raise Rejected('incomplete_comparison')
+        plans.update(zip(cohort.EXTENDED_IDENTIFIERS, extended_identifiers, strict=True))
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -152,10 +167,12 @@ def run(cache, inventory, ledger, edges, comparison, review, l1, l2, destination
     if len(records) != 1782 or (levels['L2']['HostPlugin'], levels['L2']['DecrypterPlugin']) != (625, 305):
         raise Rejected('inventory_mismatch')
     previous, current = cohort.reviewed(cache, l1, 'L1'), cohort.reviewed(cache, l2, 'L2')
-    if identifiers is not None:
-        extra = destination.with_name(destination.name + '-identifiers')
+    pending = []
+    for key, path in plans.items():
+        suffix = 'identifiers' if key == cohort.IDENTIFIERS else key.lower()
+        extra = destination.with_name(destination.name + '-' + suffix)
         survey.private_output(cache, extra)
-        additional = cohort.reviewed(cache, identifiers, cohort.IDENTIFIERS)
+        pending.append((key, path, extra, cohort.reviewed(cache, path, key)))
     fresh = destination.with_name(destination.name + '-baseline')
     repeat_baseline(cache, inventory, ledger, comparison, fresh)
     inputs = cache, inventory, ledger, edges, fresh
@@ -165,9 +182,10 @@ def run(cache, inventory, ledger, edges, comparison, review, l1, l2, destination
         ('L1', previous, low.with_name(low.name + '-regression'), mapped['summary']['regression']),
         ('L2', current, high, latest),
     ]
-    if identifiers is not None:
-        outcome = cohort.run(*inputs, identifiers, additional[0], extra, 'L2', prior_l2=l2)
-        runs.append((cohort.IDENTIFIERS, additional, extra, outcome))
+    for key, path, extra, additional in pending:
+        level = key.removesuffix('-identifiers')
+        outcome = cohort.run(*inputs, path, additional[0], extra, level, prior_l2=l2 if level == 'L2' else None)
+        runs.append((key, additional, extra, outcome))
     groups = {}
     reviews = {'entries': mapped['review']}
     for key, (digest, plan), path, expected in runs:
@@ -185,7 +203,7 @@ def run(cache, inventory, ledger, edges, comparison, review, l1, l2, destination
     ):
         raise Rejected('changed_receipt')
     summary, details, page = combine(records, groups, mapped['entries'])
-    if summary['levels']['L2']['verified'] <= summary['levels']['L2']['before']:
+    if summary['total']['verified'] <= summary['total']['before']:
         raise Rejected('no_new_features')
     destination.mkdir(mode=0o700)
     with (destination / 'index.json').open('x', encoding='utf-8') as out:
@@ -210,6 +228,8 @@ if __name__ == '__main__':
     for name in ('cache', 'inventory', 'ledger', 'edges', 'comparison', 'review', 'l1', 'l2', 'destination'):
         parser.add_argument(name, type=Path)
     parser.add_argument('--identifiers', type=Path, help='also compare the reviewed L2 getFID study')
+    parser.add_argument('--extended-identifiers', nargs=2, type=Path, metavar=('L3', 'L4'),
+                        help='add the reviewed L3 and L4 getFID studies after --identifiers')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:
