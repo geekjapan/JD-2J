@@ -39,7 +39,9 @@ func testServer(t *testing.T, origin string) *Server {
 
 func boundServer(t *testing.T, origin, fixture string) *Server {
 	var s *Server
-	db, err := download.Open(privateDir(t), download.Options{FixtureOrigin: fixture, Authority: func(principal, id string) (api.Grant, bool) { return s.grant(principal, id) }})
+	db, err := download.Open(privateDir(t), download.Options{FixtureOrigin: fixture, Authority: func(principal string, x download.Intent, current download.Lookup) (api.Grant, error) {
+		return s.authorize(principal, x, current)
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

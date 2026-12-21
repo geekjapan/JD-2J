@@ -27,12 +27,13 @@ import (
 
 	"github.com/geekjapan/JD-2J/frontend/web"
 	"github.com/geekjapan/JD-2J/internal/download"
+	"github.com/geekjapan/JD-2J/internal/network"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 func TestListenerPolicy(t *testing.T) {
 	for _, args := range [][]string{{"-listen", "192.0.2.1:8443"}, {"-listen", "0.0.0.0:1234"}, {"-tls-cert", "absent"}, {"-tls-key", "absent"}, {"-tls-key", "missing", "-tls-cert", "missing"}} {
-		if err := Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, ""); err != errConfig {
+		if err := Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, network.Policy{}); err != errConfig {
 			t.Fatal("unexpected listener policy", err)
 		}
 	}
@@ -41,6 +42,7 @@ func TestListenerPolicy(t *testing.T) {
 func TestDaemonFixturePolicy(t *testing.T) {
 	const only = "http://127.0.0.1:16101"
 	for _, args := range [][]string{
+		{"-crawler", "not-a-pin"},
 		{"-fixture-origin", ""},
 		{"-fixture-origin", "https://127.0.0.1:8443"},
 		{"-fixture-origin", "http://localhost:9000"},
@@ -51,7 +53,7 @@ func TestDaemonFixturePolicy(t *testing.T) {
 		{"-fixture-origin", only, "-listen", "127.0.0.1:40000"},
 		{"-fixture-origin", only, "-tls-cert", "x", "-tls-key", "y"},
 	} {
-		if err := Run(t.Context(), append([]string{"-dir", privateDir(t)}, args...), strings.NewReader("stop\n"), io.Discard, nil, ""); err != errConfig {
+		if err := Run(t.Context(), append([]string{"-dir", privateDir(t)}, args...), strings.NewReader("stop\n"), io.Discard, nil, network.Policy{}); err != errConfig {
 			t.Fatal("unexpected fixture policy", err)
 		}
 	}
@@ -79,7 +81,7 @@ func TestFixtureCannotRunExistingQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := []string{"-dir", dir, "-fixture-origin", "http://127.0.0.1:16101"}
-	if Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, "") == nil {
+	if Run(t.Context(), args, strings.NewReader("stop\n"), io.Discard, nil, network.Policy{}) == nil {
 		t.Fatal("test daemon started in an existing queue")
 	}
 	after, err := os.ReadFile(queue)
@@ -96,7 +98,9 @@ func TestDaemonHandover(t *testing.T) {
 	defer fixture.Close()
 	var owner *Server
 	db, err := download.Open(dir, download.Options{
-		FixtureOrigin: fixture.URL, Authority: func(principal, id string) (api.Grant, bool) { return owner.grant(principal, id) },
+		FixtureOrigin: fixture.URL, Authority: func(principal string, x download.Intent, current download.Lookup) (api.Grant, error) {
+			return owner.authorize(principal, x, current)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +138,7 @@ func TestDaemonHandover(t *testing.T) {
 	defer output.Close()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(first, args, strings.NewReader(""), console, assets, fixture.URL)
+		done <- Run(first, args, strings.NewReader(""), console, assets, network.Policy{FixtureOrigin: fixture.URL})
 		console.Close()
 	}()
 	line, err := bufio.NewReader(output).ReadString('\n')
@@ -166,7 +170,7 @@ func TestDaemonHandover(t *testing.T) {
 	if err := db.SaveConsoleSettings([]byte("{")); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(ctx, args, strings.NewReader("stop\n"), io.Discard, nil, fixture.URL); !errors.Is(err, download.ErrBusy) {
+	if err := Run(ctx, args, strings.NewReader("stop\n"), io.Discard, nil, network.Policy{FixtureOrigin: fixture.URL}); !errors.Is(err, download.ErrBusy) {
 		t.Fatal("competing daemon entered before shutdown", err)
 	}
 	call(t, owner, admin.Token, "plugins", `{"id":"example-hoster","enabled":false}`, 200)
@@ -179,7 +183,9 @@ func TestDaemonHandover(t *testing.T) {
 	}
 	next, halt := context.WithCancel(ctx)
 	defer halt()
-	go func() { done <- Run(next, args, strings.NewReader(""), io.Discard, nil, fixture.URL) }()
+	go func() {
+		done <- Run(next, args, strings.NewReader(""), io.Discard, nil, network.Policy{FixtureOrigin: fixture.URL})
+	}()
 	for {
 		current, err := db.Get(job.ID)
 		if err != nil || ctx.Err() != nil || sent.Load() != 0 {
@@ -247,7 +253,7 @@ func TestDaemonReportsWorkerFailure(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	err = Run(ctx, []string{"-dir", dir}, strings.NewReader(""), io.Discard, nil, origin.URL)
+	err = Run(ctx, []string{"-dir", dir}, strings.NewReader(""), io.Discard, nil, network.Policy{FixtureOrigin: origin.URL})
 	if !errors.Is(err, download.ErrDisk) {
 		t.Fatal("daemon lost worker failure", err)
 	}
@@ -281,7 +287,7 @@ func TestDaemonReportsSettingsFailure(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, []string{"-dir", dir}, input, console, nil, "")
+		done <- Run(ctx, []string{"-dir", dir}, input, console, nil, network.Policy{})
 		console.Close()
 		input.Close()
 	}()
@@ -367,7 +373,7 @@ func TestSecureDaemon(t *testing.T) {
 	defer output.Close()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, args, input, console, web.Handler(), "")
+		done <- Run(ctx, args, input, console, web.Handler(), network.Policy{})
 		console.Close()
 		input.Close()
 	}()

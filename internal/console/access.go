@@ -15,6 +15,7 @@ import (
 
 	"github.com/geekjapan/JD-2J/internal/download"
 	"github.com/geekjapan/JD-2J/internal/network"
+	"github.com/geekjapan/JD-2J/internal/update"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
@@ -63,6 +64,7 @@ type Server struct {
 	mu            sync.Mutex
 	config
 	live     atomic.Pointer[catalog]
+	crawlers map[string]update.Policy
 	sessions map[digest]session
 	log      []Entry
 	guest    rateWindow

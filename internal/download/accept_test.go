@@ -23,9 +23,12 @@ func intent(origin string) Intent {
 }
 
 func authority(m api.Manifest, revoked *atomic.Bool) Authority {
-	return func(principal, plugin string) (api.Grant, bool) {
+	return func(principal string, intent Intent, _ Lookup) (api.Grant, error) {
 		g := api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
-		return g, principal == "alice" && plugin == m.ID && !revoked.Load()
+		if principal != "alice" || intent.Manifest.ID != m.ID || revoked.Load() {
+			return api.Grant{}, api.Denied
+		}
+		return g, nil
 	}
 }
 

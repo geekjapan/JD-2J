@@ -252,6 +252,9 @@
         const origin=snapshot.origins[id];
         if (enabled && origin!=="https://files.example") fields.plugin.add(new Option(id+" · "+origin,id));
       }
+      for (const [id,origin] of Object.entries(snapshot?.crawlers || {})) {
+        fields.plugin.add(new Option("署名付き · "+id+" · "+origin,id));
+      }
       siteOptions();
       fields.url.focus();
     } else byId("composer").reset();
@@ -349,6 +352,7 @@
       ["SHA-256",p.sha256 || "指定なし"],["分割数",p.parts],["優先度",p.priority],
       ["承認期限",new Date(p.expires_ms).toLocaleTimeString("ja-JP")]
     ];
+    if (p.sequence) rows.splice(3,0,["配布連番",p.sequence],["転送条件","GET・1接続・再開時は先頭から"]);
     byId("plan-details").replaceChildren(...rows.flatMap(([key,value]) => [elem("dt",key),elem("dd",value)]));
     byId("proposal").showModal();
     byId("discard").focus();

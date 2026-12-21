@@ -46,7 +46,7 @@ func fixture(t *testing.T) (Policy, []byte) {
 	}
 	now := time.Now().Unix()
 	url := origin + "/item/a"
-	d := draft{Plugin: m.ID, Runtime: "dsl", Sequence: 1, Issued: now - 10, Expires: now + 60, Rollout: 100, Revision: 1,
+	d := Draft{Plugin: m.ID, Runtime: "dsl", Sequence: 1, Issued: now - 10, Expires: now + 60, Rollout: 100, Revision: 1,
 		Tree: api.Sum(nil), Head: strings.Repeat("1", 40), Pull: 1, Review: api.Sum(data), Digest: api.Sum(data),
 		License: "local test only", Input: url, Expected: url, Payload: data}
 	raw, err := json.Marshal(d)
@@ -178,7 +178,7 @@ func TestRegistryFetch(t *testing.T) {
 }
 
 func TestCurrent(t *testing.T) {
-	d := draft{Issued: 10, Expires: 20}
+	d := Draft{Issued: 10, Expires: 20}
 	if d.current(9) || !d.current(10) || !d.current(19) || d.current(20) {
 		t.Fatal("validity interval")
 	}

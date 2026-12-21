@@ -67,29 +67,30 @@ func (s *Server) prepare(c config) (*catalog, error) {
 	return result, nil
 }
 
-func (c config) display(role string) map[string]any {
+func (c *Server) display(role string) map[string]any {
 	refs := map[string]string{}
 	if role == "operator" || role == "admin" {
 		for key, v := range c.Sites {
 			refs[key] = v.Plugin
 		}
 	}
-	return map[string]any{"settings": c.Settings, "plugins": c.Plugins, "origins": c.Origins, "sites": refs}
+	result := map[string]any{"settings": c.Settings, "plugins": c.Plugins, "origins": c.Origins, "sites": refs}
+	if len(c.crawlers) > 0 {
+		origins := make(map[string]string)
+		for id, policy := range c.crawlers {
+			origins[id] = policy.Origin
+		}
+		result["crawlers"] = origins
+	}
+	return result
 }
 
 // Workers may be checking an accepted plan while an administrator revokes it.
 func (s *Server) grant(principal, id string) (api.Grant, bool) {
 	c := s.live.Load()
 	subject, ref, withSite := strings.Cut(principal, ".")
-	allowed := subject == "admin" || subject == "operator"
-	for _, user := range c.Accounts {
-		if subject == user.ID && user.Role == "operator" {
-			allowed = true
-			break
-		}
-	}
 	p := c.loaded[id]
-	if p == nil || !allowed {
+	if p == nil || !c.operator(subject) {
 		return api.Grant{}, false
 	}
 	if withSite {
@@ -104,8 +105,23 @@ func (s *Server) grant(principal, id string) (api.Grant, bool) {
 			return api.Grant{}, false
 		}
 	}
-	m := p.Manifest()
-	return api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}, true
+	return grantFor(p.Manifest()), true
+}
+
+func (c *catalog) operator(subject string) bool {
+	if subject == "admin" || subject == "operator" {
+		return true
+	}
+	for _, user := range c.Accounts {
+		if subject == user.ID && user.Role == "operator" {
+			return true
+		}
+	}
+	return false
+}
+
+func grantFor(m api.Manifest) api.Grant {
+	return api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
 }
 
 func (s *Server) changePlugin(raw []byte) int {
@@ -161,16 +177,20 @@ func (s *Server) changeSite(raw []byte) int {
 }
 
 func (s *Server) resolve(ctx context.Context, actor, id, account, url string) (string, api.Manifest, api.Result, error) {
+	principal := actor
+	if user, ok := s.Accounts[actor]; ok {
+		principal = user.ID
+	}
+	if policy, ok := s.crawlers[id]; ok && account == "" {
+		m, plan, err := s.resolveInstalled(ctx, policy, url)
+		return principal, m, api.Result{Plan: plan}, err
+	}
 	p := s.live.Load().loaded[id]
 	if p == nil {
 		return "", api.Manifest{}, api.Result{}, api.Denied
 	}
 	m := p.Manifest()
 	req := api.Request{API: api.Version, Method: m.Methods[0], URL: url}
-	principal := actor
-	if user, ok := s.Accounts[actor]; ok {
-		principal = user.ID
-	}
 	if account != "" {
 		site, ok := s.Sites[account]
 		if !ok || site.Plugin != id {
@@ -192,6 +212,9 @@ type proposal struct {
 	Size     *int64 `json:"size,omitempty"`
 	Plugin   string `json:"plugin,omitempty"`
 	Site     string `json:"site,omitempty"`
+	Sequence string `json:"sequence,omitempty"`
+	Method   string `json:"method,omitempty"`
+	Resume   *bool  `json:"resume,omitempty"`
 	Parts    int    `json:"parts"`
 	Priority int    `json:"priority"`
 	Expires  int64  `json:"expires_ms"`
@@ -247,10 +270,22 @@ func (s *Server) propose(r *http.Request, key digest, actor string, raw []byte) 
 			input.Parts = s.Settings.Parts
 		}
 	} else {
-		if input.Parts > 1 || s.Origins[input.Plugin] == sampleOrigin || s.Origins[input.Plugin] != p.Origin {
+		policy, installed := s.crawlers[input.Plugin]
+		origin := s.Origins[input.Plugin]
+		if installed {
+			if !preview || input.Site != "" {
+				return 403, nil
+			}
+			origin = policy.Origin
+		}
+		if input.Parts > 1 || !installed && origin == sampleOrigin || origin != p.Origin {
 			return 403, nil
 		}
 		principal, m, out, err := s.resolve(r.Context(), actor, input.Plugin, input.Site, input.URL)
+		s.reportStorage(err)
+		if errors.Is(err, download.ErrDisk) {
+			return 503, nil
+		}
 		if err != nil || out.Plan == nil {
 			return 403, nil
 		}
@@ -273,6 +308,10 @@ func (s *Server) propose(r *http.Request, key digest, actor string, raw []byte) 
 			plan.Size = input.Size
 		}
 		g, ok := s.grant(principal, input.Plugin)
+		if installed {
+			p.Sequence, p.Method, p.Resume = m.Source.Revision, plan.Method, &plan.Resume
+			g, ok = grantFor(m), s.live.Load().operator(principal)
+		}
 		if !ok || g.Plan(m, plan, time.Now()) != nil {
 			return 403, nil
 		}

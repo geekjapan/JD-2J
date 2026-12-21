@@ -360,6 +360,15 @@ components:
       allOf:
         - {$ref: '#/components/schemas/PlanInput'}
         - required: [name]
+          properties:
+            plugin: {enum: ['', example-hoster, example-crawler]}
+    CrawlerSlot:
+      type: string
+      pattern: '^[a-z][a-z0-9-]{0,62}\.(dsl|wasm)$'
+    Crawlers:
+      type: object
+      propertyNames: {$ref: '#/components/schemas/CrawlerSlot'}
+      additionalProperties: {type: string, format: uri, pattern: '^https://'}
     PlanInput:
       type: object
       additionalProperties: false
@@ -374,7 +383,11 @@ components:
         priority: {$ref: '#/components/schemas/Priority'}
         sha256: {type: string, pattern: '^([a-fA-F0-9]{64})?$'}
         size: {type: integer, format: int64, minimum: 0}
-        plugin: {enum: ['', example-hoster, example-crawler], description: 直接転送は空文字列。プラグイン指定時は parts を省略するか 1 にする}
+        plugin:
+          description: 直接転送は空文字列。プラグイン指定時は parts を省略するか 1 にする。署名付きの場合は plan と confirm が必須。
+          anyOf:
+            - enum: ['', example-hoster, example-crawler]
+            - {$ref: '#/components/schemas/CrawlerSlot'}
         site: {type: string, pattern: '^([a-z][a-z0-9_-]{0,23})?$', description: 許可された Hoster の登録名。空文字列なら参照を渡さない}
     Proposal:
       type: object
@@ -386,7 +399,13 @@ components:
         name: {$ref: '#/components/schemas/Name'}
         sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
         size: {type: integer, format: int64, minimum: 0}
-        plugin: {enum: [example-hoster, example-crawler]}
+        plugin:
+          anyOf:
+            - {$ref: '#/components/schemas/PluginId'}
+            - {$ref: '#/components/schemas/CrawlerSlot'}
+        method: {const: GET}
+        resume: {const: false}
+        sequence: {type: string, pattern: '^[1-9][0-9]{0,18}$', description: 署名付き配布連番。GET 1接続で再開時は先頭から取得する}
         site: {type: string, pattern: '^[a-z][a-z0-9_-]{0,23}$'}
         priority: {$ref: '#/components/schemas/Priority'}
         parts: {$ref: '#/components/schemas/Parts'}
@@ -439,6 +458,7 @@ components:
         settings: {$ref: '#/components/schemas/Settings'}
         plugins: {$ref: '#/components/schemas/Grants'}
         origins: {$ref: '#/components/schemas/Origins'}
+        crawlers: {$ref: '#/components/schemas/Crawlers'}
         sites: {$ref: '#/components/schemas/References'}
     Snapshot:
       type: object
@@ -449,6 +469,7 @@ components:
         settings: {$ref: '#/components/schemas/Settings'}
         plugins: {$ref: '#/components/schemas/Grants'}
         origins: {$ref: '#/components/schemas/Origins'}
+        crawlers: {$ref: '#/components/schemas/Crawlers'}
         sites: {$ref: '#/components/schemas/References'}
     Origins:
       type: object
