@@ -4,7 +4,8 @@
     "sha256": "e9efc2e57b8898d98b5b6bbbc380e3cba75c7b8a2e706d4af19a78487f4b476e",
     "retained": "ccc8b35616abc96ab2cd60e3c3e2cd893308573152e1e973bbcc54e358c27f28",
     "native": [
-      "6896729e08f97a3e13e5778058e61c01638ef1783655028bf264c13d93414a4f"
+      "6896729e08f97a3e13e5778058e61c01638ef1783655028bf264c13d93414a4f",
+      "15023a61ab5668cdb89e95c2ead804a3eb8bd049e62c3d6510cb925e644ac6f7"
     ],
     "runtime_notices": [
       "LLVM compiler-rt"
@@ -15,7 +16,8 @@
     "sha256": "84599340fc0060ec4bc1f1ed6042ec89a0f269973832f5c5b4075f43421c7d68",
     "retained": "8e745388a068fe73ee3cc20b3e59387d7067aecc188b54fbd41ebeeafdb89378",
     "native": [
-      "cb43e1118134a3c7c2b1c839de6c6f11ed074eadad3d5b9a8c71a3a8082d1477"
+      "cb43e1118134a3c7c2b1c839de6c6f11ed074eadad3d5b9a8c71a3a8082d1477",
+      "b0f68be8eebf511b94d22348eb8fb33f8ffb1cc4adff962cd4ee30b78207a0b3"
     ],
     "runtime_notices": [
       "GCC runtime library exception",

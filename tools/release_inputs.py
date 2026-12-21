@@ -113,7 +113,7 @@ def toolchain(target, env):
 def headers(trace, cwd):
     # Go may make the same include absolute or relative depending on the checkout depth.
     names = set()
-    for value in set(re.findall(r'^\.+ (.+)$', trace, re.MULTILINE)):
+    for value in set(re.findall(r'^\.+ ([^\r\n]+)\r?$', trace, re.MULTILINE)):
         path = Path(value)
         if not path.is_absolute():
             path = cwd / path

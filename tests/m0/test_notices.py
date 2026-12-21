@@ -91,6 +91,7 @@ class Notices(unittest.TestCase):
             report = dist.release_inputs.link_inputs(trace, root)
             relative = trace.replace('. ' + str(lib), '. ' + lib.name)
             self.assertEqual(report, dist.release_inputs.link_inputs(relative, root))
+            self.assertEqual(report, dist.release_inputs.link_inputs(trace.replace('\n', '\r\n'), root))
             self.assertEqual(report['objects'], {lib.name: sha256(b'runtime').hexdigest()})
             lib.write_bytes(b'updated')
             self.assertNotEqual(report['headers'], dist.release_inputs.link_inputs(trace, root)['headers'])

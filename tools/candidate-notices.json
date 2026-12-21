@@ -24,8 +24,8 @@
     ]
   },
   "GNU C Library (system dependency)": {
-    "url": "https://raw.githubusercontent.com/bminor/glibc/glibc-2.39/COPYING.LIB",
-    "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "url": "https://raw.githubusercontent.com/bminor/glibc/a0ce8b0779e290596e99ca6d96c301684a2d7cfe/COPYING.LESSERv2",
+    "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95",
     "targets": [
       "linux"
     ]
