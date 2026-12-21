@@ -290,6 +290,120 @@ public class Availability {
         for runtime in ('dsl', 'wasm'):
             self.assertEqual([trial['status'] for trial in report['variants'][runtime]], ['equal'] * 5)
 
+    def test_resume_policy(self):
+        files = self.java_files({
+            'jd/plugins/DownloadLink.java': 'package jd.plugins; public final class DownloadLink {}',
+            'jd/plugins/Account.java': """
+package jd.plugins;
+public class Account {
+    public enum AccountType { FREE, LIFETIME, PREMIUM, OTHER }
+    private final AccountType category;
+    public Account(AccountType category) { this.category = category; }
+    public AccountType getType() { return category; }
+}
+""",
+        })
+        source = self.root / 'fixture/Policy.java'
+        origin = 'https://fixture.invalid'
+
+        def compile_policy(body, modifiers=''):
+            source.write_bytes(("""
+package fixture;
+import jd.plugins.*;
+import jd.plugins.Account.AccountType;
+class Policy {
+    %s boolean isResumeable(DownloadLink file, Account profile) { %s }
+    public static void main(String[] args) {
+        Account value = args[0].equals("GUEST") ? null : new Account(AccountType.valueOf(args[0]));
+        System.out.print(new Policy().isResumeable(new DownloadLink(), value));
+    }
+}
+""" % (modifiers, body)).encode())
+            subprocess.run(['javac', '-proc:none', '-d', self.root, *files, source], check=True, timeout=30)
+            result = subprocess.run(
+                [*self.java, 'Translate', source, self.root, 'r1', 'fixture.Policy', 'isResumeable'],
+                capture_output=True, timeout=30,
+            )
+            if result.returncode:
+                raise diagnose(result.stderr)
+            meta = dict(self.source, file='fixture/Policy.java', sha256=sha256(source.read_bytes()).hexdigest())
+
+            def convert(tree):
+                return feature.translate(
+                    tree, source.read_bytes(), meta, [origin], 'demo', 'isResumeable', 'hoster'
+                )[0]
+
+            for ref in ('jd.plugins.Account.unknown()boolean', None):
+                tree = json.loads(result.stdout)
+                deps = tree[4][0][-1]
+                if ref:
+                    deps.append(ref)
+                    deps.sort()
+                else:
+                    deps.clear()
+                with self.assertRaisesRegex(Rejected, 'unresolved_dependency'):
+                    convert(json.dumps(tree).encode())
+            return convert(result.stdout)
+
+        guard = 'profile != null && profile.getType() == AccountType.LIFETIME'
+        local = 'AccountType tag = profile != null ? profile.getType() : null; '
+        for body, hits in (
+            ('if (' + guard + ') return true; else return false;', {'LIFETIME'}),
+            ('if (' + guard + ') return true; else if (' + guard.replace('LIFETIME', 'FREE') +
+             ') return true; else return false;', {'FREE', 'LIFETIME'}),
+            (local + 'if (AccountType.FREE.equals(tag) || AccountType.PREMIUM.equals(tag)) '
+             'return false; else return true;', {'GUEST', 'LIFETIME'}),
+        ):
+            program = compile_policy(body)
+            self.assertEqual(program['manifest']['permissions']['features'], ['metadata'])
+            self.assertEqual(program['manifest']['limits']['requests'], 0)
+            raw, dsl, _ = generate(self.compiler, program)
+            modules = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
+            for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME'):
+                value = subprocess.check_output([*self.java, 'fixture.Policy', mode], timeout=15).decode()
+                self.assertEqual(value, str(mode in hits).lower())
+                case = dict(url=origin + '/resume', args=[mode], page=None)
+                expected = dict(requests=[], scalar=dict(kind='bool', value=value))
+                for rt, artifact in modules:
+                    packet = cohort.packet(program, case, [])
+                    packet[rt] = b64encode(artifact).decode()
+                    result = cohort.observe(self.observer, packet, 'isResumeable', case, expected)
+                    self.assertEqual(result['status'], 'equal', (mode, rt, result))
+            for wrong in ('', 'OTHER', 'PREMIUM\n', 'free', None):
+                for rt, artifact in modules:
+                    packet = cohort.packet(program, case, [])
+                    packet['input']['text'] = {} if wrong is None else {'arg0': wrong}
+                    packet[rt] = b64encode(artifact).decode()
+                    with self.subTest(mode=wrong, runtime=rt), self.assertRaisesRegex(Rejected, 'runtime_unsupported'):
+                        invoke(self.observer, packet, '-feature')
+
+            for rt, artifact in modules:
+                packet = cohort.packet(program, dict(case, url=origin + '/elsewhere'), [])
+                packet[rt] = b64encode(artifact).decode()
+                with self.assertRaisesRegex(Rejected, 'runtime_denied'):
+                    invoke(self.observer, packet, '-feature')
+
+        legacy = subprocess.run(
+            ['java', '-Djd2j.typed=true', '-cp', self.root, 'Translate', source, self.root,
+             'r1', 'fixture.Policy', 'isResumeable'],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual((legacy.returncode, legacy.stdout), (2, b''))
+        self.assertIn(b'JD2J_REJECT unsupported', legacy.stderr)
+        with self.assertRaises(Rejected):
+            compile_policy(body, 'static')
+        for bad in (
+            'if (' + guard + ') return true; return false;',
+            'if (' + guard + ') return file != null; else return false;',
+            'if (profile.getType() == AccountType.FREE) return true; else return false;',
+            'if (' + guard.replace('LIFETIME', 'OTHER') + ') return true; else return false;',
+            'System.out.print("unexpected"); if (' + guard + ') return false; else return true;',
+            local + 'if (tag.equals(AccountType.FREE)) return true; else return false;',
+            'if (' + guard.replace('!=', '==') + ') return true; else return false;',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(Rejected):
+                compile_policy(bad)
+
     def identifier_fixture(self):
         files = self.regex_fixture({
             'jd/plugins/DownloadLink.java': """

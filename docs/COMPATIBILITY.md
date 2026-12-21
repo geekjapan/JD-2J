@@ -169,3 +169,15 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 対象は L2・L3・L4 の自クラス宣言に限定する。式とフラグを組で照合し、末尾指定を保持する。Java の `$` は最終改行の直前にも一致し得るため、この指定を含む変換物には入力全体を ASCII の `!` から `~` までに制限する条件を付ける。文字列中の `\$` は従来どおり文字として扱う。本文や任意の文字列には適用しない。
 
 末尾指定を含む式では、先頭以外の開始アンカーと括弧の外の選択を拒否する。各メソッドに、一致する2入力、どちらかの末尾に文字を加えた不一致、別の不一致を順に与える。初回の比較と再集計の両方で Java の戻り値が順に文字列、文字列、`null`、`null` となることを要求する。URL は文字列としてのみ使い、要求が0件であることも照合する。
+
+### 利用区分による再開可否を含める場合
+
+`--resume-policy` に、L2・L4 の Hoster が自クラスで宣言する `isResumeable` の個別審査計画を指定する。先行計画をすべて再実行し、`progress-06-resume-policy` を含む14ディレクトリを新規に作る。`before` は URL の末尾指定の比較までの累計。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-06" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS" \
+  --crawler-status "$CRAWLER_STATUS_STUDY" --end-anchors "$END_ANCHOR_STUDY" --resume-policy "$RESUME_POLICY_STUDY"
+```
+
+アカウントなし（`GUEST`）と合成した `FREE`、`PREMIUM`、`LIFETIME` の順で4条件を固定する。Java の戻り値に真と偽の両方があり、通信要求と応答がともに空であることを確認する。再集計でも個別の Java 記録を照合し、両方式で4件すべてが一致したメソッドを数える。[変換範囲](COMPILER.md#利用区分による再開可否)は試験用の判定に限る。実サイトでの認証状態、転送、再開の成否は測定しない。

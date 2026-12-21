@@ -157,6 +157,100 @@ public final class Translate {
         };
     }
 
+    // The offline observer supplies only a category. Never lower an Account object or a link read.
+    private final class ResumePolicy {
+        private static final String CATEGORY = "jd.plugins.Account.AccountType";
+        private final Element account;
+        private Element local;
+
+        ResumePolicy(MethodTree method) {
+            var entry = (ExecutableElement) element(method);
+            if (!types.erasure(entry.asType()).toString().equals("(jd.plugins.DownloadLink,jd.plugins.Account)boolean")
+                    || entry.getModifiers().contains(Modifier.STATIC))
+                throw reject(method, "unsupported method modifiers");
+            account = entry.getParameters().getLast();
+        }
+
+        private Element element(Tree tree) {
+            return trees.getElement(TreePath.getPath(unit, tree));
+        }
+
+        private boolean present(ExpressionTree test) {
+            return test instanceof BinaryTree b && b.getKind() == Tree.Kind.NOT_EQUAL_TO
+                    && b.getLeftOperand() instanceof IdentifierTree && account.equals(element(b.getLeftOperand()))
+                    && b.getRightOperand().getKind() == Tree.Kind.NULL_LITERAL;
+        }
+
+        private void getter(ExpressionTree tree) {
+            if (!(tree instanceof MethodInvocationTree call)
+                    || !(call.getMethodSelect() instanceof MemberSelectTree select)
+                    || !(select.getExpression() instanceof IdentifierTree id) || !account.equals(element(id))
+                    || !signature(TreePath.getPath(unit, call)).equals("jd.plugins.Account.getType()" + CATEGORY))
+                throw reject(tree, "unsupported API");
+            dependencies.add("jd.plugins.Account.getType()" + CATEGORY);
+        }
+
+        private Object condition(ExpressionTree tree) {
+            if (tree instanceof ParenthesizedTree p) return condition(p.getExpression());
+            if (tree instanceof BinaryTree or && or.getKind() == Tree.Kind.CONDITIONAL_OR)
+                return List.of("CONDITIONAL_OR", position(tree), "boolean",
+                        condition(or.getLeftOperand()), condition(or.getRightOperand()));
+            ExpressionTree constant;
+            if (local == null && tree instanceof BinaryTree and && and.getKind() == Tree.Kind.CONDITIONAL_AND
+                    && present(and.getLeftOperand()) && and.getRightOperand() instanceof BinaryTree eq
+                    && eq.getKind() == Tree.Kind.EQUAL_TO) {
+                getter(eq.getLeftOperand());
+                constant = eq.getRightOperand();
+            } else if (local != null && tree instanceof MethodInvocationTree call
+                    && call.getMethodSelect() instanceof MemberSelectTree select
+                    && call.getArguments().size() == 1 && call.getArguments().getFirst() instanceof IdentifierTree id
+                    && local.equals(element(id))
+                    && signature(TreePath.getPath(unit, call)).equals("java.lang.Enum.equals(java.lang.Object)boolean")) {
+                dependencies.add("java.lang.Enum.equals(java.lang.Object)boolean");
+                constant = select.getExpression();
+            } else {
+                throw reject(tree, "unsupported syntax");
+            }
+            var value = element(constant);
+            if (!(constant instanceof MemberSelectTree field) || value == null
+                    || value.getKind() != ElementKind.ENUM_CONSTANT
+                    || !value.getEnclosingElement().toString().equals(CATEGORY)
+                    || !value.getEnclosingElement().equals(element(field.getExpression()))
+                    || !Set.of("FREE", "PREMIUM", "LIFETIME").contains(value.getSimpleName().toString()))
+                throw reject(constant, "unsupported constant");
+            dependencies.add(CATEGORY + "." + value.getSimpleName());
+            return List.of("ACCOUNT_IS", position(tree), "boolean", value.getSimpleName().toString(), local != null);
+        }
+
+        private Object branch(StatementTree statement) {
+            if (statement instanceof BlockTree block && block.getStatements().size() == 1)
+                return branch(block.getStatements().getFirst());
+            if (statement instanceof IfTree test && test.getElseStatement() != null)
+                return List.of("IF", position(test), "", condition(test.getCondition()),
+                        branch(test.getThenStatement()), branch(test.getElseStatement()));
+            if (statement instanceof ReturnTree ret && ret.getExpression() instanceof LiteralTree literal
+                    && literal.getValue() instanceof Boolean)
+                return lower(TreePath.getPath(unit, ret).getParentPath(), ret);
+            throw reject(statement, "unsupported syntax");
+        }
+
+        Object body(BlockTree body) {
+            var statements = body.getStatements();
+            if (statements.size() == 2 && statements.getFirst() instanceof VariableTree var
+                    && var.getInitializer() instanceof ConditionalExpressionTree test && present(test.getCondition())
+                    && test.getFalseExpression().getKind() == Tree.Kind.NULL_LITERAL) {
+                getter(test.getTrueExpression());
+                local = element(var);
+                if (local == null || !local.asType().toString().equals(CATEGORY))
+                    throw reject(var, "unsupported syntax");
+            } else if (statements.size() != 1) {
+                throw reject(body, "unsupported syntax");
+            }
+            if (!(statements.getLast() instanceof IfTree)) throw reject(body, "unsupported syntax");
+            return List.of("BLOCK", position(body), "", branch(statements.getLast()));
+        }
+    }
+
     private Object lower(TreePath parent, Tree tree) {
         if (tree == null) return null;
         TreePath path = new TreePath(parent, tree);
@@ -346,7 +440,8 @@ public final class Translate {
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
                 var path = TreePath.getPath(unit, method);
                 dependencies.clear();
-                Object body = lower(path, method.getBody());
+                Object body = features && name.equals("isResumeable") && selected == null
+                        ? new ResumePolicy(method).body(method.getBody()) : lower(path, method.getBody());
                 if (typed) {
                     var executable = (ExecutableElement) trees.getElement(path);
                     if (executable.getModifiers().contains(Modifier.SYNCHRONIZED) || executable.isVarArgs()

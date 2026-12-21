@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
 import jd.http.Browser;
+import jd.plugins.Account;
 import jd.plugins.CryptedLink;
 import jd.plugins.DownloadLink;
 import jd.plugins.LinkStatus;
@@ -61,6 +62,24 @@ public final class FeatureProbe {
                 else browser.addAllowedResponseCodes(404);
                 browser.getPage("http://127.0.0.1:" + port + "/page");
                 value = call(plugin, method, new Class<?>[]{Browser.class}, browser);
+            }
+            case "isResumeable" -> {
+                if (!url.equals("https://fixture.invalid/resume") || fields[4] != null || fields[5] != null
+                        || !registered.isEmpty()) throw new IllegalArgumentException();
+                Account account = null;
+                switch (fields[3]) {
+                    case "GUEST" -> {}
+                    case "FREE", "PREMIUM", "LIFETIME" -> {
+                        var type = Account.AccountType.valueOf(fields[3]);
+                        account = new Account("", "");
+                        account.setType(type);
+                        if (account.getType() != type) throw new IllegalStateException();
+                    }
+                    default -> throw new IllegalArgumentException();
+                }
+                var host = (PluginForHost) plugin;
+                var link = new DownloadLink(host, null, host.getHost(), url, true);
+                value = call(host, method, new Class<?>[]{DownloadLink.class, Account.class}, link, account);
             }
             case "getFID", "requestFileInformation" -> {
                 var host = (PluginForHost) plugin;

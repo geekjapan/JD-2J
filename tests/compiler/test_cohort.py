@@ -205,6 +205,64 @@ class Cohort(unittest.TestCase):
                     self.assertRaisesRegex(Rejected, 'invalid_anchor_cases', cohort.read_references, item, folder)
                     self.assertRaisesRegex(Rejected, 'invalid_anchor_cases', cohort.finalize, *args)
 
+    def test_resume_policy_scope(self):
+        plan, records, rights = sample()
+        item = plan['entries'][0]
+        owner = item['owner']
+        cases = [
+            dict(url='https://fixture.invalid/resume', args=[mode], page=None)
+            for mode in ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
+        ]
+        item.update(entry='isResumeable', cases=cases)
+
+        def check(key='resume-policy', **changes):
+            return cohort.check_scope(dict(plan, entries=[dict(item, **changes)]), records, rights, key)
+
+        for level in ('L2', 'L4'):
+            records[owner]['level'] = level
+            self.assertIn(owner, check())
+            for key in ('L2', 'L4', 'crawler-status', 'end-anchors'):
+                with self.assertRaises(Rejected):
+                    check(key)
+        for change in (
+            dict(entry='getFID'), dict(kind='crawler'), dict(origins=['https://other.invalid']),
+            dict(registered=['a', 0]), dict(patterns=[['x', 0]]), dict(cases=cases[::-1]),
+            dict(cases=cases[:3]), dict(cases=cases * 2), dict(cases=[cases[1], *cases[1:]]),
+        ):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                check(**change)
+        for bad in (
+            dict(args=['OTHER']), dict(args=[None]), dict(args=['']), dict(args=['FREE', 'extra']),
+            dict(url='https://fixture.invalid/elsewhere'), dict(page=dict(code=200, body='other')),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(Rejected):
+                check(cases=[dict(cases[0], **bad), *cases[1:]])
+        for level in ('L1', 'L3', 'L5'):
+            records[owner]['level'] = level
+            with self.assertRaises(Rejected):
+                check()
+
+    def test_resume_policy_receipts(self):
+        item = dict(entry='isResumeable', owner='test', cases=[1, 2, 3, 4])
+        values = [
+            dict(requests=[], scalar=dict(kind='bool', value=v))
+            for v in ('false', 'false', 'true', 'true')
+        ]
+        trials = [dict(status='equal', result=v) for v in values]
+        record = dict(conversion='generated', java=values, responses=[[], [], [], []],
+                      variants=dict(dsl=trials, wasm=trials))
+        args = dict(entries=[item]), dict(test=record)
+        self.assertEqual(cohort.finalize(*args)['verified'], 1)
+        for bad in (
+            dict(requests=[['GET', '/page', False]]), dict(scalar=dict(kind='text', value='true')),
+            dict(scalar=dict(kind='bool', value=True)), dict(scalar=dict(kind='null', value='')),
+        ):
+            with patch.dict(values[0], **bad), self.assertRaisesRegex(Rejected, 'invalid_resume_cases'):
+                cohort.finalize(*args)
+        for bad in (dict(java=[values[1]] * 4), dict(responses=[[], [], [], [{}]])):
+            with patch.dict(record, **bad), self.assertRaisesRegex(Rejected, 'invalid_resume_cases'):
+                cohort.finalize(*args)
+
     def test_crawler_status_scope(self):
         plan, records, rights = sample()
         item = next(e for e in plan['entries'] if e['entry'] == 'isOffline')
