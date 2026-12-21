@@ -78,12 +78,15 @@ def verify_modules():
 
 def build(folder):
     verify_modules()
-    binaries, static = {}, {}
+    common = release_inputs.build_environment()
+    cache = folder / 'cache'
+    cache.mkdir(mode=0o700)
+    common['GOCACHE'] = str(cache.resolve())
+    binaries, static = {}, dict(toolchain=release_inputs.toolchain(PLATFORM, common), programs={})
     for key, path in PROGRAMS.items():
         target = folder / (Path(path).name + EXE)
         desktop = key == 'desktop'
-        env = release_inputs.build_environment()
-        env['CGO_ENABLED'] = cgo(key, PLATFORM)
+        env = dict(common, CGO_ENABLED=cgo(key, PLATFORM))
         extra = []
         if desktop:
             extra = ['-tags', DESKTOP_TAGS + (',gtk3' if PLATFORM == 'linux' else '')]
@@ -95,13 +98,15 @@ def build(folder):
                     settings = gui_environment()
                     for name in ('CGO_CFLAGS', 'CGO_LDFLAGS'):
                         env[name] = settings[name]
+                env['CGO_CFLAGS'] = env.get('CGO_CFLAGS', '-O2 -g') + ' -H'
+                env['CGO_CXXFLAGS'] = '-O2 -g -H'
             extra += ['-ldflags', flags]
         trace = subprocess.check_output(
             [*BASE, *extra, '-o', target, '.' if desktop else './' + path],
             cwd=ROOT / path if desktop else ROOT, env=env, stderr=subprocess.STDOUT, timeout=600,
         )
         if env['CGO_ENABLED'] == '1':
-            static[key] = release_inputs.link_inputs(trace.decode())
+            static['programs'][key] = release_inputs.link_inputs(trace.decode())
         binaries[key] = target
     return binaries, static
 
@@ -118,7 +123,8 @@ def candidate_dependencies(compiler, modules, target):
     pins = set()
     for sums in (ROOT / 'go.sum', ROOT / 'frontend/desktop/go.sum'):
         pins.update(sums.read_text(encoding='utf-8').splitlines())
-    cache = Path(subprocess.check_output(['go', 'env', 'GOMODCACHE'], text=True, timeout=15).strip())
+    cache = Path(subprocess.check_output(['go', 'env', 'GOMODCACHE'], text=True, timeout=15,
+                                         env=release_inputs.build_environment()).strip())
     for (name, version), row in selected.items():
         if f'{name} {version} {modules[name, version]}' not in pins:
             raise ValueError('unreviewed checksum')
@@ -240,10 +246,13 @@ def inspect_binaries(binaries, head, target, *, static, version=CANDIDATE):
     for key, path in PROGRAMS.items():
         exe = binaries[key]
         name = Path(path).name + suffix
+        if exe.name != name:
+            raise ValueError('unexpected executable name')
         try:
             info = json.loads(
                 subprocess.check_output(
-                    ['go', 'version', '-m', '-json', exe], stderr=subprocess.PIPE, timeout=30
+                    ['go', 'version', '-m', '-json', exe], stderr=subprocess.PIPE, timeout=30,
+                    env=release_inputs.build_environment()
                 )
             )
         except (subprocess.CalledProcessError, json.JSONDecodeError) as error:

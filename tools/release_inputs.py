@@ -1,10 +1,11 @@
 """Identify selected source files and embeds from the same Go packages as each binary."""
 
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 SOURCES = ('GoFiles', 'CgoFiles', 'CFiles', 'CXXFiles', 'MFiles', 'HFiles', 'FFiles', 'SFiles',
@@ -76,17 +77,55 @@ def build_environment():
     # Keep package search and linker options out of the ambient Go and C tool configuration.
     options = {'CC', 'CXX', 'LD', 'AR', 'GOFLAGS', 'GOEXPERIMENT', 'GOFIPS140', 'GCC_EXEC_PREFIX',
                'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH',
-               'OBJC_INCLUDE_PATH', 'LIBRARY_PATH', 'COMPILER_PATH', 'MACOSX_DEPLOYMENT_TARGET'}
+               'OBJC_INCLUDE_PATH', 'LIBRARY_PATH', 'COMPILER_PATH', 'MACOSX_DEPLOYMENT_TARGET',
+               'SDKROOT', 'DEVELOPER_DIR', 'GOEXTLINK_ENABLED', 'GOCACHEPROG'}
     for name, value in os.environ.items():
         if value and (name in options or name.startswith(('PKG_CONFIG', 'CGO_')) and name != 'CGO_ENABLED'):
             raise ValueError('unreviewed build setting ' + name)
     return dict(os.environ, GOENV='off', GOWORK='off', GOTOOLCHAIN='local', LC_ALL='C')
 
 
+def toolchain(target, env):
+    def query(*args):
+        return subprocess.check_output(args, env=env, text=True, timeout=30).strip()
+
+    def identity(name):
+        path = shutil.which(name)
+        if not path:
+            raise ValueError('missing native tool')
+        with open(path, 'rb') as stream:
+            return file_digest(stream, 'sha256').hexdigest()
+
+    cc = query('go', 'env', 'CC')
+    linker = query(cc, '-print-prog-name=ld')
+    if os.name == 'nt' and not linker.lower().endswith('.exe'):
+        linker += '.exe'
+    tools = dict(compiler=identity(cc), version=query(cc, '--version').splitlines()[0], linker=identity(linker))
+    if target == 'darwin':
+        tools.update(clang=identity(query('xcrun', '--find', 'clang')), sdk=query('xcrun', '--show-sdk-version'),
+                     sdk_build=query('xcrun', '--show-sdk-build-version'))
+    if target == 'linux':
+        tools.update(gtk=query('pkg-config', '--modversion', 'gtk+-3.0'),
+                     webkit=query('pkg-config', '--modversion', 'webkit2gtk-4.1'))
+    return tools
+
+
+def headers(trace):
+    # Relative cgo includes belong to the Go source graph or temporary glue.
+    names = {Path(s) for s in re.findall(r'^\.+ (.+)$', trace, re.MULTILINE) if Path(s).is_absolute()}
+    if not names:
+        raise ValueError('missing compiler header trace')
+    rows = sorted((p.name, sha256(p.read_bytes()).hexdigest()) for p in names)
+    return dict(files=len(rows), sha256=sha256(json.dumps(rows).encode()).hexdigest())
+
+
 def link_inputs(trace):
     """Record static inputs read by the system linker, outside Go's generated object directory."""
     objects = {}
-    for line in trace.splitlines():
+    compiler, separator, linker = trace.rpartition('host link: ')
+    if not separator:
+        raise ValueError('missing linker trace')
+    for line in linker.splitlines()[1:]:
         path = line.strip().replace('\\', '/')
         if not re.match(r'^(?:[A-Za-z]:)?/', path):
             continue
@@ -101,7 +140,7 @@ def link_inputs(trace):
     result = {name: sha256(path.read_bytes()).hexdigest() for path, name in objects.items()}
     if not result or len(result) != len(objects):
         raise ValueError('missing or ambiguous linker input')
-    return result
+    return dict(objects=result, headers=headers(compiler))
 
 
 def imports(root, binaries, target):

@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import subprocess
 
+from tools.release_inputs import build_environment
+
 ROOT = Path(__file__).resolve().parents[1]
 APACHE = 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'
 CACHE = Path(os.environ.get('JD2J_NOTICES', Path.home() / '.cache/jd2j/notices'))
@@ -39,7 +41,8 @@ def fetch(row):
 
 def texts(reviewed, target):
     """Include complete upstream notice files, then explicitly pinned embedded attributions."""
-    paths = json.loads(subprocess.check_output(['go', 'env', '-json', 'GOMODCACHE', 'GOROOT'], timeout=15))
+    paths = json.loads(subprocess.check_output(['go', 'env', '-json', 'GOMODCACHE', 'GOROOT'],
+                                                env=build_environment(), timeout=15))
     cache = Path(paths['GOMODCACHE'])
     roots = {'Go': Path(paths['GOROOT'])}
     parts = {}

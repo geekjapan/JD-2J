@@ -124,9 +124,11 @@ def rehearsal(folder, verifier):
     samples_by_os = {}
     for platform in ('darwin', 'linux', 'windows'):
         binaries = {}
+        platform_dir = folder.parent / platform
+        platform_dir.mkdir()
         suffix = '.exe' if platform == 'windows' else ''
         for key, path in PROGRAMS.items():
-            exe = folder.parent / (platform + '-' + key + suffix)
+            exe = platform_dir / (Path(path).name + suffix)
             desktop = key == 'desktop'
             tags = DESKTOP_TAGS + (',gtk3' if platform == 'linux' else '')
             env = dict(
@@ -449,7 +451,10 @@ def test(root, tag, keep):
             imports = release_inputs.imports(ROOT, programs, PLATFORM)
             profile = sha256(encoded(dict(static=static, imports=imports))).hexdigest()
             libraries = sorted({Path(lib).name for values in imports.values() for lib in values})
-            print('native-inputs', profile, sorted({name for row in static.values() for name in row}), libraries, flush=True)
+            programs_used = static['programs']
+            names = sorted({name for row in programs_used.values() for name in row['objects']})
+            print('native-inputs', profile, names, libraries, {k: v['headers'] for k, v in programs_used.items()},
+                  static['toolchain'], flush=True)
             if not tag:
                 trial, _ = package(programs, root / 'version-test', head, static=static, version='v0.0.0')
                 with ZipFile(trial) as z:

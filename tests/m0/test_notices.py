@@ -80,15 +80,18 @@ class Notices(unittest.TestCase):
                 dist.build_reports(root)
 
     def test_linker_inputs(self):
-        for setting in ('CC', 'CGO_LDFLAGS', 'PKG_CONFIG_PATH', 'GOFLAGS', 'LIBRARY_PATH'):
+        for setting in ('CC', 'CGO_LDFLAGS', 'PKG_CONFIG_PATH', 'GOFLAGS', 'LIBRARY_PATH', 'SDKROOT', 'DEVELOPER_DIR'):
             with patch.dict('os.environ', {setting: 'unreviewed'}), self.assertRaisesRegex(ValueError, setting):
                 dist.release_inputs.build_environment()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lib = root / 'libsample.a'
             lib.write_bytes(b'runtime')
-            trace = f'{root}/go-link-1/000002.o\n{lib}(part.o)\n{root}/libc.so.6\n{lib}\n'
-            self.assertEqual(dist.release_inputs.link_inputs(trace), {lib.name: sha256(b'runtime').hexdigest()})
+            trace = f'. {lib}\nhost link: test\n{root}/go-link-1/000002.o\n{lib}(part.o)\n{root}/libc.so.6\n{lib}\n'
+            report = dist.release_inputs.link_inputs(trace)
+            self.assertEqual(report['objects'], {lib.name: sha256(b'runtime').hexdigest()})
+            lib.write_bytes(b'updated')
+            self.assertNotEqual(report['headers'], dist.release_inputs.link_inputs(trace)['headers'])
             for changed in ('', trace + str(root / 'extra.o'), trace + str(root / 'script.ld')):
                 with self.assertRaises(ValueError):
                     dist.release_inputs.link_inputs(changed)
