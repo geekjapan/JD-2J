@@ -25,10 +25,12 @@ CRAWLER_STATUS = 'crawler-status'
 END_ANCHORS = 'end-anchors'
 RESUME_POLICY = 'resume-policy'
 CHUNK_POLICY = 'chunk-policy'
+INHERITED = 'inherited-capture'
 POLICIES = {
     RESUME_POLICY: (feature.RESUME, 'resume', ('L2', 'L4')),
     CHUNK_POLICY: (feature.CHUNKS, 'chunks', ('L2', 'L3', 'L4')),
 }
+DEFERRED = {*POLICIES, INHERITED}
 STATUS_CODES = (200, 403, 404, 410, 502)
 
 
@@ -37,7 +39,7 @@ def study_key(level, prior_l2):
         if level != 'L2':
             raise Rejected('unapproved_study')
         return IDENTIFIERS
-    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS) or level in POLICIES:
+    if level in ('L1', 'L2', CRAWLER_STATUS, END_ANCHORS) or level in DEFERRED:
         return level
     key = f'{level}-identifiers'
     if key not in EXTENDED_IDENTIFIERS:
@@ -62,6 +64,23 @@ def anchored_identifier(item):
 
 def assigned(key, row, item):
     entry = item['entry']
+    if key == INHERITED:
+        decl = item.get('declaration')
+        return (
+            entry == feature.CAPTURE and row['kind'] == 'DecrypterPlugin' and item['kind'] == 'crawler'
+            and isinstance(decl, dict) and decl.keys() == {'owner', 'entry', 'signature', 'position', 'sha256'}
+            and row['domains'] and not row['unresolved']
+            and row['parents'] and row['parents'][0] == decl['owner'] and item['owner'] != decl['owner']
+            and re.fullmatch(r'jd\.plugins\.decrypter\.[A-Za-z_]\w{0,190}', decl['owner'], re.ASCII)
+            and re.fullmatch(r'[A-Za-z_]\w{0,190}', decl['entry'], re.ASCII)
+            and re.fullmatch(r'[1-9]\d*:[1-9]\d*', decl['position'], re.ASCII)
+            and decl['signature'] == feature.SIGNALS[entry][0]
+            and item['registered'] is None and item['origins'] == ['https://fixture.invalid']
+            and len(item['patterns']) == 1 and item['patterns'][0][1] == 34
+            and len(item['cases']) == 5 and all(c['page'] and c['page']['code'] == 200 for c in item['cases'])
+        )
+    if entry == feature.CAPTURE or 'declaration' in item:
+        return False
     if key in POLICIES:
         expected, path, levels = POLICIES[key]
         return (
@@ -88,12 +107,32 @@ def check_case_results(item, java, responses):
     if anchored_identifier(item) and [r['scalar']['kind'] for r in java] != ['text', 'text', 'null', 'null']:
         raise Rejected('invalid_anchor_cases')
     entry = item['entry']
+    if entry == feature.CAPTURE and (
+        [r['scalar']['kind'] for r in java] != ['text', 'text', 'text', 'null', 'null']
+        or len({r['scalar']['value'] for r in java[:3]}) != 3
+    ):
+        raise Rejected('invalid_capture_cases')
     if entry in feature.POLICY_RESULTS and (
         len(java) != len(feature.ACCOUNT_MODES) or responses != [[] for _ in java]
         or any(not valid_reference(entry, r) or r['requests'] != [] for r in java)
         or len({r['scalar']['value'] for r in java}) < 2
     ):
         raise Rejected('invalid_resume_cases' if entry == feature.RESUME else 'invalid_chunk_cases')
+
+
+def license_for(rights, target):
+    path = 'src/' + target['owner'].replace('.', '/') + '.java'
+    proof = rights.get(path)
+    if (
+        not proof or proof['sha256'] != target['sha256']
+        or proof['revision'] != 54386
+        or proof['review']['translation'] != 'HOLD'
+        or proof['redistribution'] != 'HOLD'
+        or proof['markers'] != ['GPL-3.0-or-later']
+        or not proof['claims']
+    ):
+        raise Rejected('license_restriction')
+    return path, proof
 
 
 def check_scope(study, records, rights, level, *, prior_l2=None):
@@ -108,7 +147,8 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
         raise Rejected('unapproved_study')
     checked = {}
     for item in study['entries']:
-        if item.keys() != {
+        extra = {'declaration'} if key == INHERITED else set()
+        if item.keys() != extra | {
             'owner', 'entry', 'kind', 'sha256', 'approval', 'origins', 'registered', 'patterns', 'cases'
         }:
             raise Rejected('unapproved_feature')
@@ -127,23 +167,15 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
             or entry not in feature.SIGNALS
         ):
             raise Rejected('unapproved_feature')
-        path = 'src/' + owner.replace('.', '/') + '.java'
-        proof = rights[path]
-        if (
-            proof['sha256'] != item['sha256']
-            or proof['revision'] != 54386
-            or proof['review']['translation'] != 'HOLD'
-            or proof['redistribution'] != 'HOLD'
-            or proof['markers'] != ['GPL-3.0-or-later']
-            or not proof['claims']
-        ):
-            raise Rejected('license_restriction')
+        path, proof = license_for(rights, item)
+        if key == INHERITED:
+            path, proof = license_for(rights, item['declaration'])
         kind = {'HostPlugin': 'hoster', 'DecrypterPlugin': 'crawler'}[row['kind']]
         if (
             item['kind'] != kind
             or not 2 <= len(item['cases']) <= 12
             or (owner.startswith('jd.plugins.hoster.')) != (kind == 'hoster')
-            or (entry in ('decryptIt', 'getFileTitle', 'isOffline', 'isSelfhosted')) != (kind == 'crawler')
+            or (entry in ('decryptIt', 'getFileTitle', 'isOffline', 'isSelfhosted', feature.CAPTURE)) != (kind == 'crawler')
         ):
             raise Rejected('invalid_cases')
         if len({json.dumps(c, sort_keys=True) for c in item['cases']}) != len(item['cases']):
@@ -171,7 +203,7 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
             repository='jdownloader/trunk',
             revision='r54386',
             file=path,
-            sha256=item['sha256'],
+            sha256=proof['sha256'],
             license=proof['markers'][0],
             copyright=' '.join(proof['claims']),
         )
@@ -322,7 +354,7 @@ def valid_reference(entry, record):
         )
     if entry == 'getFileTitle' and value == dict(kind='null-receiver', value=''):
         return True
-    if entry in feature.PAGE or entry == feature.RESUME:
+    if entry in ('isSelfhosted', 'isOffline', feature.RESUME):
         return value in (dict(kind='bool', value='true'), dict(kind='bool', value='false'))
     return value == dict(kind='null', value='') or (
         value.keys() == {'kind', 'value'} and value['kind'] == 'text' and isinstance(value['value'], str)
@@ -449,6 +481,7 @@ def compile_method(item, original, typed, folder, tools):
             item['kind'],
             map(tuple, item['patterns']),
             tuple(registered) if registered else None,
+            item.get('declaration'),
         )
         raw, dsl, _ = driver.generate(tools[0], program)
         binaries = {'dsl': dsl, 'wasm': driver.wasm(tools[0], raw)}
@@ -556,12 +589,13 @@ def finalize(study, outcomes):
         if not generated and (record['conversion'] != 'refused' or not record.get('reason')):
             raise Rejected('invalid_conversion')
         equal = generated
-        if not generated and item['entry'] in feature.POLICY_RESULTS:
+        if not generated and item['entry'] in (*feature.POLICY_RESULTS, feature.CAPTURE):
             pos = record.get('position')
             if (
                 not refusal_allowed(item['entry'], record['reason'])
                 or (pos is not None and (not isinstance(pos, str) or not re.fullmatch(r'[0-9]+:[0-9]+', pos)))
-                or record.get('reference') != 'not-run' or n != len(feature.ACCOUNT_MODES)
+                or record.get('reference') != 'not-run'
+                or n != (5 if item['entry'] == feature.CAPTURE else len(feature.ACCOUNT_MODES))
                 or record.get('java') != [] or record.get('responses') != []
                 or tests != not_run(n) or record.keys() != {
                     'conversion', 'reason', 'position', 'reference', 'java', 'responses', 'variants'
@@ -627,7 +661,7 @@ def run(
         entries.append((item, source, folder))
     with TemporaryDirectory(dir=cache) as directory:
         tools = driver.build(Path(directory))
-        if level in POLICIES:
+        if level in DEFERRED:
             outcomes = compare_policies(cache, (study, digest), entries, tools, Path(directory), hashes)
         else:
             prepared = [(item, prepare(item, source, folder), folder) for item, source, folder in entries]
@@ -640,9 +674,9 @@ def run(
     ):
         with (destination / name).open('xb') as out:
             out.write(data)
-        if level in POLICIES:
+        if level in DEFERRED:
             hashes[name] = sha256(data).hexdigest()
-    if level in POLICIES:
+    if level in DEFERRED:
         if files(destination) != hashes:
             raise Rejected('changed_receipt')
         if receipts is not None:

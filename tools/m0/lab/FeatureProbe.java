@@ -36,6 +36,7 @@ public final class FeatureProbe {
     private static Map<String, Object> observe(String[] fields, int port) throws Exception {
         String owner = fields[0], method = fields[1], url = fields[2];
         String registered = new String(Base64.getDecoder().decode(fields[6]), StandardCharsets.UTF_8);
+        if ((fields.length == 9) != method.equals("pageCapture")) throw new IllegalArgumentException();
         var loader = PluginClassLoader.getInstance().getChild();
         loader.setCreateDummyLibs(false);
         Plugin plugin;
@@ -57,6 +58,21 @@ public final class FeatureProbe {
         var record = new HashMap<String, Object>();
         Object value;
         switch (method) {
+            case "pageCapture" -> {
+                var child = plugin.getClass();
+                var parent = child.getSuperclass();
+                if (!(plugin instanceof PluginForDecrypt) || !parent.getName().equals(fields[7])
+                        || !registered.isEmpty() || !url.equals("https://fixture.invalid/page")
+                        || fields[3] != null || fields[4] != null || fields[5] != null
+                        || java.util.Arrays.stream(child.getDeclaredMethods()).anyMatch(m -> m.getName().equals(fields[8])))
+                    throw new IllegalArgumentException("unexpected receiver");
+                var target = parent.getDeclaredMethod(fields[8], Browser.class);
+                if (target.getModifiers() != java.lang.reflect.Modifier.PROTECTED || target.getReturnType() != String.class)
+                    throw new IllegalArgumentException("unexpected declaration");
+                target.setAccessible(true);
+                browser.getPage("http://127.0.0.1:" + port + "/page");
+                value = target.invoke(plugin, browser);
+            }
             case "isSelfhosted", "isOffline" -> {
                 if (method.equals("isOffline")) browser.addAllowedResponseCodes(403, 404, 410, 502);
                 else browser.addAllowedResponseCodes(404);
@@ -145,7 +161,7 @@ public final class FeatureProbe {
             String line = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
             if (line == null || line.length() > 32768) throw new IllegalArgumentException();
             String[] fields = line.split("\t", -1);
-            if (fields.length != 7) throw new IllegalArgumentException();
+            if (fields.length != 7 && fields.length != 9) throw new IllegalArgumentException();
             for (int i = 3; i <= 5; i++) {
                 fields[i] = fields[i].equals("-") ? null
                         : new String(Base64.getDecoder().decode(fields[i]), StandardCharsets.UTF_8);

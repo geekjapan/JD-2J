@@ -5,6 +5,7 @@ from compiler.lower import Bound, Lower, Rejected, SIGNATURES, checked_methods, 
 STRING = 'java.lang.String'
 RESUME = 'isResumeable'
 CHUNKS = 'getMaxChunks'
+CAPTURE = 'pageCapture'
 ACCOUNT_MODES = ('GUEST', 'FREE', 'PREMIUM', 'LIFETIME')
 POLICY_RESULTS = {RESUME: 'BOOLEAN_LITERAL', CHUNKS: 'INT_LITERAL'}
 SIGNALS = {
@@ -14,12 +15,13 @@ SIGNALS = {
     'getURLTitle': ('(' + STRING + ')' + STRING, ['arg0']),
     'generateContentURL': ('(' + ','.join([STRING] * 3) + ')' + STRING, ['arg0', 'arg1', 'arg2']),
     'getFileTitle': ('(jd.plugins.CryptedLink,jd.http.Browser)' + STRING, ['crypted', 'unused']),
+    CAPTURE: ('(jd.http.Browser)' + STRING, ['browser']),
     'isOffline': ('(jd.http.Browser)boolean', ['browser']),
     'isSelfhosted': ('(jd.http.Browser)boolean', ['browser']),
     'decryptIt': SIGNATURES['decryptIt'],
     'requestFileInformation': SIGNATURES['requestFileInformation'],
 }
-PAGE = {'isOffline', 'isSelfhosted'}
+PAGE = {'isOffline', 'isSelfhosted', CAPTURE}
 
 
 def common_pattern(pattern, *, terminal=False):
@@ -147,6 +149,15 @@ class Feature(Lower):
             allowed = emit(source, 'text', 'string', text=r'\A(' + '|'.join(ACCOUNT_MODES) + r')\z')
             checked = emit(source, 'capture', 'optional', mode, allowed, emit(source, 'i32', 'i32', text='0'))
             init.append(emit(source, 'let', 'void', emit(source, 'required', 'string', checked), name='mode'))
+        if name == CAPTURE:
+            require(
+                source[0] == 'BLOCK' and len(source) == 4 and source[3][0] == 'RETURN'
+                and source[3][3][0] == 'METHOD_INVOCATION' and source[3][3][3] == 'capture'
+                and entry[5] == [
+                    'jd.http.Browser.getRegex(java.lang.String)jd.parser.Regex',
+                    'org.appwork.utils.Regex.getMatch(int)java.lang.String',
+                ], source, 'unresolved_dependency',
+            )
         if name in PAGE:
             fetch = emit(source, 'http.get', 'string', emit(source, 'input', 'string'))
             init.append(emit(source, 'let', 'void', fetch, name='page'))
@@ -229,6 +240,17 @@ class Feature(Lower):
                 'bool',
                 emit(src, 'var', 'string', name='page'),
                 self.regex(args[0], args[0][3], 34),
+            )
+        if op == 'capture' and self.method_name == CAPTURE:
+            require(
+                target is not None and target[0] == 'METHOD_INVOCATION' and target[3] == 'pageRegex'
+                and target[5][0] == 'STRING_LITERAL' and args[0][0] == 'INT_LITERAL' and args[0][3] == 0,
+                src,
+            )
+            self.receiver(target[4], env, 'browser', src)
+            return emit(
+                src, 'capture', 'optional', emit(src, 'var', 'string', name='page'),
+                self.regex(target[5], target[5][3], 34), self.expr(args[0], env),
             )
         if op == 'capture':
             require(target is not None and target[0] == 'NEW_CLASS' and args[0][0] == 'INT_LITERAL', src)
@@ -349,8 +371,18 @@ class Feature(Lower):
         return super().statement(src, env)
 
 
-def translate(typed, source, provenance, origins, plugin_id, entry, kind, patterns=(), registered=None):
-    _, methods = checked_methods(typed, source, provenance, 'features/1')
+def translate(typed, source, provenance, origins, plugin_id, entry, kind, patterns=(), registered=None,
+              declaration=None):
+    owner, methods = checked_methods(typed, source, provenance, 'features/1')
+    if entry == CAPTURE or declaration is not None:
+        if (
+            entry != CAPTURE or kind != 'crawler' or registered is not None or origins != ['https://fixture.invalid']
+            or not declaration or len(methods) != 1
+            or declaration != dict(owner=owner, sha256=provenance['sha256'], entry=methods[0][0],
+                                   position=methods[0][3], signature=methods[0][4])
+        ):
+            raise Rejected('unsupported_entry')
+        methods[0][0] = CAPTURE
     if entry not in SIGNALS or [m[0] for m in methods] != [entry] or kind not in ('hoster', 'crawler'):
         raise Rejected('unsupported_entry')
     if entry in POLICY_RESULTS and (kind != 'hoster' or registered is not None or origins != ['https://fixture.invalid']):

@@ -239,6 +239,101 @@ public class Regex extends org.appwork.utils.Regex {
             files.append(file)
         return files
 
+    def test_inherited_capture(self):
+        files = self.regex_fixture({
+            'jd/http/Browser.java': """
+package jd.http;
+public record Browser(String text) {
+    public jd.parser.Regex getRegex(String expression) { return new jd.parser.Regex(text, expression); }
+}
+""",
+            'fixture/Reader.java': """package fixture;
+import jd.http.Browser;
+public class Reader {
+    protected String label(Browser page) {
+        return page.getRegex("key=([a-z]+);").getMatch(0);
+    }
+}
+""",
+            'fixture/Child.java': """
+package fixture;
+public class Child extends Reader {
+    public static void main(String[] args) {
+        System.out.print(new Child().label(new jd.http.Browser(args[0])));
+    }
+}
+""",
+            'fixture/Changed.java': """
+package fixture;
+public class Changed extends Reader {
+    protected String label(jd.http.Browser page) { return "changed"; }
+}
+""",
+            'fixture/Overload.java': """
+package fixture;
+public class Overload extends Reader { protected String label(String text) { return text; } }
+""",
+        })
+        subprocess.run(['javac', '-proc:none', '-d', self.root, *files], check=True, timeout=30)
+        parent = files[-4]
+        source = parent.read_bytes()
+        digest = sha256(source).hexdigest()
+        decl = dict(owner='fixture.Reader', entry='label', sha256=digest, position='4:5',
+                    signature=feature.SIGNALS[feature.CAPTURE][0])
+
+        def translate(receiver):
+            return subprocess.run([
+                *self.java, '-Djd2j.receiver=fixture.' + receiver, '-Djd2j.entry=4:5|' + decl['signature'],
+                'Translate', parent, self.root, 'r1', decl['owner'], decl['entry'],
+            ], capture_output=True, timeout=30)
+
+        for receiver in ('Changed', 'Overload', 'Reader', 'Absent'):
+            proc = translate(receiver)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn(b'unsupported method selection', proc.stderr)
+            self.assertFalse(proc.stdout)
+        result = translate('Child')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        origin = 'https://fixture.invalid'
+        meta = dict(self.source, file='fixture/Reader.java', sha256=digest)
+        item = dict(source=meta, entry=feature.CAPTURE, kind='crawler', declaration=decl,
+                    registered=None, patterns=[['key=([a-z]+);', 34]], origins=[origin], cases=[])
+        refs, receipts, steps = [], [], []
+        for text in ('key=birch;', 'KEY=ASH;', 'key=fir; key=yew;', 'key=oak', 'unknown'):
+            case = dict(url=origin + '/page', args=[], page=dict(body=text, code=200))
+            item['cases'].append(case)
+            value = subprocess.check_output([*self.java, 'fixture.Child', text], timeout=15).decode()
+            scalar = dict(kind='null', value='') if value == 'null' else dict(kind='text', value=value)
+            refs.append(dict(requests=[['GET', '/page', False]], scalar=scalar))
+            receipts.append([dict(code=200, sha256=sha256(text.encode()).hexdigest())])
+            steps.append(cohort.restore(case, receipts[-1]))
+        self.assertEqual([r['scalar']['value'] for r in refs], ['birch', 'ASH', 'fir', '', ''])
+        prepared = source, result.stdout, refs, receipts, steps
+        with tempfile.TemporaryDirectory() as tmp:
+            report = cohort.compare(item, prepared, Path(tmp), [self.compiler, self.observer])
+        for rt in ('dsl', 'wasm'):
+            self.assertEqual([trial['status'] for trial in report['variants'][rt]], ['equal'] * 5)
+
+        def lower(typed, declaration=decl):
+            feature.translate(typed, source, meta, [origin], 'example', feature.CAPTURE, 'crawler',
+                              [('key=([a-z]+);', 34)], declaration=declaration)
+
+        for key in decl:
+            self.assertRaises(Rejected, lower, result.stdout, dict(decl, **{key: 'wrong'}))
+        for change in ('branch', 'dependency', 'index', 'receiver'):
+            tree = json.loads(result.stdout)
+            method = tree[-1][0]
+            capture = method[2][3][3]
+            if change == 'dependency':
+                method[-1].pop()
+            elif change == 'index':
+                capture[5][3] = 1
+            elif change == 'receiver':
+                capture[4][4][3] = 'this'
+            else:
+                method[2][3] = ['IF', '5:9', '', ['BOOLEAN_LITERAL', '5:9', 'boolean', True], method[2][3], None]
+            self.assertRaises(Rejected, lower, json.dumps(tree).encode())
+
     def test_crawler_status_replay(self):
         files = self.java_files({
             'org/appwork/utils/net/httpconnection/HTTPConnection.java': """

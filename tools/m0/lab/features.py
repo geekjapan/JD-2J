@@ -20,6 +20,8 @@ def reference(item, case):
         for arg in case['args'] + [None] * (3 - len(case['args']))
     )
     fields.append(b64encode(item['registered'][0].encode()).decode() if item['registered'] else '')
+    if item['entry'] == 'pageCapture':
+        fields.extend([item['declaration']['owner'], item['declaration']['entry']])
     if any(set(v) & set('\t\n\r') for v in fields):
         raise ValueError('invalid frame')
     steps = [dict(path='/page', **case['page'])] if case['page'] else []
@@ -64,15 +66,26 @@ def save_translation(result, folder, item=None, hashes=None):
         raise ValueError('converter failure')
 
 
-def build(item, folder, hashes):
-    owner, name = item['owner'], item['entry']
+def source_file(item):
+    owner = item['owner']
     if not re.fullmatch(r'jd\.plugins\.(?:hoster|decrypter)\.[A-Za-z_]\w{0,190}', owner, re.ASCII):
         raise ValueError('class')
     source = Path('/inputs/trunk/src', owner.replace('.', '/') + '.java')
     if sha256(source.read_bytes()).hexdigest() != item['sha256']:
         raise ValueError('source')
+    return source
+
+
+def build(item, folder, hashes):
+    source = source_file(item)
+    receiver = []
+    if item['entry'] == 'pageCapture':
+        receiver = ['-Djd2j.receiver=' + item['owner']]
+        item = item['declaration']
+        source = source_file(item)
     command = [
         'java',
+        *receiver,
         '-Djd2j.typed=true',
         '-Djd2j.features=true',
         *(['-Djd2j.entry=' + selection(item)] if 'signature' in item else []),
@@ -82,8 +95,8 @@ def build(item, folder, hashes):
         str(source),
         os.environ['CLASSPATH'],
         'r54386',
-        owner,
-        name,
+        item['owner'],
+        item['entry'],
     ]
     result = subprocess.run(command, capture_output=True, timeout=60)
     save_translation(result, folder, item if 'signature' in item else None, hashes)
@@ -91,6 +104,8 @@ def build(item, folder, hashes):
 
 def receipt(item, case, observed):
     fields = [item['owner'], item['sha256'], item['entry'], case, observed]
+    if 'declaration' in item:
+        fields.append(item['declaration'])
     data = json.dumps(fields, sort_keys=True, separators=(',', ':')).encode()
     return sha256(data).hexdigest()
 
@@ -112,12 +127,12 @@ def main():
     if sha256(raw).hexdigest() != os.environ['REVIEW']:
         raise ValueError('changed review')
     doc = replay.read_record(raw)
-    policies = ('isResumeable', 'getMaxChunks')
+    deferred = ('isResumeable', 'getMaxChunks', 'pageCapture')
     mask = os.environ.get('JD2J_POLICY_MASK')
     if mask is not None and (
         doc.get('purpose') != 'isolated-methods' or len(mask) != len(doc['entries'])
         or '1' not in mask or set(mask) - {'0', '1'}
-        or any(item['entry'] not in policies or 'signature' in item for item in doc['entries'])
+        or any(item['entry'] not in deferred or 'signature' in item for item in doc['entries'])
     ):
         raise ValueError('invalid reference selection')
     for i, item in enumerate(doc['entries']):
@@ -130,8 +145,8 @@ def main():
             if doc.get('purpose') == 'translation-only':
                 (folder / 'entry.sha256').write_text(entry_receipt(item, folder), encoding='ascii')
                 continue
-            if item['entry'] in policies:
-                # Only a second, independently isolated pass may call a successfully compiled policy.
+            if item['entry'] in deferred:
+                # Only a second, independently isolated pass may call a successfully compiled method.
                 continue
         for j, case in enumerate(item['cases']):
             observed = reference(item, case)

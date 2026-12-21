@@ -19,11 +19,13 @@ public final class Translate {
     private final SortedSet<String> dependencies = new TreeSet<>();
     private final Trees trees;
     private final Types types;
+    private final javax.lang.model.util.Elements elements;
     private final CompilationUnitTree unit;
 
     private Translate(JavacTask task, CompilationUnitTree unit) {
         trees = Trees.instance(task);
         types = task.getTypes();
+        elements = task.getElements();
         this.unit = unit;
     }
 
@@ -118,6 +120,7 @@ public final class Translate {
                         "jd.parser.Regex.<init>(java.lang.Object,java.util.regex.Pattern)void" -> "registeredRegex";
                 case "jd.parser.Regex.<init>(java.lang.String,java.lang.String)void" -> "textRegex";
                 case "org.appwork.utils.Regex.getMatch(int)java.lang.String" -> "capture";
+                case "jd.http.Browser.getRegex(java.lang.String)jd.parser.Regex" -> "pageRegex";
                 case "jd.http.Browser.containsHTML(java.lang.String)boolean" -> "containsHTML";
                 default -> null;
             };
@@ -431,6 +434,18 @@ public final class Translate {
         return position(method) + "|" + types.erasure(element.asType());
     }
 
+    private void checkReceiver(String receiver, MethodTree method) {
+        var child = elements.getTypeElement(receiver);
+        var entry = (ExecutableElement) trees.getElement(TreePath.getPath(unit, method));
+        if (!features || System.getProperty("jd2j.entry") == null || child == null
+                || !child.getModifiers().contains(Modifier.PUBLIC) || child.getModifiers().contains(Modifier.ABSTRACT)
+                || !types.isSameType(child.getSuperclass(), entry.getEnclosingElement().asType())
+                || !entry.getModifiers().equals(Set.of(Modifier.PROTECTED))
+                || !entry.asType().toString().equals("(jd.http.Browser)java.lang.String")
+                || child.getEnclosedElements().stream().anyMatch(e -> e.getSimpleName().equals(entry.getSimpleName())))
+            throw reject(method, "unsupported method selection");
+    }
+
     private List<Object> methods(String owner, List<String> names) {
         var output = new ArrayList<Object>();
         String selected = System.getProperty("jd2j.entry");
@@ -446,6 +461,8 @@ public final class Translate {
                 if (matches.size() != 1) throw reject(type, "unsupported method selection");
                 var method = (MethodTree)matches.getFirst();
                 if (selected != null) System.err.println("JD2J_ENTRY " + selection(method));
+                String receiver = System.getProperty("jd2j.receiver");
+                if (receiver != null) checkReceiver(receiver, method);
                 if (method.getBody() == null) throw reject(method, "unsupported syntax: no method body");
                 var params = method.getParameters().stream().map(p -> p.getName().toString()).toList();
                 var path = TreePath.getPath(unit, method);
