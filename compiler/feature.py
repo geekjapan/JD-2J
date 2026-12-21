@@ -16,11 +16,11 @@ SIGNALS = {
 PAGE = {'isOffline', 'isSelfhosted'}
 
 
-def common_pattern(pattern):
+def common_pattern(pattern, *, terminal=False):
     # The reviewed subset uses flat classes, literal quoting and printable ASCII subjects.
     if not pattern.isascii() or not pattern.isprintable() or len(pattern) > 1024:
         return False
-    i, inside = 0, False
+    i, inside, depth = 0, False, 0
     while i < len(pattern):
         c = pattern[i]
         if not inside and pattern.startswith(r'\Q', i):
@@ -47,13 +47,23 @@ def common_pattern(pattern):
             c == '$' or pattern.startswith('(?', i) and not pattern.startswith(('(?:', '(?i)'), i)
         ):
             return False
+        elif terminal and not inside:
+            # A trailing $ must bind every alternative, and ^ may only start the expression.
+            if (c == '|' and depth == 0) or (c == '^' and i != 0):
+                return False
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+                if depth < 0:
+                    return False
         i += 1
-    return not inside
+    return not inside and depth == 0
 
 
 def end_anchored(pattern):
     # Removing a literal escaped dollar leaves a dangling escape, rejected by common_pattern.
-    return len(pattern) <= 1024 and pattern.endswith('$') and common_pattern(pattern[:-1])
+    return len(pattern) <= 1024 and pattern.endswith('$') and common_pattern(pattern[:-1], terminal=True)
 
 
 def identifier_block(block):

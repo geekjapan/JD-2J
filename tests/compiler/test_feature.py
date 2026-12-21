@@ -377,7 +377,12 @@ public class Catalog {
         self.check_identifiers(old, (('unit/42$', 'text=42'), ('unit/42', 'null'), ('unit/42$/more', 'text=42')))
         with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
             compile_method(capture(pattern), [(pattern, 0)])
-        for invalid in ('/unit/([0-9]+)$/', '/unit/([0-9]+)$$', '(?m)/unit/([0-9]+)$'):
+        for valid in (r'^/unit/([0-9]+)$', r'/unit/([^/|]+)$', r'(\^|\|)$', r'(\Q^|$\E)$', r'(a|b)$'):
+            self.assertTrue(feature.end_anchored(valid), valid)
+        for invalid in (
+            '/unit/([0-9]+)$/', '/unit/([0-9]+)$$', '(?m)/unit/([0-9]+)$',
+            '/unit/^([0-9]+)$', '/v/([0-9]+)|/u/([0-9]+)$',
+        ):
             with self.subTest(pattern=invalid), self.assertRaisesRegex(Rejected, 'semantic_mismatch'):
                 compile_method(capture(invalid), [(invalid, 34)])
 

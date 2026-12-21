@@ -49,7 +49,14 @@ def reviewed(cache, path, key):
     return digest, lab.read_observation(raw)
 
 
-def assigned(key, row, entry):
+def anchored_identifier(item):
+    return item['entry'] == 'getFID' and any(feature.end_anchored(p) for p, _ in item['patterns'])
+
+
+def assigned(key, row, item):
+    entry = item['entry']
+    if anchored_identifier(item) != (key == END_ANCHORS):
+        return False
     if key == CRAWLER_STATUS:
         return row['kind'] == 'DecrypterPlugin' and row['level'] in ('L1', 'L2', 'L4') and entry == 'isOffline'
     if key == END_ANCHORS:
@@ -57,6 +64,11 @@ def assigned(key, row, entry):
     return row['level'] == key.removesuffix('-identifiers') and (
         key == row['level'] or (row['kind'] == 'HostPlugin' and entry == 'getFID')
     )
+
+
+def check_anchor_cases(item, java):
+    if anchored_identifier(item) and [r['scalar']['kind'] for r in java] != ['text', 'text', 'null', 'null']:
+        raise Rejected('invalid_anchor_cases')
 
 
 def check_scope(study, records, rights, level, *, prior_l2=None):
@@ -81,7 +93,7 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
             not row
             or owner in checked
             or (prior_l2 is not None and owner in prior_l2)
-            or not assigned(key, row, entry)
+            or not assigned(key, row, item)
             or row['scope']
             or row['rights']['decision'] != 'needs-method-review'
             or item['sha256'] != row['source']['sha256']
@@ -113,19 +125,15 @@ def check_scope(study, records, rights, level, *, prior_l2=None):
             raise Rejected('duplicate_case')
         for case in item['cases']:
             validate_case(item, case, status_probe=key == CRAWLER_STATUS)
-        if entry == 'getFID':
-            anchored = any(feature.end_anchored(p) for p, _ in item['patterns'])
-            if anchored != (key == END_ANCHORS):
-                raise Rejected('unapproved_feature')
-            if anchored:
-                urls = [case['url'] for case in item['cases']]
-                if (
-                    item['registered'] is not None
-                    or len(urls) != 4
-                    or any(' ' in url for url in urls)
-                    or not urls[2].startswith(tuple(urls[:2]))
-                ):
-                    raise Rejected('invalid_cases')
+        if key == END_ANCHORS:
+            urls = [case['url'] for case in item['cases']]
+            if (
+                item['registered'] is not None
+                or len(urls) != 4
+                or any(' ' in url for url in urls)
+                or not urls[2].startswith(tuple(urls[:2]))
+            ):
+                raise Rejected('invalid_cases')
         if key == CRAWLER_STATUS and (
             item['origins'] != ['https://fixture.invalid']
             or item['patterns'] != []
@@ -306,6 +314,7 @@ def read_references(item, folder):
             raise
         java.append(record)
         responses.append(receipt)
+    check_anchor_cases(item, java)
     return java, responses, steps
 
 
@@ -444,6 +453,7 @@ def finalize(study, outcomes):
         equal = generated
         if not n or len(record['java']) != n:
             raise Rejected('missing_reference')
+        check_anchor_cases(item, record['java'])
         for rt, cases in tests.items():
             if len(cases) != n:
                 raise Rejected('missing_outcome')

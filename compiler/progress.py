@@ -46,7 +46,7 @@ def combine(records, groups, entry_map):
             row = records.get(owner)
             if (
                 not row
-                or not cohort.assigned(key, row, item['entry'])
+                or not cohort.assigned(key, row, item)
                 or row['scope']
                 or owner in selected
                 or row['rights']['decision'] != 'needs-method-review'

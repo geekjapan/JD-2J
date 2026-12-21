@@ -118,7 +118,7 @@ class Progress(unittest.TestCase):
     def add_identifiers(self, rank, level):
         owner = f'owner{rank}'
         plan, report = self.studies['L2']
-        item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='getFID')
+        item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='getFID', patterns=[])
         self.records[owner] = dict(
             self.records['owner2'], source=dict(sha256=owner), level=level, priority=level, rank=rank
         )
@@ -217,14 +217,29 @@ class Progress(unittest.TestCase):
         self.add_status_study()
         owner = 'owner8'
         self.records[owner] = dict(self.records['owner5'], source=dict(sha256=owner), rank=8)
-        plan, report = self.studies['L3-identifiers']
-        item = dict(plan['entries'][0], owner=owner, sha256=owner)
-        self.studies['end-anchors'] = dict(entries=[item]), dict(report, results={owner: report['results']['owner5']})
+        item = dict(
+            owner=owner, entry='getFID', sha256=owner, patterns=[['/u/([0-9]+)$', 34]],
+            cases=['/u/1', '/u/23', '/u/1x', '/other'],
+        )
+        java = [
+            dict(requests=[], scalar=dict(kind='text' if value else 'null', value=value))
+            for value in ('1', '23', '', '')
+        ]
+        trials = [dict(status='equal', result=event) for event in java]
+        plan = dict(entries=[item])
+        results = {owner: dict(conversion='generated', java=java, variants=dict(dsl=trials, wasm=trials))}
+        self.studies['end-anchors'] = plan, dict(results=results, summary=cohort.finalize(plan, results))
         summary, details, _ = progress.combine(self.records, self.studies, self.prior)
         self.assertEqual((summary['total']['before'], summary['total']['verified']), (7, 8))
         self.assertTrue(details['owner7']['before'])
         self.assertFalse(details[owner]['before'])
         self.assertEqual(details[owner]['methods'], ['getFID'])
+        with patch.dict(item, patterns=[]), self.assertRaisesRegex(Rejected, 'invalid_assignment'):
+            progress.combine(self.records, self.studies, self.prior)
+        with patch.dict(java[0], scalar=dict(kind='null', value='')), self.assertRaisesRegex(
+            Rejected, 'invalid_anchor_cases'
+        ):
+            progress.combine(self.records, self.studies, self.prior)
         del self.studies['crawler-status']
         with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
             progress.combine(self.records, self.studies, self.prior)
