@@ -36,7 +36,12 @@ jobs:
           distribution: temurin
           java-version: '21.0.13'
       - run: python scripts/test/check.py
+        # setup-python adds its own pkg-config search path. Use system defaults for native inputs.
+        env:
+          PKG_CONFIG_PATH: ''
       - name: Test CLI, browser and desktop
+        env:
+          PKG_CONFIG_PATH: ''
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
@@ -49,6 +54,8 @@ jobs:
             python scripts/test/interface.py
           fi
       - name: Check signed portable archive locally
+        env:
+          PKG_CONFIG_PATH: ''
         shell: bash
         run: |
           python -m tools.notices --prepare
