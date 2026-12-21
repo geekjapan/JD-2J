@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from compiler import batch, cohort, coverage, dashboard, entries, survey
+from compiler import batch, classes, cohort, coverage, dashboard, entries, survey
 from compiler.lower import Rejected
 
 
@@ -157,7 +157,7 @@ def combine(records, groups, entry_map):
 def run(
     cache, inventory, ledger, edges, comparison, review, l1, l2, destination,
     identifiers=None, extended_identifiers=None, crawler_status=None, end_anchors=None, resume_policy=None,
-    chunk_policy=None, inherited_capture=None,
+    chunk_policy=None, inherited_capture=None, class_audit=False,
 ):
     plans = {} if identifiers is None else {cohort.IDENTIFIERS: identifiers}
     if extended_identifiers is not None:
@@ -184,6 +184,8 @@ def run(
         if chunk_policy is None:
             raise Rejected('incomplete_comparison')
         plans[cohort.INHERITED] = inherited_capture
+    if class_audit and inherited_capture is None:
+        raise Rejected('incomplete_comparison')
     os.umask(0o077)
     low = destination.with_name(destination.name + '-entries')
     high = destination.with_name(destination.name + '-l2')
@@ -209,7 +211,7 @@ def run(
     fresh = destination.with_name(destination.name + '-baseline')
     repeat_baseline(cache, inventory, ledger, comparison, fresh)
     inputs = cache, inventory, ledger, edges, fresh
-    mapped = entries.run(*inputs, review, l1, low)
+    mapped = entries.run(*inputs, review, l1, low, all_receivers=class_audit)
     latest = cohort.run(*inputs, l2, current[0], high, 'L2')
     runs = [
         ('L1', previous, low.with_name(low.name + '-regression'), mapped['summary']['regression']),
@@ -246,13 +248,18 @@ def run(
     ):
         raise Rejected('changed_receipt')
     summary, details, page = combine(records, groups, mapped['entries'])
+    if class_audit:
+        pin = batch.read(batch.DATA / 'classes.json')['sha256']
+        summary['classes'] = classes.inventory(
+            records, entries.declarations(low), details, mapped, groups, analysis['snapshot'], pin
+        )
     if summary['total']['verified'] <= summary['total']['before']:
         raise Rejected('no_new_features')
     destination.mkdir(mode=0o700)
     with (destination / 'index.json').open('x', encoding='utf-8') as out:
         json.dump(
             dict(
-                schema='coverage/2',
+                schema='coverage/3' if class_audit else 'coverage/2',
                 snapshot=analysis['snapshot'],
                 summary=summary,
                 records=details,
@@ -291,6 +298,7 @@ if __name__ == '__main__':
                         help='add signed chunk values by synthetic category after --resume-policy')
     parser.add_argument('--inherited-capture', type=Path, action=StudyPath,
                         help='compare a reviewed parent method on each approved child after --chunk-policy')
+    parser.add_argument('--class-audit', action='store_true', help='assess all effective slots after --inherited-capture')
     try:
         print(json.dumps(run(**vars(parser.parse_args())), sort_keys=True))
     except Rejected as error:

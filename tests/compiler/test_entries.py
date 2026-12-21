@@ -4,8 +4,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from compiler import entries
+from compiler import classes, entries
 from compiler.driver import ROOT
 from compiler.lower import Rejected
 
@@ -169,6 +170,28 @@ public class Own extends Parent {
         self.assertEqual(self.points[0]['position'], '8:5')
         self.records[self.owner]['parents'].pop()
         self.assertRaises(Rejected, entries.resolve, self.records, self.classes)
+
+    def test_class_inventory(self):
+        self.records[self.owner]['level'] = 'L4'
+        self.assertEqual(entries.resolve(self.records, self.classes), {})
+        slots = {self.owner: self.points}
+        details = {self.owner: dict(kind='HostPlugin', rights='needs-method-review', inputs=2, methods=['example'],
+                                    entry_generated=1, entry_refused=0)}
+        review = dict(revision='r1')
+        groups = {'synthetic': {'cases': ['match', 'fail']}}
+        proof = classes.digest([review, slots, self.index, details, groups])
+
+        def audit():
+            return classes.inventory(self.records, self.classes, details, self.index, groups, review, proof)
+
+        for target, field, value in ((review, 'revision', 'r2'), (details[self.owner], 'inputs', 3),
+                                     (groups['synthetic'], 'cases', ['match']), (self.points[0], 'position', '1:2')):
+            with patch.dict(target, {field: value}), self.assertRaisesRegex(Rejected, 'changed_class_inventory'):
+                audit()
+        result = audit()
+        self.assertEqual(result['matched'], 0)
+        self.assertEqual(result['kinds']['HostPlugin']['java_unmeasured'], 1)
+        self.assertEqual(details[self.owner]['class_audit']['status'], 'incomplete')
 
     def test_entry_approval(self):
         def allowed(selection):

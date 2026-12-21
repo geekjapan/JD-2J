@@ -1,0 +1,15 @@
+{
+  "sha256": "e09a247cb543b5bdc6199074ec2dac704cf28cc264a140699004232c1db54ee7",
+  "synthetic": {
+    "crawler": {
+      "dsl": "6e02b6dafd868eb191fc205c3bb37b99ddf769d1df709871cc4906f48a766608",
+      "java": "55f74bc194c621ecf65d1bd9789933097d6850c80db3821f2336c196897a9e3e",
+      "wasm": "f7a782894c6108e6d69a1873a7f1ac8695987dc2b445f9f50a8c2c9c83751800"
+    },
+    "hoster": {
+      "dsl": "9a6b7d7951b64adfdb7471954cfec082ffea48bf9b776b858de9f705b01a1435",
+      "java": "fadc31739293c90bac7c2da53ee66e58bf18739d55fd08d3911bb95fda6e9e27",
+      "wasm": "3d0a7649c2c1ccbd2029b423ad20bd81a72be72483f034515adf6e6ba592295c"
+    }
+  }
+}
