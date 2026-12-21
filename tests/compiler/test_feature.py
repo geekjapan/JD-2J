@@ -240,7 +240,9 @@ public class Regex extends org.appwork.utils.Regex {
         files = self.regex_fixture({
             'jd/plugins/DownloadLink.java': """
 package jd.plugins;
-public record DownloadLink(String getPluginPatternMatcher) {}
+public record DownloadLink(String getPluginPatternMatcher) {
+    public void setUrlDownload(String value) {}
+}
 """,
         })
         code = """
@@ -302,6 +304,10 @@ public class Catalog {
             ),
         ):
             program = compile_case(body, reviewed, declarations, result_expr)
+            steps = program['functions'][0]['body']
+            self.assertEqual([s['op'] for s in steps], ['let', 'if', 'observe.optional', 'return'])
+            self.assertEqual(steps[1]['args'][0]['op'], 'is.null')
+            self.assertEqual(steps[1]['body'][0]['args'][0]['op'], 'capture')
             raw, dsl, _ = generate(self.compiler, program)
             binaries = (('dsl', dsl), ('wasm', wasm(self.compiler, raw)))
             for path, expected in (
@@ -333,6 +339,13 @@ public class Catalog {
             compile_case('if (id == null) ' + fallback, patterns[:1])
         with self.assertRaisesRegex(Rejected, 'unreviewed_pattern'):
             compile_case(early, patterns, fields)
+        with self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
+            compile_case(
+                'if (id == null) { link.setUrlDownload("https://fixture.invalid/changed"); '
+                'return new Regex(link.getPluginPatternMatcher(), OTHER).getMatch(0); }',
+                compiled,
+                fields,
+            )
         for body in ('if (link != null) return id;', 'if (id == null) id = null;'):
             with self.subTest(body=body), self.assertRaisesRegex(Rejected, 'unsupported_syntax'):
                 compile_case(body, patterns[:1])

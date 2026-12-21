@@ -232,6 +232,9 @@ class Feature(Lower):
 
     def statement(self, src, env):
         kind, _, _, *a = src
+        if self.method_name == 'getFID':
+            # A write to the link could hide in a branch the reviewed inputs never take.
+            require(kind in ('VARIABLE', 'IF', 'RETURN'), src, 'unsupported_syntax')
         if kind == 'RETURN' and self.method_name not in ('decryptIt', 'requestFileInformation'):
             if a[0][0] == 'NULL_LITERAL':
                 return [emit(src, 'observe.null'), emit(src, 'return')]
