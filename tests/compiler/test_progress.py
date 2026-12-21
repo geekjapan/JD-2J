@@ -175,6 +175,52 @@ class Progress(unittest.TestCase):
         for previous, extra in [(None, ['L3', 'L4']), ('L2', ['L3'])]:
             with self.subTest(extra=extra), self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
                 progress.run(*([None] * 9), identifiers=previous, extended_identifiers=extra)
+        with self.assertRaisesRegex(Rejected, 'incomplete_comparison'):
+            progress.run(*([None] * 9), identifiers='L2', crawler_status='status')
+
+    def test_repeated_owner_stops_before_replay(self):
+        def review(cache, path, key):
+            owner = 'L1' if key == 'crawler-status' else key
+            return 'digest', dict(entries=[dict(owner=owner)])
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(progress.survey, 'private_output'),
+            patch.object(progress.survey, 'inspect', return_value=dict(records=range(1782))),
+            patch.object(progress.survey, 'totals', return_value=dict(levels={
+                'L2': dict(HostPlugin=625, DecrypterPlugin=305)
+            })),
+            patch.object(cohort, 'reviewed', side_effect=review),
+            patch.object(progress, 'repeat_baseline') as replay,
+        ):
+            root = Path(directory)
+            with self.assertRaisesRegex(Rejected, 'invalid_assignment'):
+                progress.run(*([root] * 9), identifiers=root, extended_identifiers=[root, root], crawler_status=root)
+            replay.assert_not_called()
+
+    def test_crawler_status_is_separate_from_l1_history(self):
+        self.add_identifiers(4, 'L2')
+        self.add_identifiers(5, 'L3')
+        self.add_identifiers(6, 'L4')
+        owner = 'owner7'
+        row = dict(self.records['owner1'], source=dict(sha256=owner), rank=7, kind='DecrypterPlugin')
+        self.records[owner] = row
+        self.prior[owner] = dict(self.prior['owner1'], source=row['source'], tested_methods=[], entries=[])
+        plan, report = self.studies['L1']
+        item = dict(plan['entries'][0], owner=owner, sha256=owner, entry='isOffline')
+        self.studies['crawler-status'] = dict(entries=[item]), dict(report, results={owner: report['results']['owner1']})
+        summary, details, _ = progress.combine(self.records, self.studies, self.prior)
+        self.assertEqual((summary['total']['before'], summary['total']['verified']), (6, 7))
+        self.assertTrue(details['owner6']['before'])
+        self.assertFalse(details[owner]['before'])
+        self.assertEqual(details[owner]['methods'], ['isOffline'])
+        self.prior[owner]['tested_methods'] = ['isOffline']
+        with self.assertRaisesRegex(Rejected, 'inconsistent_entries'):
+            progress.combine(self.records, self.studies, self.prior)
+        self.prior[owner]['tested_methods'] = []
+        item['entry'] = 'isSelfhosted'
+        with self.assertRaisesRegex(Rejected, 'invalid_assignment'):
+            progress.combine(self.records, self.studies, self.prior)
 
     def test_missing_or_changed_study(self):
         self.assertRaises(Rejected, progress.combine, self.records, {'L1': self.studies['L1']}, self.prior)

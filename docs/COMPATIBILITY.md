@@ -107,7 +107,7 @@ python3 -m compiler.coverage "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" 
 
 <a id="progress"></a>
 
-## L1・L2 と既存の検査結果をまとめる
+## 選定した機能の検査結果をまとめる
 
 [入口の照合](#entries) と同じ入力を使う。`STUDY` は M11、`L2_STUDY` は追加審査した L2 の非公開の比較計画。承認範囲を変更せず、事前に登録したダイジェストと照合する。出力先は毎回新規にする。
 
@@ -141,3 +141,17 @@ GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$
 ```
 
 `progress-03-l3-identifiers` と `progress-03-l4-identifiers` を加えた11ディレクトリを再生成する。各計画を別のダイジェストで照合し、元の分類に属する Hoster の `getFID` だけを許可する。すでに検証したクラスを追加分へ重ねない。集計の `before` は L2 の追加比較までの累計。L3・L4 のラベルはクラス単位の移植の難しさを表す。単一メソッドの結果で分類を変更したり、Java が不要と判断したりしない。
+
+### Crawler の応答コード判定を含める場合
+
+`--crawler-status` に、個別審査した Crawler の `isOffline` 用計画を指定する。L2・L3・L4 の識別子取得の計画も必要になる。
+
+```sh
+GOPROXY=off python3 -m compiler.progress "$D" "$INVENTORY" "$LEDGER" "$EDGES" "$D/batch-01" "$ENTRY_REVIEW" "$STUDY" "$L2_STUDY" "$D/progress-04" \
+  --identifiers "$IDENTIFIER_STUDY" --extended-identifiers "$L3_IDENTIFIERS" "$L4_IDENTIFIERS" \
+  --crawler-status "$CRAWLER_STATUS_STUDY"
+```
+
+追加するのは L1・L2・L4 の未試験クラスで、応答コードだけを読む宣言に限る。各メソッドで同じ合成本文に 200、403、404、410、502 を順に付け、毎回新しい状態で検査する。隔離した Java はループバックの `/page` を1回だけ GET し、DSL・WASM は同じ応答をメモリから再生する。真偽値、要求内容と回数、応答コード、本文の SHA-256 を照合する。認証や再試行、通常の転送、合成 HTTPS 記録用 API の許可範囲は変更しない。
+
+`progress-04-crawler-status` を含む12ディレクトリを再生成する。各計画の集計前に Java の個別記録から戻り値と通信を再照合する。`before` は L3・L4 の識別子取得を含む検証までの累計。M13 の L1 入口調査で当時試験したメソッドはそのまま保持する。

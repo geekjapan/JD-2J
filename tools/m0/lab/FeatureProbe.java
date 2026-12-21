@@ -57,7 +57,8 @@ public final class FeatureProbe {
         Object value;
         switch (method) {
             case "isSelfhosted", "isOffline" -> {
-                browser.addAllowedResponseCodes(404);
+                if (method.equals("isOffline")) browser.addAllowedResponseCodes(403, 404, 410, 502);
+                else browser.addAllowedResponseCodes(404);
                 browser.getPage("http://127.0.0.1:" + port + "/page");
                 value = call(plugin, method, new Class<?>[]{Browser.class}, browser);
             }

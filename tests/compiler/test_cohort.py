@@ -145,6 +145,39 @@ class Cohort(unittest.TestCase):
         with self.assertRaises(Rejected):
             cohort.check_scope(plan, records, rights, 'L5')
 
+    def test_crawler_status_scope(self):
+        plan, records, rights = sample()
+        item = next(e for e in plan['entries'] if e['entry'] == 'isOffline')
+        first = item['cases'][0]
+        cases = [dict(first, page=dict(first['page'], code=n)) for n in (200, 403, 404, 410, 502)]
+        owner = item['owner']
+
+        def check(**changes):
+            selected = dict(plan, entries=[dict(item, **changes)])
+            return cohort.check_scope(selected, records, rights, 'crawler-status')
+
+        for level in ('L1', 'L2', 'L4'):
+            records[owner]['level'] = level
+            self.assertIn(owner, check(cases=cases))
+        for change in (
+            dict(entry='isSelfhosted'), dict(kind='hoster'), dict(origins=['https://alternate.invalid']),
+            dict(patterns=[['test', 0]]), dict(registered=['test', 0]),
+        ):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                check(cases=cases, **change)
+        other_body = dict(first, page=dict(first['page'], body='other'))
+        for invalid in (cases[:-1], cases[::-1], cases + [first], [other_body, *cases[1:]]):
+            with self.assertRaises(Rejected):
+                check(cases=invalid)
+        for code in (403.0, 301, 401, 429, 500):
+            with self.subTest(code=code), self.assertRaises(Rejected):
+                check(cases=[first, dict(first, page=dict(first['page'], code=code)), *cases[2:]])
+        with self.assertRaises(Rejected):
+            cohort.validate_case(item, cases[1])
+        records[owner]['level'] = 'L3'
+        with self.assertRaises(Rejected):
+            check(cases=cases)
+
     def test_pin_before_execution(self):
         with TemporaryDirectory() as tmp, patch('compiler.cohort.launch') as launch:
             root = Path(tmp).resolve()
@@ -173,7 +206,7 @@ class Cohort(unittest.TestCase):
             study = root / 'identifiers'
             study.write_bytes(b'{"entries":[]}')
             digest = cohort.batch.digest(study)
-            pins = {'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest}
+            pins = {'entries': 'a' * 64, 'L2': 'b' * 64, 'L2-identifiers': digest, 'crawler-status': 'c' * 64}
             args = root, root, root, root, root, study, digest, root / 'new'
             with patch.object(cohort.batch, 'read', return_value=pins):
                 for key in pins:
@@ -358,6 +391,13 @@ class Cohort(unittest.TestCase):
                     self.assertEqual(len(result['java']), 2)
                     self.assertEqual(result['position'], '1:2')
                     self.assertTrue(all(t['status'] == 'not-run' for t in result['variants']['dsl']))
+                    cohort.check_references(item, root, result)
+                    for key, value in [('responses', [[]]), ('java', result['java'][:1])]:
+                        with self.assertRaisesRegex(Rejected, 'changed_receipt'):
+                            cohort.check_references(item, root, dict(result, **{key: value}))
+                    result['responses'][0][0]['code'] = 410
+                    with self.assertRaisesRegex(Rejected, 'changed_receipt'):
+                        cohort.check_references(item, root, result)
                 else:
                     with self.assertRaises(Rejected):
                         cohort.prepare(item, source, root)
