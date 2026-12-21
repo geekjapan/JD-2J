@@ -2,6 +2,8 @@ package network
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -91,10 +93,32 @@ func TestAuthorizedSingleSend(t *testing.T) {
 	if _, err := c.Get(srv.URL); err == nil {
 		t.Fatal("closed connection succeeded")
 	}
-	if checks.Load() != 2 || requests.Load() != 2 {
+	if checks.Load() != 4 || requests.Load() != 2 {
 		t.Fatalf("%d requests after %d authorizations", requests.Load(), checks.Load())
 	}
-	if _, err := c.Get(srv.URL); !errors.Is(err, ErrDenied) || checks.Load() != 3 || requests.Load() != 2 {
+	if _, err := c.Get(srv.URL); !errors.Is(err, ErrDenied) || checks.Load() != 5 || requests.Load() != 2 {
 		t.Fatal("lost revocation", err)
+	}
+}
+
+func TestRevokedDuringTLS(t *testing.T) {
+	var revoked, sent atomic.Bool
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { sent.Store(true) }))
+	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		revoked.Store(true)
+		return nil, nil
+	}}
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	c := Client(Policy{FixtureOrigin: srv.URL, FixtureRoots: roots, Reauthorize: func(*url.URL) bool { return !revoked.Load() }})
+	defer c.CloseIdleConnections()
+	res, err := c.Get(srv.URL)
+	if res != nil {
+		res.Body.Close()
+	}
+	if !errors.Is(err, ErrDenied) || !revoked.Load() || sent.Load() {
+		t.Fatal("revoked during handshake", err)
 	}
 }

@@ -46,7 +46,7 @@ func fixture(t *testing.T) (Policy, []byte) {
 	}
 	now := time.Now().Unix()
 	url := origin + "/item/a"
-	d := draft{Plugin: m.ID, Runtime: "dsl", Sequence: 1, Issued: now - 10, Expires: now + 60, Rollout: 100, Revision: 1,
+	d := Draft{Plugin: m.ID, Runtime: "dsl", Sequence: 1, Issued: now - 10, Expires: now + 60, Rollout: 100, Revision: 1,
 		Tree: api.Sum(nil), Head: strings.Repeat("1", 40), Pull: 1, Review: api.Sum(data), Digest: api.Sum(data),
 		License: "local test only", Input: url, Expected: url, Payload: data}
 	raw, err := json.Marshal(d)
@@ -178,8 +178,48 @@ func TestRegistryFetch(t *testing.T) {
 }
 
 func TestCurrent(t *testing.T) {
-	d := draft{Issued: 10, Expires: 20}
+	d := Draft{Issued: 10, Expires: 20}
 	if d.current(9) || !d.current(10) || !d.current(19) || d.current(20) {
 		t.Fatal("validity interval")
+	}
+}
+
+func TestSignedCrawlerScope(t *testing.T) {
+	policy, raw := fixture(t)
+	d, _, err := policy.open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Key = pub
+	for _, kind := range []string{"expanded", ir.ObservationVersion, ir.InspectionVersion, ir.FeatureVersion} {
+		t.Run(kind, func(t *testing.T) {
+			p, err := dsl.Parse(d.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "expanded" {
+				p.Manifest.Permissions.Features = []string{"download", "links"}
+			} else {
+				p.Schema = kind
+			}
+			modified := d
+			modified.Payload, err = dsl.Encode(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			modified.Digest = api.Sum(modified.Payload)
+			body, err := modified.encode(p.Manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := download.Installed{Sequence: d.Sequence, Highest: d.Revision, Signed: append(ed25519.Sign(key, body), body...)}
+			if _, _, err := policy.Current(state); err == nil {
+				t.Fatal("signature admitted unsupported permissions or loader")
+			}
+		})
 	}
 }

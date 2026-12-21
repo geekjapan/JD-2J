@@ -140,7 +140,8 @@ func Open(dir string, opt Options) (*Engine, error) {
 		path = "/" + path
 	}
 	u := url.URL{Scheme: "file", Path: path}
-	db, err := sql.Open("sqlite", u.String()+"?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
+	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
+	db, err := sql.Open("sqlite", u.String()+"?_txlock=exclusive&_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, ErrDisk
 	}
@@ -190,14 +191,17 @@ func (e *Engine) Close() error {
 const confirmedURL = "jd2j:confirmed:"
 
 func (e *Engine) Add(spec Spec) (Job, error) {
-	return e.add(spec, false)
+	return e.add(spec, 0)
 }
 
-func (e *Engine) AddConfirmed(spec Spec) (Job, error) {
-	return e.add(spec, true)
+func (e *Engine) AddConfirmed(spec Spec, approveBy int64) (Job, error) {
+	if approveBy <= 0 {
+		return Job{}, api.Expired
+	}
+	return e.add(spec, approveBy)
 }
 
-func (e *Engine) add(spec Spec, confirmed bool) (Job, error) {
+func (e *Engine) add(spec Spec, approveBy int64) (Job, error) {
 	if err := spec.Validate(); err != nil {
 		return Job{}, err
 	}
@@ -207,11 +211,24 @@ func (e *Engine) add(spec Spec, confirmed bool) (Job, error) {
 	if spec.Parts == 0 {
 		spec.Parts = 1
 	}
-	if confirmed {
-		spec.URL = confirmedURL + spec.URL
-	}
 	id := rand.Text()
-	if err := enqueue(e.db, id, spec); err != nil {
+	if approveBy != 0 {
+		tx, err := e.beginWrite()
+		if err != nil {
+			return Job{}, ErrDisk
+		}
+		defer tx.Rollback()
+		spec.URL = confirmedURL + spec.URL
+		if err := enqueue(tx, id, spec); err != nil {
+			return Job{}, err
+		}
+		if time.Now().UnixMilli() >= approveBy {
+			return Job{}, api.Expired
+		}
+		if tx.Commit() != nil {
+			return Job{}, ErrDisk
+		}
+	} else if err := enqueue(e.db, id, spec); err != nil {
 		return Job{}, err
 	}
 	return e.Get(id)

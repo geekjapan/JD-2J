@@ -191,6 +191,24 @@ async function run() {
   click(id("composer").querySelector(".primary"));
   await review("alias.bin",true,true);
   await until("alias",()=>id("composer").hidden && id("finished").textContent==="2");
+  if (config.origin.startsWith("https://")) {
+    for (const answer of ["discard","confirm"]) {
+      click(id("add"));
+      mapped.url.value=config.origin+"/item/alpha";
+      mapped.name.value="crawler.bin";
+      mapped.plugin.value="test-link.dsl";
+      mapped.plugin.dispatchEvent(new Event("change"));
+      check(mapped.plugin.value==="test-link.dsl" && id("use-site").hidden);
+      click(id("composer").querySelector(".primary"));
+      await until("crawler-plan",()=>id("proposal").open);
+      const text=id("plan-details").textContent;
+      check(["crawler.bin",config.origin,"test-link.dsl","配布連番1","再開時は先頭から"].every(part=>text.includes(part)));
+      check(!text.includes("/item/") && !text.includes("/v1/") && id("finished").textContent==="2");
+      click(id(answer));
+      await until("crawler-answer",()=>!id("proposal").open && !id("add").hasAttribute("aria-busy"));
+    }
+    await until("crawler-complete",()=>id("finished").textContent==="3");
+  }
   await page("settings");
   const confirm=window.confirm;
   window.confirm=()=>true;

@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from interface import fixture, test_clients
+from interface import channel, fixture, test_clients
 from native import exercise, verify_native
 from tools.distribution import (
     EXE,
@@ -231,12 +231,35 @@ def rehearsal(folder, verifier):
     rejects(key, review(key))
 
 
-def check_updates(binary):
+def check_updates(binaries):
     sys.path.insert(0, str(ROOT / 'tests/compiler'))
-    from test_distribution import Distribution
+    from test_distribution import Distribution, ORIGIN
 
     class Extracted(Distribution):
-        candidate = binary
+        candidate = binaries['pluginctl']
+
+        def exercise(self, runtime):
+            super().exercise(runtime)
+            folder = self.root / ('queue-' + runtime)
+            slot = 'fixture-mapper.' + runtime
+            env = dict(os.environ, PATH='', JAVA_HOME='')
+            args = [binaries['daemon'], '-dir', folder, '-crawler', f'{slot},{ORIGIN},{self.public}']
+            with channel(args, folder, env) as daemon:
+                with channel([binaries['cli'], 'remote', daemon.line()], folder, env) as peer:
+                    daemon.grant(json.loads(peer.line())['code'])
+                    self.assertEqual(json.loads(peer.line()), {'role': 'admin'})
+                    self.assertEqual(peer.command('settings')['crawlers'], {slot: ORIGIN})
+                    plan = peer.command('plan ' + json.dumps(dict(url=ORIGIN + '/old/check', plugin=slot)))
+                    self.assertEqual((plan['origin'], plan['plugin'], plan['sequence']), (ORIGIN, slot, '3'))
+                    self.assertEqual((plan['method'], plan['parts'], plan['resume']), ('GET', 1, False))
+                    self.assertNotIn('url', plan)
+                    self.assertEqual(peer.command('discard'), {})
+                    self.assertEqual(peer.command('list'), [])
+                    peer.send('quit')
+                    self.assertEqual(peer.proc.wait(timeout=10), 0)
+                daemon.send('stop')
+                self.assertEqual(daemon.proc.wait(timeout=15), 0)
+            print(f'packaged-plan {runtime} rollback=3 discard=ok jobs=0', flush=True)
 
     suite = unittest.TestSuite([Extracted('test_crawler_registry')])
     result = unittest.TextTestRunner().run(suite)
@@ -325,7 +348,7 @@ def unpack(root, archive, head):
     binaries = {name: folder / (Path(path).name + EXE) for name, path in PROGRAMS.items()}
     with fixture(root, binaries) as runner:
         test_clients(root, runner, binaries)
-    check_updates(binaries['pluginctl'])
+    check_updates(binaries)
     return len(sbom['components'])
 
 

@@ -156,12 +156,29 @@ func (t *transport) dialContext(ctx context.Context, network, address string) (n
 	return nil, ErrUnavailable
 }
 
+// Each authorized request has a dedicated connection. Check again after DNS and while TLS is negotiating.
+type requestTarget struct{}
+type authorizedConn struct {
+	net.Conn
+	check func() bool
+}
+
+func (c authorizedConn) Write(b []byte) (int, error) {
+	if !c.check() {
+		return 0, ErrDenied
+	}
+	return c.Conn.Write(b)
+}
+
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Host != "" && req.Host != req.URL.Host {
 		return nil, ErrDenied
 	}
 	if err := t.policy.Check(req.URL); err != nil {
 		return nil, err
+	}
+	if t.policy.Reauthorize != nil {
+		req = req.WithContext(context.WithValue(req.Context(), requestTarget{}, *req.URL))
 	}
 	return t.base.RoundTrip(req)
 }
@@ -177,6 +194,17 @@ func Client(p Policy) *http.Client {
 		MaxConnsPerHost: p.MaxConnections, MaxResponseHeaderBytes: 1 << 20}
 	// An internal transport retry would bypass the request budget and current grant.
 	if p.Reauthorize != nil {
+		t.base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			target, ok := ctx.Value(requestTarget{}).(url.URL)
+			if !ok {
+				return nil, ErrDenied
+			}
+			conn, err := t.dialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return authorizedConn{conn, func() bool { return p.Reauthorize(&target) }}, nil
+		}
 		t.base.DisableKeepAlives = true
 		t.base.ForceAttemptHTTP2 = false
 		t.base.Protocols = new(http.Protocols)

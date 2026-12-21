@@ -161,7 +161,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, key digest) {
 		jobs, err := s.jobs()
 		s.mu.Lock()
 		record, valid := s.active(key, time.Now())
-		snapshot := s.config.display(s.role(record.actor))
+		snapshot := s.display(s.role(record.actor))
 		s.mu.Unlock()
 		if err != nil || !valid || record.actor == "" {
 			if last == nil {

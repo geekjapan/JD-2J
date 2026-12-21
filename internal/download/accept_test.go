@@ -23,9 +23,12 @@ func intent(origin string) Intent {
 }
 
 func authority(m api.Manifest, revoked *atomic.Bool) Authority {
-	return func(principal, plugin string) (api.Grant, bool) {
+	return func(principal string, intent Intent, _ Lookup) (api.Grant, error) {
 		g := api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: m.Limits}
-		return g, principal == "alice" && plugin == m.ID && !revoked.Load()
+		if principal != "alice" || intent.Manifest.ID != m.ID || revoked.Load() {
+			return api.Grant{}, api.Denied
+		}
+		return g, nil
 	}
 }
 
@@ -213,12 +216,12 @@ func TestConsolePlanRollbackAndExpiry(t *testing.T) {
 	dir := private(t)
 	opt := Options{Authority: authority(x.Manifest, &atomic.Bool{})}
 	e := openTest(t, dir, srv, opt)
-	original, err := e.AddPlan("alice", x, 3)
+	original, err := e.AddPlan("alice", x, 3, 0)
 	if err != nil || original.Priority != 3 {
 		t.Fatal("console plan", err)
 	}
 	for range 3 {
-		if _, err = e.AddPlan("alice", x, 0); !errors.Is(err, ErrCollision) {
+		if _, err = e.AddPlan("alice", x, 0, 0); !errors.Is(err, ErrCollision) {
 			t.Fatal("duplicate plan", err)
 		}
 	}
@@ -249,7 +252,7 @@ func TestConsolePlanRollbackAndExpiry(t *testing.T) {
 	if _, err = e.Control(original.ID, "cancel"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = e.AddPlan("alice", x, 3); err != nil {
+	if _, err = e.AddPlan("alice", x, 3, 0); err != nil {
 		t.Fatal("could not register a new plan", err)
 	}
 }
@@ -297,5 +300,51 @@ func TestUpgradeV1(t *testing.T) {
 	var n int
 	if err := e.db.QueryRow("SELECT count(*) FROM operations").Scan(&n); err != nil || n != 0 {
 		t.Fatal(err)
+	}
+}
+
+func TestApprovalExpiresBehindReader(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	dir := private(t)
+	x := intent(srv.URL)
+	reader := openTest(t, dir, srv, Options{})
+	started := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(started) })
+	base := authority(x.Manifest, new(atomic.Bool))
+	e := openTest(t, dir, srv, Options{Authority: func(principal string, x Intent, current Lookup) (api.Grant, error) {
+		notify()
+		return base(principal, x, current)
+	}})
+	if _, err := reader.db.Exec("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := reader.db.QueryRow("SELECT COUNT(*) FROM jobs").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	approveBy := time.Now().Add(250 * time.Millisecond)
+	go func() {
+		_, err := e.AddPlan("alice", x, 0, approveBy.UnixMilli())
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("admission not reached")
+	}
+	<-time.After(time.Until(approveBy))
+	if _, err := reader.db.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, api.Expired) {
+		t.Fatal("late registration", err)
+	}
+	if _, err := e.AddConfirmed(specFor(x.Plan), approveBy.UnixMilli()); !errors.Is(err, api.Expired) {
+		t.Fatal("late direct registration", err)
+	}
+	if err := e.db.QueryRow("SELECT (SELECT COUNT(*) FROM jobs)+(SELECT COUNT(*) FROM operations)").Scan(&count); err != nil || count != 0 {
+		t.Fatal("stale reservation")
 	}
 }

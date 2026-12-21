@@ -105,7 +105,7 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 			}
 			return 200, jobs
 		case "/v1/settings":
-			return 200, s.config.display(role)
+			return 200, s.display(role)
 		case "/v1/admin":
 			if role != "admin" {
 				s.audit(actor, "admin", 403)

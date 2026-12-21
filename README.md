@@ -22,6 +22,8 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 
 [検査ガイド](docs/NATIVE.md) の JSON を使うと、`pluginctl inspect` でメタデータ、リンク抽出、可用性を通信せずに試せます。検査結果を自動で転送キューに入れることはありません。
 
+署名付きの自作 Crawler を導入し、[デーモンで信頼先を指定](docs/CONSOLE.md)すると、CLI・ブラウザー・デスクトップから利用できます。取得先と保存条件を確認して承認すると、Core が1接続で保存します。更新や復旧後は再承認が必要です。
+
 固定版の1,782候補のうち、[利用区分による分割数の検証](docs/verification/CHUNK_POLICY.md) までに377クラスの379メソッドを合成入力1,241件で検証しました。残り1,405件は未試験です。内訳は権利保留123件、未登録1件、審査済みの比較ケースがないもの1,281件です。クラス全体の互換性と Java の必要性は全件が未測定です。上流由来の変換物は同梱していません。
 
 | 用途 | 入口と仕様 |
@@ -37,6 +39,7 @@ Windows では `go build -o jd2j.exe ./cmd/jd2j` で作成します。一括登�
 - [M4 DSL 実行](docs/verification/M4.md) ・ [M5 変換と比較](docs/verification/M5.md) ・ [M6 WASM](docs/verification/M6.md) ・ [M7 一括検証](docs/verification/M7.md)
 - [M8 操作画面](docs/verification/M8.md) ・ [M9 署名付き更新](docs/verification/M9.md) ・ [M10 Java なしでの実行](docs/verification/M10.md)
 - [第2期計画](docs/PROJECT_PLAN_V2.md) ・ [M11 代表10件の比較](docs/verification/M11.md) ・ [M12 取得計画の承認と保存](docs/verification/M12.md) ・ [M13 L1 の入口調査](docs/verification/M13.md) ・ [M14 L2 と全候補の集計](docs/verification/M14.md) ・ [M15 ベータ版候補の判定](docs/verification/M15.md)
+- [第3期計画](docs/PROJECT_PLAN_V3.md) ・ [M16 署名付き Crawler からの保存](docs/verification/M16.md)
 
 ## M0 で分かったこと
 

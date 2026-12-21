@@ -37,7 +37,7 @@ func (policy Policy) fetch(ctx context.Context, origin string, netPolicy network
 	defer c.CloseIdleConnections()
 	c.Timeout = 30 * time.Second
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/"+policy.slot()+".jd2j", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/"+policy.Slot()+".jd2j", nil)
 	if err != nil {
 		return nil, api.Invalid
 	}
@@ -52,9 +52,9 @@ func (policy Policy) fetch(ctx context.Context, origin string, netPolicy network
 	return Read(res.Body)
 }
 
-func (policy Policy) slot() string { return policy.Plugin + "." + policy.Runtime }
+func (policy Policy) Slot() string { return policy.Plugin + "." + policy.Runtime }
 
-func invoke(ctx context.Context, p api.Plugin, input string) (string, error) {
+func Invoke(ctx context.Context, p api.Plugin, input string) (string, error) {
 	m := p.Manifest()
 	grant := api.Grant{Pinned: m.Digest(), User: m.Permissions, System: m.Permissions, Limits: ceiling}
 	out, err := broker.Execute(ctx, p, api.Request{API: api.Version, Method: api.CrawlLinks, URL: input}, func() api.Grant { return grant })
@@ -64,14 +64,14 @@ func invoke(ctx context.Context, p api.Plugin, input string) (string, error) {
 	return out.Links[0], nil
 }
 
-func (d draft) current(now int64) bool {
+func (d Draft) current(now int64) bool {
 	return now >= d.Issued && now < d.Expires
 }
 
-func (policy Policy) active(state download.Installed) (draft, api.Plugin, error) {
+func (policy Policy) active(state download.Installed) (Draft, api.Plugin, error) {
 	d, p, err := policy.open(state.Signed)
 	if err != nil || d.Sequence != state.Sequence || d.Revision > state.Highest {
-		return draft{}, nil, api.Denied
+		return Draft{}, nil, api.Denied
 	}
 	return d, p, nil
 }
@@ -88,7 +88,7 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 	if policy.Cohort >= d.Rollout {
 		return api.Unavailable
 	}
-	old, err := db.Installed(ctx, policy.slot())
+	old, err := db.Installed(ctx, policy.Slot())
 	if err != nil {
 		return err
 	}
@@ -118,10 +118,10 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 			next.Previous = current.Digest
 		}
 	}
-	if output, err := invoke(ctx, p, d.Input); err != nil || output != d.Expected {
+	if output, err := Invoke(ctx, p, d.Input); err != nil || output != d.Expected {
 		return api.Denied
 	}
-	return db.Activate(ctx, policy.slot(), old.Sequence, next, func() error {
+	return db.Activate(ctx, policy.Slot(), old.Sequence, next, func() error {
 		if !d.current(time.Now().Unix()) {
 			return api.Expired
 		}
@@ -129,19 +129,25 @@ func (policy Policy) Install(ctx context.Context, db *download.Engine, raw []byt
 	})
 }
 
-func (policy Policy) currentPlugin(ctx context.Context, db *download.Engine) (api.Plugin, []byte, error) {
-	state, err := db.Installed(ctx, policy.slot())
-	if err != nil {
-		return nil, nil, err
-	}
+// Current validates one immutable registry row and returns its exclusive expiry in seconds.
+func (policy Policy) Current(state download.Installed) (api.Plugin, int64, error) {
 	d, p, err := policy.active(state)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	if !d.current(time.Now().Unix()) {
-		return nil, nil, api.Expired
+		return nil, 0, api.Expired
 	}
-	return p, state.Signed, nil
+	return p, d.Expires, nil
+}
+
+func (policy Policy) currentPlugin(ctx context.Context, db *download.Engine) (api.Plugin, []byte, error) {
+	state, err := db.Installed(ctx, policy.Slot())
+	if err != nil {
+		return nil, nil, err
+	}
+	p, _, err := policy.Current(state)
+	return p, state.Signed, err
 }
 
 func (policy Policy) Crawl(ctx context.Context, db *download.Engine, input string) (string, error) {
@@ -149,7 +155,7 @@ func (policy Policy) Crawl(ctx context.Context, db *download.Engine, input strin
 	if err != nil {
 		return "", err
 	}
-	return invoke(ctx, p, input)
+	return Invoke(ctx, p, input)
 }
 
 // Stage writes only to a fresh local directory. Serving it is a separate release decision.
@@ -166,7 +172,7 @@ func (policy Policy) Stage(ctx context.Context, db *download.Engine, dir string)
 		return api.Unavailable
 	}
 	defer root.Close()
-	name := policy.slot() + ".jd2j"
+	name := policy.Slot() + ".jd2j"
 	f, err := root.OpenFile(name+".part", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return api.Unavailable

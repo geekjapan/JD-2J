@@ -15,17 +15,20 @@ import (
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/download"
+	"github.com/geekjapan/JD-2J/internal/network"
+	"github.com/geekjapan/JD-2J/internal/update"
 	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
-func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, assets http.Handler, fixture string) (result error) {
+func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, assets http.Handler, test network.Policy) (result error) {
+	fixture := test.FixtureOrigin
 	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dir := flags.String("dir", ".", "private download directory")
 	addr := flags.String("listen", "127.0.0.1:0", "literal IP and port")
 	cert := flags.String("tls-cert", "", "TLS certificate file")
 	key := flags.String("tls-key", "", "TLS private key file")
-	options := download.Options{Retries: 2}
+	options := download.Options{Retries: 2, FixtureRoots: test.FixtureRoots}
 	flags.Func("fixture-origin", "restrict a local test daemon to one http://127.0.0.1:port origin", func(raw string) error {
 		u, err := Endpoint(raw)
 		if fixture != "" || err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" {
@@ -34,6 +37,10 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		fixture = raw
 		options.RequireFresh = true
 		return nil
+	})
+	crawlers := make(map[string]update.Policy)
+	flags.Func("crawler", "enable an installed ID.RUNTIME,HTTPS_ORIGIN,PUBLIC_KEY_HEX (repeatable)", func(raw string) error {
+		return pinCrawler(crawlers, raw)
 	})
 	flags.IntVar(&options.Jobs, "jobs", 2, "parallel jobs")
 	flags.IntVar(&options.Connections, "connections", 4, "total simultaneous requests")
@@ -74,7 +81,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		listener = tls.NewListener(listener, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}})
 	}
 	var handler *Server
-	options.Authority = func(principal, id string) (api.Grant, bool) { return handler.grant(principal, id) }
+	options.Authority = func(principal string, x download.Intent, current download.Lookup) (api.Grant, error) {
+		return handler.authorize(principal, x, current)
+	}
 	db, err := download.Open(*dir, options)
 	if err != nil {
 		return errors.New("cannot open private queue")
@@ -96,6 +105,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		var err error
 		handler, err = New(db, origin, fixture, assets)
 		if err != nil {
+			return err
+		}
+		if err = handler.configureCrawlers(crawlers); err != nil {
 			return err
 		}
 		handler.stopping = worker.Done()

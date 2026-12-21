@@ -22,8 +22,16 @@ func (e *Engine) Installed(ctx context.Context, slot string) (Installed, error) 
 		signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1048704))`); err != nil {
 		return Installed{}, ErrDisk
 	}
+	return installed(ctx, e.db, slot)
+}
+
+type registryReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func installed(ctx context.Context, db registryReader, slot string) (Installed, error) {
 	var i Installed
-	err := e.db.QueryRowContext(ctx, "SELECT sequence, highest, previous, signed FROM installed WHERE slot=?", slot).
+	err := db.QueryRowContext(ctx, "SELECT sequence, highest, previous, signed FROM installed WHERE slot=?", slot).
 		Scan(&i.Sequence, &i.Highest, &i.Previous, &i.Signed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Installed{}, nil

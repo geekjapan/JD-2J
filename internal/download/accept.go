@@ -2,6 +2,7 @@ package download
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
@@ -16,7 +17,10 @@ import (
 )
 
 // Authority resolves current policy for a Core-authenticated principal, never a plugin claim.
-type Authority func(principal, pluginID string) (api.Grant, bool)
+type Authority func(principal string, intent Intent, current Lookup) (api.Grant, error)
+
+// Lookup reads the same registry snapshot as the queue transaction. Do not retain it.
+type Lookup func(slot string) (Installed, error)
 
 type Effect struct {
 	Kind        string `json:"kind"`
@@ -32,6 +36,7 @@ type Intent struct {
 	Manifest api.Manifest `json:"manifest"`
 	Plan     *api.Plan    `json:"plan,omitempty"`
 	Effect   *Effect      `json:"effect,omitempty"`
+	Trust    string       `json:"trust,omitempty"`
 }
 
 type Receipt struct {
@@ -48,12 +53,18 @@ var currency = regexp.MustCompile(`^[A-Z]{3}$`)
 const acceptedPlan = "jd2j:accepted"
 
 func (e *Engine) check(principal string, x Intent) error {
+	return e.checkWith(e.db, principal, x)
+}
+
+func (e *Engine) checkWith(db registryReader, principal string, x Intent) error {
 	if e.opt.Authority == nil || !api.Identifier(principal) {
 		return api.Denied
 	}
-	g, ok := e.opt.Authority(principal, x.Manifest.ID)
-	if !ok {
-		return api.Denied
+	g, err := e.opt.Authority(principal, x, func(slot string) (Installed, error) {
+		return installed(context.Background(), db, slot)
+	})
+	if err != nil {
+		return err
 	}
 	if (x.Plan == nil) == (x.Effect == nil) {
 		return api.Invalid
@@ -140,10 +151,10 @@ func reserve(db interface {
 }
 
 func (e *Engine) Accept(principal, key string, x Intent) (Receipt, error) {
-	return e.accept(principal, key, x, 0, false)
+	return e.accept(principal, key, x, 0, false, 0)
 }
 
-func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNow bool) (Receipt, error) {
+func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNow bool, approveBy int64) (Receipt, error) {
 	data, err := e.approval(principal, key, x)
 	if err != nil {
 		return Receipt{}, err
@@ -180,7 +191,7 @@ func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNo
 	if !bytes.Equal(data, stored) {
 		return Receipt{}, api.Conflict
 	}
-	if err := e.check(principal, x); err != nil {
+	if err := e.checkWith(tx, principal, x); err != nil {
 		return Receipt{}, err
 	}
 	if changed == 1 && x.Plan != nil {
@@ -193,6 +204,10 @@ func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNo
 		if err = enqueue(tx, receipt.ID, spec); err != nil {
 			return Receipt{}, err
 		}
+	}
+	now := time.Now().UnixMilli()
+	if approveBy != 0 && now >= approveBy || x.Plan != nil && now >= x.Plan.ExpiresMS {
+		return Receipt{}, api.Expired
 	}
 	if tx.Commit() != nil {
 		return Receipt{}, ErrDisk
@@ -223,7 +238,19 @@ func (t *transfer) authorize() (time.Time, error) {
 	t.client = network.Client(network.Policy{
 		FixtureOrigin: t.opt.FixtureOrigin, FixtureRoots: t.opt.FixtureRoots, Origins: x.Manifest.Permissions.Origins, MaxConnections: min(t.opt.Connections, p.Connections),
 		Reauthorize: func(u *url.URL) bool {
-			return t.check(principal, x) == nil && x.Manifest.Permissions.Allows(u.String(), "download")
+			if !x.Manifest.Permissions.Allows(u.String(), "download") || t.check(principal, x) != nil {
+				return false
+			}
+			// A cancel or an update can commit during signature verification. Take one final snapshot.
+			var state string
+			var row *sql.Row
+			if x.Trust != "" {
+				row = t.db.QueryRow(`SELECT state FROM jobs JOIN installed ON slot=? AND CAST(sequence AS TEXT)=?
+					WHERE id=?`, x.Manifest.ID, x.Manifest.Source.Revision, t.job.ID)
+			} else {
+				row = t.db.QueryRow("SELECT state FROM jobs WHERE id=?", t.job.ID)
+			}
+			return row.Scan(&state) == nil && state == "running" && time.Now().UnixMilli() < p.ExpiresMS
 		},
 	})
 	t.raw = p.URL

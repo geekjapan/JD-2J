@@ -471,7 +471,7 @@ func checkControls(t *testing.T, confirmed bool) {
 	ctrl := openTest(t, dir, srv, Options{})
 	enqueue := e.Add
 	if confirmed {
-		enqueue = e.AddConfirmed
+		enqueue = func(spec Spec) (Job, error) { return e.AddConfirmed(spec, time.Now().Add(time.Minute).UnixMilli()) }
 	}
 	j, err := enqueue(Spec{URL: srv.URL, Name: "out", Parts: 2, SHA256: hash(payload)})
 	if err != nil {

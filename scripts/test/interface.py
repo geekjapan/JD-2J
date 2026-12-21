@@ -1,6 +1,7 @@
 """Drive the real CLI, an isolated browser and the platform WebView on one REST contract."""
 
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from http.client import HTTPConnection
 from http.server import HTTPServer, ThreadingHTTPServer
 import json
@@ -29,7 +30,7 @@ BENCHMARKS = ('wide', 'bench', 'native')
 
 class Fixture(Origin):
     def do_GET(self):
-        if self.path == '/file/alpha':
+        if self.path in ('/file/alpha', '/v1/alpha'):
             with self.server.lock:
                 self.server.events.append((self.path, 0, 4, time.monotonic()))
             self.send_response(200)
@@ -195,10 +196,24 @@ def check_cli(cli, url, daemon, folder, runner):
             return current['state'] == 'complete'
 
         eventually(plan_done, 'plugin transfer')
+        if runner.origin.startswith('https://'):
+            slot = 'test-link.dsl'
+            require(peer.command('settings')['crawlers'] == {slot: runner.origin}, 'missing pinned crawler')
+            details = dict(name='crawler.bin', url=runner.origin + '/item/alpha', plugin=slot)
+            for answer in ('discard', 'confirm'):
+                plan = peer.command('plan ' + json.dumps(details))
+                require(
+                    plan['plugin'] == slot and plan['sequence'] == '1' and plan['origin'] == runner.origin
+                    and plan['parts'] == 1 and 'url' not in plan and len(peer.command('list')) == 2
+                    and not any(path == '/v1/alpha' for path, *_ in runner.server.events),
+                    'installed plan before approval',
+                )
+                peer.command(answer)
+            eventually(lambda: peer.command('list')[-1]['state'] == 'complete', 'installed transfer')
         peer.command('site {"name":"library","plugin":"remove"}')
         require(peer.command('settings')['sites'] == {}, 'site removal')
         add('background.bin', '/busy')
-        eventually(lambda: peer.command('next')['jobs'][2]['received'] > 0, 'background task')
+        eventually(lambda: peer.command('next')['jobs'][-1]['received'] > 0, 'background task')
         peer.send('quit')
         require(peer.proc.wait(timeout=10) == 0, 'CLI exit')
 
@@ -530,6 +545,10 @@ def trial(mode, folder, runner, binaries, profile):
     launch = time.perf_counter()
     try:
         with channel(args, folder, runner.env) as daemon:
+            if not packaged and mode not in BENCHMARKS:
+                runner = copy(runner)
+                runner.origin = daemon.line()
+                require(re.fullmatch(r'https://127\.0\.0\.1:[0-9]+', runner.origin), 'missing TLS fixture')
             url = daemon.line()
             require(re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', url), 'listener not ready')
             result = None
@@ -567,9 +586,16 @@ def trial(mode, folder, runner, binaries, profile):
                 )
                 wait_for_cleanup(folder)
                 jobs = runner.call(folder, 'list')
+                expected = ['alias.bin', 'background.bin', 'check.bin']
+                if not packaged:
+                    expected.append('crawler.bin')
+                    require(
+                        (folder / 'crawler.bin').read_bytes() == b'alias'
+                        and sum(path == '/v1/alpha' for path, *_ in server.events) == 1,
+                        'installed transfer did not resolve exactly once',
+                    )
                 require(
-                    len(jobs) == 3
-                    and sorted(job['name'] for job in jobs) == ['alias.bin', 'background.bin', 'check.bin']
+                    sorted(job['name'] for job in jobs) == expected
                     and all(job['state'] == 'complete' for job in jobs)
                     and daemon.proc.poll() is None,
                     'client exit left unfinished work',
@@ -577,7 +603,7 @@ def trial(mode, folder, runner, binaries, profile):
                 print(
                     'packaged-finalized' if packaged else 'interface-finalized',
                     mode,
-                    'complete=3 pending=0',
+                    f'complete={len(expected)} pending=0',
                     flush=True,
                 )
                 runner.check(folder, 'check.bin')

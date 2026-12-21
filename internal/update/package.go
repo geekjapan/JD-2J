@@ -27,7 +27,7 @@ func validID(s string) bool {
 	return id.MatchString(s) && filename.Valid(s)
 }
 
-type draft struct {
+type Draft struct {
 	Plugin     string `json:"plugin"`
 	Runtime    string `json:"runtime"`
 	Sequence   int64  `json:"sequence"`
@@ -48,7 +48,7 @@ type draft struct {
 }
 
 type bundle struct {
-	Draft      draft           `json:"draft"`
+	Draft      Draft           `json:"draft"`
 	Manifest   api.Manifest    `json:"manifest"`
 	Notice     string          `json:"notice"`
 	SBOM       json.RawMessage `json:"sbom"`
@@ -57,7 +57,7 @@ type bundle struct {
 
 var ceiling = api.Limits{Millis: 2000, MemoryBytes: 8 << 20, Steps: 1024, Requests: 0, ResponseBytes: 65536}
 
-func (d draft) load() (api.Plugin, error) {
+func (d Draft) load() (api.Plugin, error) {
 	if !validID(d.Plugin) || d.Sequence < 1 || d.Revision < 1 || d.Revision > 999999999 ||
 		d.RollbackOf != 0 && (d.RollbackOf <= d.Revision || d.RollbackOf > 999999999) ||
 		d.Issued < 1 || d.Expires <= d.Issued || d.Expires-d.Issued > 31*86400 || d.Rollout < 1 || d.Rollout > 100 ||
@@ -96,7 +96,7 @@ func known(s string) bool {
 }
 
 // Reconstruct both attestations from the bytes admitted by the normal runtime.
-func (d draft) encode(m api.Manifest) ([]byte, error) {
+func (d Draft) encode(m api.Manifest) ([]byte, error) {
 	const project = "https://github.com/geekjapan/JD-2J"
 	name := d.Plugin + "." + d.Runtime
 	type obj = map[string]any
@@ -129,7 +129,7 @@ func (d draft) encode(m api.Manifest) ([]byte, error) {
 
 // Prepare returns unsigned bytes. Only the independent release controller may authorize signing.
 func Prepare(raw []byte) ([]byte, error) {
-	d, err := api.Decode[draft](raw)
+	d, err := api.Decode[Draft](raw)
 	if err != nil {
 		return nil, err
 	}
@@ -153,24 +153,24 @@ func (policy Policy) Valid() bool {
 		strings.HasPrefix(policy.Origin, "https://") && permissions.Validate() == nil
 }
 
-func (policy Policy) open(raw []byte) (draft, api.Plugin, error) {
+func (policy Policy) open(raw []byte) (Draft, api.Plugin, error) {
 	if len(raw) > MaxBytes || len(raw) <= ed25519.SignatureSize+len(domain) || !policy.Valid() ||
 		!ed25519.Verify(policy.Key, raw[ed25519.SignatureSize:], raw[:ed25519.SignatureSize]) {
-		return draft{}, nil, api.Denied
+		return Draft{}, nil, api.Denied
 	}
 	body := raw[ed25519.SignatureSize:]
 	b, err := api.Decode[bundle](body[len(domain):])
 	d := b.Draft
 	if err != nil || policy.Plugin != d.Plugin || policy.Runtime != d.Runtime {
-		return draft{}, nil, api.Denied
+		return Draft{}, nil, api.Denied
 	}
 	p, err := d.load()
 	if err != nil || p.Manifest().Permissions.Origins[0] != policy.Origin {
-		return draft{}, nil, api.Denied
+		return Draft{}, nil, api.Denied
 	}
 	expected, err := d.encode(p.Manifest())
 	if err != nil || !bytes.Equal(body, expected) {
-		return draft{}, nil, api.Invalid
+		return Draft{}, nil, api.Invalid
 	}
 	return d, p, nil
 }
