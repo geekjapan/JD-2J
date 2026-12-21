@@ -1,0 +1,204 @@
+{
+  "Babel helper attribution": {
+    "url": "https://raw.githubusercontent.com/babel/babel/v7.28.4/LICENSE",
+    "sha256": "117da2af0d4ce0fe1c8e19b5cff9dcd806adf973d328d27b11d4448c4ff24f76"
+  },
+  "Chromium screen manager reference": {
+    "url": "https://raw.githubusercontent.com/chromium/chromium/249765936393e6222039dfbfc05f8ace9e561f32/LICENSE",
+    "sha256": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b"
+  },
+  "GCC runtime library exception": {
+    "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-13.2.0/COPYING.RUNTIME",
+    "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+    "targets": [
+      "linux",
+      "windows"
+    ]
+  },
+  "GCC runtime terms, read with the exception": {
+    "url": "https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-13.2.0/COPYING3",
+    "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+    "targets": [
+      "linux",
+      "windows"
+    ]
+  },
+  "GNU C Library (startup files and system dependency)": {
+    "url": "https://raw.githubusercontent.com/bminor/glibc/a0ce8b0779e290596e99ca6d96c301684a2d7cfe/COPYING.LESSERv2",
+    "sha256": "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95",
+    "targets": [
+      "linux"
+    ]
+  },
+  "Go/LICENSE": {
+    "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+  },
+  "Go/PATENTS": {
+    "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
+  },
+  "Go/src/crypto/internal/fips140/aes/aes_generic.go": {
+    "sha256": "a33d0a61c315c185f168987c7a2f4035d78b1059e9981cf750b7bdf15f91af08",
+    "lines": [
+      5,
+      30
+    ]
+  },
+  "Go/src/crypto/internal/fips140/nistec/fiat/README": {
+    "sha256": "2edb21e35fbd9a239a91dfeb724a02315aff85492aa72824bbb4ac8910da94ac",
+    "lines": [
+      9,
+      34
+    ]
+  },
+  "Go/src/math/acosh.go": {
+    "sha256": "e1b20885bef3ccb7763ae868d23120194cf38faef70f1af45d2870ccb1a00140",
+    "lines": [
+      13,
+      18
+    ]
+  },
+  "Go/src/math/atan.go": {
+    "sha256": "777b61ebf72d42b754004fe6a5e9a4ac7fb85fb95cd5e6fef396540ce6c42ee1",
+    "lines": [
+      36,
+      52
+    ]
+  },
+  "Go/src/math/cbrt.go": {
+    "sha256": "de08f8225477bd143bd5318c5f46b7e26bdb008db8e4d174c6130e751e66e335",
+    "lines": [
+      11,
+      16
+    ]
+  },
+  "Go/src/math/exp.go": {
+    "sha256": "75d415ac8eca1afc796cd621b393153ff82d342c24f5b391dfdd6a6e70303f2b",
+    "lines": [
+      29,
+      33
+    ]
+  },
+  "Go/src/math/exp_amd64.s": {
+    "sha256": "6b0b9ca5b73d27e457fa3ce283dec9fdbc8411ac3b28afe262059330c32e9980",
+    "lines": [
+      7,
+      18
+    ],
+    "targets": [
+      "linux",
+      "windows"
+    ]
+  },
+  "Go/src/runtime/memmove_amd64.s": {
+    "sha256": "1d239c1a965baf43cbdfb82a5144d33aadd95d20ff95becf8347a93ddf08985d",
+    "lines": [
+      1,
+      24
+    ],
+    "targets": [
+      "linux",
+      "windows"
+    ]
+  },
+  "MinGW-w64 runtime": {
+    "url": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/v11.0.1/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt",
+    "sha256": "e9b2dc02451ea29092a1f25fa0f3c07207ed421f1807dffb0c4e6dce69dee7bd",
+    "targets": [
+      "windows"
+    ]
+  },
+  "Oxc runtime 0.155.0": {
+    "url": "https://cdn.jsdelivr.net/npm/@oxc-project/runtime@0.155.0/LICENSE",
+    "sha256": "95ced5ecf1133fbf41d409b5555c86c344f83f3b019926057ddbc07cfdcc27b3"
+  },
+  "Rolldown 1.2.15": {
+    "url": "https://cdn.jsdelivr.net/npm/rolldown@1.2.15/LICENSE",
+    "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+  },
+  "Rolldown third-party notices": {
+    "url": "https://cdn.jsdelivr.net/npm/rolldown@1.2.15/THIRD-PARTY-LICENSE",
+    "sha256": "a877291d800ed43692f3f9ae09d8e01cc6f7293ad39d43896059c188ffbb8b7c"
+  },
+  "Unicode tables and CLDR data": {
+    "url": "https://www.unicode.org/license.txt",
+    "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+  },
+  "Wails/internal/assetserver/ringqueue.go": {
+    "sha256": "7b58ed6fe795d35bd7977578b6be9a44facf472e9d10ef8453efc8b57908c239",
+    "lines": [
+      3,
+      23
+    ]
+  },
+  "Wails/internal/go-common-file-dialog/LICENSE": {
+    "sha256": "2c09e92358414ef4da9739026acadfbd0663118e590238b306d70ccf60db3159",
+    "targets": [
+      "windows"
+    ]
+  },
+  "Wails/internal/runtime/desktop/@wailsio/runtime/src/nanoid.ts": {
+    "sha256": "59b1f3cfd68db06023a86cb5461f2d5a53a1cc57ab443eec46f5e5e3e12ea417",
+    "lines": [
+      3,
+      23
+    ]
+  },
+  "Wails/internal/webview2/pkg/edge/guid.go": {
+    "sha256": "06f1900355283957ad34ffb7c72dd3278faaebf9ee88cfe036279a2696ed4a1f",
+    "lines": [
+      8,
+      29
+    ],
+    "targets": [
+      "windows"
+    ]
+  },
+  "Wails/internal/webview2/webviewloader/LICENSE": {
+    "sha256": "e2c9290019954c3c3664428b73b34186b2bb8faad9b2c50605d7cdd9df5c7177",
+    "targets": [
+      "windows"
+    ]
+  },
+  "Wails/pkg/application/screenmanager.go": {
+    "sha256": "4796e942b594feb48b3e6cef4f463ab94c8f92bee891e4d866bb0a01f4fb8316",
+    "lines": [
+      10,
+      11
+    ]
+  },
+  "LLVM compiler-rt": {
+    "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-21.1.0/compiler-rt/LICENSE.TXT",
+    "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+    "targets": [
+      "darwin"
+    ]
+  },
+  "MinGW-w64 runtime (MinGW-Builds copy)": {
+    "url": "https://raw.githubusercontent.com/niXman/mingw-builds/078568912c10e931f8f3dab153e948b90edb44dc/licenses/mingw-w64/COPYING.MinGW-w64-runtime.txt",
+    "sha256": "36a4857b6557a97baa82762444ffd6a74c7575015595dc26ff02215c299f81f6",
+    "targets": [
+      "windows"
+    ]
+  },
+  "MinGW-w64 winpthreads": {
+    "url": "https://raw.githubusercontent.com/niXman/mingw-builds/078568912c10e931f8f3dab153e948b90edb44dc/licenses/winpthreads/COPYING",
+    "sha256": "63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177",
+    "targets": [
+      "windows"
+    ]
+  },
+  "GNU libiconv (MinGW-Builds copy)": {
+    "url": "https://raw.githubusercontent.com/niXman/mingw-builds/078568912c10e931f8f3dab153e948b90edb44dc/licenses/libiconv/COPYING.LIB",
+    "sha256": "56bdea73b6145ef6ac5259b3da390b981d840c24cb03b8e1cbc678de7ecfa18d",
+    "targets": [
+      "windows"
+    ]
+  },
+  "GNU libiconv 1.17 (source release)": {
+    "url": "https://raw.githubusercontent.com/arthenica/libiconv/v1.17/COPYING.LIB",
+    "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "targets": [
+      "windows"
+    ]
+  }
+}

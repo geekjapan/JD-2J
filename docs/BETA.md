@@ -2,10 +2,20 @@
 
 候補の識別子は `v0.1.0-beta.1`。同じ候補で再試験するため、各ビルドは Git コミット、OS、CPU、ZIP の SHA-256 で識別する。これは内部検査用で、配布は保留中。タグ、公開鍵の登録、GitHub Releases、実行ファイルのアップロードは行わない。
 
+## 検証対象の OS と CPU
+
+| 対象 | 確認した条件 |
+|---|---|
+| macOS arm64 | Apple Silicon。画面2本の起動対象は 12.0。macOS 12 実機での起動は未検証 |
+| Windows amd64 | x64。WebView2 と、MinGW-Builds で作った `native.exe` の [Universal CRT](https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment) は OS 側で用意する |
+| Linux amd64 | Ubuntu 26.04 の `amd64v3` パッケージを使った画面2本は x86-64-v3 を要する。Ubuntu 24.04 での別ビルドは x86-64-baseline を記録した |
+
+Linux では ZIP 名の `amd64` や Go の `GOAMD64=v1` だけで CPU の適合を決めない。展開後、起動前に `readelf -n native desktop` で各ファイルの `x86 ISA needed` を確認する。OS が供給するライブラリにも実行条件がある。旧世代 CPU での起動や、表にない OS・CPU の組み合わせは未検証。
+
 ## 手元で再現する
 
 1. [開発環境](../CONTRIBUTING.md)を用意し、ローカルの変更がない独立した clone で対象コミットを選ぶ。Go が Git リビジョンを記録できない場合は停止する。追加の worktree では `.git` がファイルになり、ビルドに版が入らない場合がある。
-2. `python3 scripts/test/interface.py` で、CLI、ブラウザー、実 WebView とネイティブ画面の操作とメモリを検査する。完了後、同じ環境で `python3 scripts/test/releases.py` を実行する。Linux の仮想ディスプレイでは各コマンドの先頭に `xvfb-run -a` を付ける。通常のキューや実アカウントを使わない。
+2. `python3 scripts/test/interface.py` で、CLI、ブラウザー、実 WebView とネイティブ画面の操作とメモリを検査する。完了後、[依存ファイルの準備](../CONTRIBUTING.md)を済ませ、同じ環境で `python3 scripts/test/releases.py` を実行する。Linux の仮想ディスプレイでは各コマンドの先頭に `xvfb-run -a` を付ける。通常のキューや実アカウントを使わない。
 3. 末尾の `release-dry-run` でコミット、版、サイズ、ハッシュ、再生成一致、公開拒否、アップロード0を確認する。試験用の ZIP と鍵は使い捨て。保管用の未署名アーカイブをローカルに作る手順は[配布準備](UPDATES.md)を参照。
 
 Windows のメモリ測定では、[Win32_Process の親 ID と作成日時](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process#properties) を同じ標本から読み取る。子のほうが親より先に作成されていた場合だけ、ID の再利用で生じた親子関係を除外する。時刻が同じか子の時刻が不明なら除外しない。ヘッドレス測定では対象の作成時刻が不明な場合や子プロセスが残る場合に停止する。
@@ -16,9 +26,15 @@ Windows のメモリ測定では、[Win32_Process の親 ID と作成日時](htt
 
 ## 配布前の確認
 
-- `jd2j`、`daemon`、`desktop`、`native`、`pluginctl` の5本と `NOTICE.txt`、`sbom.json`、`provenance.json` だけを同梱する。Windows の実行ファイルには `.exe` が付く。SBOM の製品版、来歴の候補名、NOTICE の版を照合し、各実行ファイルのダイジェストを再計算する。ZIP と同じ場所にチェックサムを置き、試験ではその内容に署名する。実際の配布には独立した信頼経路と本番署名が必要。
+- `jd2j`、`daemon`、`desktop`、`native`、`pluginctl` の5本と `LICENSE.txt`、`NOTICE.txt`、`THIRD-PARTY.txt`、`inventory.json`、`sbom.json`、`provenance.json` の計11ファイルを同梱する。Windows の実行ファイルには `.exe` が付く。SBOM の製品版、来歴の候補名、NOTICE の版を照合し、各実行ファイルのダイジェストを再計算する。ZIP と同じ場所にチェックサムを置き、試験ではその内容に署名する。実際の配布には独立した信頼経路と本番署名が必要。
 - Go 1.26.12 と、実行ファイルの情報に現れる外部 Go モジュールを点検する。[確認表](../tools/candidate-dependencies.json)には3 OS 合計16モジュールの版、対象 OS、主なライセンス表示、配布条件に関係する直下31ファイルの SHA-256 を記録した。照合するファイル名の先頭は `LICENSE`、`NOTICE`、`PATENTS`、`AUTHORS`、`COPYING`、`COPYRIGHT`。ビルド前に両モジュールで `go mod download` と `go mod verify` を実行し、ビルドに使った両モジュールの `go.sum` と突合する。版、リンクされたモジュールの集合、チェックサム、表示ファイルに相違や欠落があれば、個別に確認し直すまで候補を作らない。
-- [MIT](https://opensource.org/license/mit) の表示、[BSD 2条項](https://opensource.org/license/bsd-2-clause)の表示と免責、[BSD 3条項](https://opensource.org/license/bsd-3-clause)の追加の名称利用条件、[Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) のライセンス本文・改変と NOTICE の扱いを部品ごとに確認する。YAML は複数の表示があり、modernc の関連ファイルには SQLite や第三者の条件も含まれる。主な表示だけで派生部分の条件を確定しない。Go 本体、埋込み素材、生成コード、下位ディレクトリや同梱文書、必要な著作権表示・ライセンス全文の確認と収録、[本体のライセンス決定](LICENSE_POLICY.md)が公開前に残る。
+- [MIT](https://opensource.org/license/mit) の表示、[BSD 2条項](https://opensource.org/license/bsd-2-clause)の表示と免責、[BSD 3条項](https://opensource.org/license/bsd-3-clause)の追加の名称利用条件、[Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) のライセンス本文・改変と NOTICE の扱いを部品ごとに確認する。YAML は複数の表示があり、modernc の関連ファイルには SQLite や第三者の条件も含まれる。主な表示だけで派生部分の条件を確定しない。自作部分の条件は[権利方針](LICENSE_POLICY.md#自作部分のライセンス)を参照。
+- [候補の入力](../tools/candidate-inputs.json)は macOS arm64、Linux amd64、Windows amd64 の組ごとに固定する。`go list -deps` で同じタグ、OS、CPU、cgo 設定のパッケージ、ソース、生成表示のあるファイル、埋め込み宣言を収集する。実行ファイルごとに Go ビルド情報の外部モジュールを比較する。`inventory.json` はこの構成、表示ごとのダイジェスト、素材と同じバイト列が実行ファイルに残ったかを記録する。宣言だけでは使用の有無を決めない。ソース更新後は `tools.distribution.source_inventory` の結果と実物を再審査する。自動で確認表を更新しない。
+- [追加の表示](../tools/candidate-notices.json)には [Go](https://go.dev/LICENSE) と標準ライブラリの由来、Wails の下位ライセンスと付記、Unicode と CLDR、JavaScript 生成時のランタイム、対象 OS のツールチェーンに関する文書を含む。外部の表示は事前に取得し、照合時はローカルのファイルを使う。ライセンス文書だけを取得し、実サイトでの試験は行わない。Go 同梱の x/crypto・x/net・x/text と amd64 の x/sys は個別に導入したモジュールと区別する。
+- modernc の生成した SQLite と libc、Go の生成表、Wails の本番用ランタイムと画像、Web 画面、自作例を確認する。Wails の生成ヘルパーの由来には Nano ID、Oxc、Babel、Rolldown が含まれ、画面配置の参照元に Chromium がある。表示は保守的に収録し、未使用の部品やシステム提供の部品に関する文書も含む。リンクされたすべての命令とライセンスの一対一の対応を保証するものではない。公開前に対象環境での利用条件を再審査する。
+- 2回のビルドは毎回新しい Go ビルドキャッシュを使い、検証したモジュールキャッシュだけを共有する。Go の個人設定は読み込まない。C コンパイラとリンカーの SHA-256、コンパイラの版、macOS の SDK 版とビルド番号、Linux の GTK と WebKitGTK の版を照合する。コンパイラが報告し、ビルドの作業ディレクトリから参照できるヘッダーなどは、相対・絶対パスを解決してから名前と内容のハッシュを集計する。Go が選んだ各パッケージのヘッダーはソースの照合にも含める。生成途中の一時ヘッダーや OS 全体の構成を保証する検査ではない。
+- 外部リンカーのトレースから、Go が一時生成するオブジェクトを除く起動コード・静的ライブラリ・インポートライブラリの名前と SHA-256 を集める。[実行形式の読取り](../tools/imports/main.go)で5本すべての直接の動的依存先を列挙し、静的入力と合わせて [確認表](../tools/candidate-inputs.json)の `native` と照合する。macOS の弱いリンクと Windows の序数指定を含む。Windows の遅延インポートは拒否する。実行時に別途読み込むライブラリ、推移的な依存先、OS の実体のハッシュは対象外。macOS は [LLVM compiler-rt](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/compiler-rt/LICENSE.TXT)、Linux と Windows は GCC ランタイムと例外条項に加え、それぞれ GNU C ライブラリ、MinGW-w64 の表示を収録する。
+- 管理されたツールチェーンと標準の探索先を使う。独自の `CC`、`GOFLAGS`、`CGO_LDFLAGS`、`PKG_CONFIG_PATH`、`SDKROOT`、`DEVELOPER_DIR` などがあれば停止する。CI イメージ更新などで入力が変わると、試験は `native-inputs` のダイジェスト、静的入力名と動的依存先を出して拒否する。各ファイルの出所、版、差分と条件を確認し、審査を受けた後にだけ確認表を更新する。ZIP の照合では動的依存先を読み直す。実行ファイルから静的入力の全体を復元できないため、別経路で受け取った再ビルド・試験記録と ZIP 全体のハッシュも照合する。
 - macOS の desktop と native は [Go 1.26 の最小要件](https://go.dev/wiki/MinimumRequirements) に合わせて、C のコンパイルとリンクに `-mmacosx-version-min=12.0` を指定する。候補の生成時と再検査時に `xcrun vtool -show-build` で起動対象の OS バージョンを照合する。これはビルド設定の検査で、macOS 12 実機での起動は未検証。
 - WebView2、WebKit、GTK 3 と WebKitGTK 4.1 などは OS 側で用意する。[対象環境](CONSOLE.md)と OS ごとの配布・署名要件を配布時に再確認する。Java、上流コード、非公開試験の変換結果、試験用ドライバーは同梱しない。ビルド用の JDK と通常の利用環境を区別する。
 
