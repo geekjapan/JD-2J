@@ -347,6 +347,18 @@ class Policy%s {
                     deps.clear()
                 with self.assertRaisesRegex(Rejected, 'unresolved_dependency'):
                     convert(json.dumps(tree).encode())
+            for side in (4, 5):
+                tree = json.loads(result.stdout)
+                branch = tree[4][0][2][3]
+                branch[side] = ['BLOCK', branch[side][1], '']
+                with self.subTest(side=side), self.assertRaises(Rejected):
+                    convert(json.dumps(tree).encode())
+            tree = json.loads(result.stdout)
+            condition = tree[4][0][2][3][3]
+            if condition[0] == 'CONDITIONAL_OR':
+                condition[4][4] = False
+                with self.subTest(mixed=True), self.assertRaises(Rejected):
+                    convert(json.dumps(tree).encode())
             return convert(result.stdout)
 
         guard = 'profile != null && profile.getType() == AccountType.LIFETIME'

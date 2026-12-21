@@ -136,6 +136,7 @@ class Feature(Lower):
         require(name in self.signatures, source, 'unsupported_entry')
         init = []
         if name == RESUME:
+            self.resume_forms = set()
             self.resume_refs = {'jd.plugins.Account.getType()jd.plugins.Account.AccountType'}
             # Require one synthetic value, including an explicit GUEST for a null Java parameter.
             key = emit(source, 'text', 'string', text='arg0')
@@ -148,7 +149,8 @@ class Feature(Lower):
             init.append(emit(source, 'let', 'void', fetch, name='page'))
         body = super().method(entry)
         if name == RESUME:
-            require(source[0] == 'BLOCK' and len(source) == 4 and source[3][0] == 'IF', source)
+            require(source[0] == 'BLOCK' and not source[2] and len(source) == 4 and source[3][0] == 'IF', source)
+            require(len(self.resume_forms) == 1, source, 'unsupported_syntax')
             require(sorted(self.resume_refs) == entry[5], source, 'unresolved_dependency')
         return init + body
 
@@ -174,6 +176,7 @@ class Feature(Lower):
         if kind == 'ACCOUNT_IS':
             require(self.method_name == RESUME, src, 'unsupported_api')
             category, via_equals = a
+            self.resume_forms.add(via_equals)
             self.resume_refs.add('jd.plugins.Account.AccountType.' + category)
             if via_equals:
                 self.resume_refs.add('java.lang.Enum.equals(java.lang.Object)boolean')
@@ -182,7 +185,8 @@ class Feature(Lower):
         if self.method_name == RESUME:
             require(
                 kind == 'BOOLEAN_LITERAL' or (
-                    kind == 'CONDITIONAL_OR' and all(x[0] in ('ACCOUNT_IS', 'CONDITIONAL_OR') for x in a)
+                    kind == 'CONDITIONAL_OR' and typ == 'boolean'
+                    and all(x[0] in ('ACCOUNT_IS', 'CONDITIONAL_OR') for x in a)
                 ), src, 'unsupported_syntax',
             )
         if kind == 'STRING_LITERAL' and self.patterns:
@@ -286,10 +290,12 @@ class Feature(Lower):
     def statement(self, src, env):
         kind, _, _, *a = src
         if self.method_name == RESUME:
-            require(
-                (kind == 'IF' and a[2] is not None and a[0][0] in ('ACCOUNT_IS', 'CONDITIONAL_OR'))
-                or (kind == 'RETURN' and a[0][0] == 'BOOLEAN_LITERAL'), src, 'unsupported_syntax',
+            # The Java frontend removes single-statement blocks. Every arm must produce a boolean.
+            branch = kind == 'IF' and a[0][0] in ('ACCOUNT_IS', 'CONDITIONAL_OR') and all(
+                arm and arm[0] in ('IF', 'RETURN') for arm in a[1:]
             )
+            leaf = kind == 'RETURN' and a[0][0] == 'BOOLEAN_LITERAL'
+            require(not src[2] and (branch or leaf), src, 'unsupported_syntax')
         if kind == 'RETURN' and self.method_name not in ('decryptIt', 'requestFileInformation'):
             if a[0][0] == 'NULL_LITERAL':
                 return [emit(src, 'observe.null'), emit(src, 'return')]
