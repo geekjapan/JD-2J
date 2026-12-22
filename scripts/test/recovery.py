@@ -125,7 +125,7 @@ def trial(root, old, new):
     require(schema(live) > version, 'new release did not migrate')
     migrated = tree(live)
     refused = subprocess.run(old.cmd(live, 'list'), env=old.env, cwd=live, capture_output=True, timeout=30)
-    require(refused.returncode != 0 and tree(live) == migrated, 'old release opened or changed the migrated queue')
+    require(refused.returncode == 1 and b'invalid job state' in refused.stderr and tree(live) == migrated, 'old release opened or changed the migrated queue')
     new_offsets = finish(new, live)
 
     start = time.perf_counter()

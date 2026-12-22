@@ -27,6 +27,7 @@ from native import DIGEST, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT, gui_environment
 
 LIMIT = 150_000_000
+RESPONSE_LIMIT = 8 << 20
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 
 
@@ -37,6 +38,11 @@ class Fixture(Origin):
             self.send_header('Content-Length', '5')
             self.end_headers()
             self.wfile.write(b'alias')
+        elif self.path == '/other':
+            self.send_response(200)
+            self.send_header('Content-Length', '5')
+            self.end_headers()
+            self.wfile.write(b'other')
         elif self.path == '/unavailable':
             self.send_error(503)
         elif self.path.startswith('/held-'):
@@ -174,6 +180,10 @@ def first_job(peer, runner):
 def cpu_seconds(pid):
     if sys.platform == 'win32':
         return None
+    if sys.platform == 'linux':
+        # ps reports whole seconds here. Fields 14 and 15 follow the parenthesised command name.
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
     raw = subprocess.check_output(['/bin/ps', '-o', 'time=', '-p', str(pid)], text=True).strip()
     total = 0.0
     for part in raw.replace('-', ':').split(':'):
@@ -206,6 +216,7 @@ def history(root, runner, binaries, count, trial):
         remote = Remote(url, daemon)
         record['list_ms'] = round(median(remote.call('jobs')[0] for _ in range(5)), 1)
         record['list_bytes'] = remote.size
+        require(connected == (record['list_bytes'] <= RESPONSE_LIMIT), 'unexpected connection state')
         if connected:
             require(record['rows'] == count and f'{count} 件' in state['title'], 'history not displayed')
             probe, refresh = [], []
@@ -246,7 +257,7 @@ def startup(root, runner, binaries, trial):
 
 
 def transfer(root, runner, binaries, trial):
-    """Twelve paced 32 MiB files, two at a time, sampled only while at least one is running."""
+    """Twelve paced 32 MiB files, two at a time, sampled from the last enqueue to the last completion."""
     names = [f'paced-{i}.bin' for i in range(12)]
     with session(root, runner, binaries, f'transfer-{trial}') as (folder, url, daemon, peer):
         code = connect_native(peer, daemon)
@@ -266,6 +277,7 @@ def transfer(root, runner, binaries, trial):
                 running = max(running, states.count('running'))
                 time.sleep(0.1)
         seconds = time.monotonic() - start
+        require(running == 2, 'transfers did not overlap')
         for name in names:
             runner.check(folder, name)
         close_native(peer, daemon, code)
@@ -275,7 +287,7 @@ def transfer(root, runner, binaries, trial):
 
 
 def saturated(root, runner, binaries, trial):
-    """Two transfers hold both slots. Queue, reprioritize and control others while nothing can start."""
+    """Two transfers hold both slots. Queue and control others while nothing can start."""
     with session(root, runner, binaries, f'saturated-{trial}') as (folder, url, daemon, peer):
         code = connect_native(peer, daemon)
         remote = Remote(url, daemon)
@@ -317,12 +329,13 @@ def guidance(root, runner, binaries):
     with session(root, runner, binaries, 'guidance') as (folder, url, daemon, peer):
         code = connect_native(peer, daemon)
         first_job(peer, runner)
-        taken = click(peer, 'propose', file='sample.bin', url=runner.origin + '/small')
+        taken = click(peer, 'propose', file='sample.bin', url=runner.origin + '/other')
         if taken['review'].startswith('http'):
             taken = click(peer, 'confirm')
         result['name-collision'] = dict(notice=taken['notice'], jobs=[j['state'] for j in taken['jobs']])
         if snapshot(peer)['review'].startswith('http'):
             click(peer, 'discard')
+        require('競合' in taken['notice'] and len(snapshot(peer)['jobs']) == 1, 'collision was accepted')
         require((folder / 'sample.bin').read_bytes() == b'alias', 'existing file changed')
         remote = Remote(url, daemon)
         for label, name, path, digest in [
