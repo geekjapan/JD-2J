@@ -36,7 +36,7 @@ go test -v -count=1 -tags portable_check ./tests/portable -args -bin-dir "$BIN_D
 go test -run '^TestJSONLoadBoundaries$' -bench '^BenchmarkLoad$' -benchmem -cpu=1 -count=7 -benchtime=400ms ./runtime/dsl
 ```
 
-[負荷試験](scripts/test/load.py)と[旧版への復旧試験](scripts/test/recovery.py)は CI に含めず、画面試験と同じ環境で単独に実行する。復旧試験には、checkout の外に取り出した旧版のパスを渡す。[測定結果と手順](docs/verification/POST-M21.md)を参照。
+[負荷試験](scripts/test/load.py)、[帯域試験](scripts/test/rate.py)、[旧版への復旧試験](scripts/test/recovery.py)は CI に含めず、画面試験と同じ環境で単独に実行する。復旧試験には、checkout の外に取り出した旧版のパスを渡す。[測定結果と手順](docs/verification/POST-M21.md)を参照。
 
 [M0 の回帰検査](scripts/test/check.py) は Python のコンパイル、合成データの単体・統合テスト、Java の警告をエラー扱いにした解析ツールのコンパイル、候補抽出・変換の成功と拒否、文書のリンクと依存関係を検査する。続いて CGO と Go workspace を無効にし、gofmt、モジュール照合、go vet、go test、依存ファイルの差分を検査する。POSIX 以外では非公開台帳の作成を拒否することを試す。
 
