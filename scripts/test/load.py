@@ -54,6 +54,11 @@ class Fixture(Files):
             Origin.do_GET(self)
 
 
+def revision(checkout):
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+    return dict(commit=commit, changed=bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=checkout)))
+
+
 def build(folder, chosen):
     base = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false', '-ldflags', '-s -w']
     files = {n: folder / (n + SUFFIX) for n in ('cli', 'daemon', 'native')}
@@ -299,12 +304,12 @@ def transfer(root, runner, binaries, trial):
                     list_ms=round(median(latency), 1), list_max_ms=round(max(latency), 1))
 
 
-def wails(root, runner, binaries, count, trial):
+def wails(root, runner, binaries, count, trial, mode):
     """Measure the WebView shell with its completed page open. COUNT 0 means paced transfers instead of history."""
-    label = f'wails-{count}-{trial}'
+    label = f'wails-{mode}-{count}-{trial}'
     folder, profile = root / label, root / (label + '-profile')
     folder.mkdir(mode=0o700)
-    env = dict(os.environ, JD2J_TEST_MODE='bench', JD2J_TEST_ORIGIN=runner.origin, JD2J_TEST_DIGEST=DIGEST,
+    env = dict(os.environ, JD2J_TEST_MODE=mode, JD2J_TEST_ORIGIN=runner.origin, JD2J_TEST_DIGEST=DIGEST,
                WEBVIEW2_USER_DATA_FOLDER=str(profile), XDG_DATA_HOME=str(profile / 'data'), XDG_CACHE_HOME=str(profile / 'cache'))
     before = processes()
     with channel([binaries['daemon'], '-dir', folder, '-fixture-origin', runner.origin], folder, runner.env) as daemon:
@@ -328,13 +333,13 @@ def wails(root, runner, binaries, count, trial):
                     time.sleep(8)
             require(peer.proc.poll() is None, 'WebView exited')
             list_bytes = (remote.call('jobs'), remote.size)[1]
-            # The page logs out when it gives up, so a live session shows it is still connected.
+            # The page retries forever, so this proves only that its session was never closed.
             daemon.send('revoke ' + code)
-            connected = daemon.line() == 'ok'
+            require(daemon.line() == 'ok', 'WebView session ended')
         daemon.send('stop')
         require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
     peak, last = sampler.peak, sampler.rows[-1]
-    return dict(jobs=count or 13, transfers=len(names), connected=connected, list_bytes=list_bytes, peak=peak['rss'], core=peak['core'],
+    return dict(mode=mode, jobs=count or 13, transfers=len(names), list_bytes=list_bytes, peak=peak['rss'], core=peak['core'],
                 window=peak['window'], helpers=peak['helpers'], settled=last['rss'], samples=len(sampler.rows))
 
 
@@ -413,12 +418,11 @@ def main():
     parser.add_argument('--trials', type=int, default=5)
     parser.add_argument('--history', default='1,100,1000,10000,37000,40000')
     parser.add_argument('--only', default='guidance,startup,transfer,saturated,history')
+    parser.add_argument('--wails-mode', choices=('bench', 'wide'), default='bench', help='current or former larger window')
     options = parser.parse_args()
     counts = list(map(int, options.history.split(',')))
     chosen = options.only.split(',')
-    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    changed = bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
-    result = dict(commit=commit, changed=changed, os=platform.system(), version=platform.release(), arch=platform.machine(), cpus=os.cpu_count(), limit=LIMIT)
+    result = dict(revision(ROOT), os=platform.system(), version=platform.release(), arch=platform.machine(), cpus=os.cpu_count(), limit=LIMIT)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         binaries = build(root, chosen)
@@ -439,7 +443,7 @@ def main():
                             print('load-' + name, trial + 1, json.dumps(row), flush=True)
                     if 'wails' in chosen:
                         for count in [0, *counts]:
-                            row = wails(root, runner, binaries, count, trial)
+                            row = wails(root, runner, binaries, count, trial, options.wails_mode)
                             result.setdefault('wails', []).append(row)
                             print('load-wails', trial + 1, json.dumps(row), flush=True)
                     if 'history' in chosen:

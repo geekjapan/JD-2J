@@ -24,6 +24,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from interface import channel, close_native, connect_native, eventually, native_environment, snapshot
+from load import revision
 from native import MIB, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT, gui_environment
 
@@ -223,10 +224,12 @@ def main():
     parser.add_argument('old', type=Path)
     parser.add_argument('--trials', type=int, default=5)
     options = parser.parse_args()
+    print('recovery-source', json.dumps(dict(old=revision(options.old), new=revision(ROOT))), flush=True)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Slow) as server:
         root = Path(tmp)
         binaries = [build(options.old.resolve(strict=True), root / 'old'), build(ROOT, root / 'new')]
-        plugin = json.loads(subprocess.check_output(['go', 'run', '-mod=readonly', './tests/linkfixture/sign'], cwd=ROOT))
+        plugin = json.loads(subprocess.check_output(['go', 'run', '-mod=readonly', './tests/linkfixture/sign'], cwd=ROOT,
+                                                    env=dict(os.environ, GOWORK='off')))
         server.events, server.lock = [], threading.Lock()
         server.blocked, server.release, server.cancelled = (threading.Event() for _ in range(3))
         threading.Thread(target=server.serve_forever, daemon=True).start()

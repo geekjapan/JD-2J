@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from interface import channel, wait_for_cleanup
-from load import Remote
+from load import Remote, revision
 from native import DIGEST, MIB, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT
 
@@ -55,7 +55,7 @@ def through_daemon(daemon_path, runner, folder, names, options):
         daemon.send('stop')
         require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
     # Progress advances in 1 MiB blocks, so a one second window can overstate the rate by one block per job.
-    window = max((b - a) / (t - s) for i, (s, a) in enumerate(seen) for t, b in seen[i + 1:] if t - s >= 1) if now > 1 else None
+    window = max((b - a) / (t - s) for i, (s, a) in enumerate(seen) for t, b in seen[i + 1:] if t - s >= 1) if seen[-1][0] - seen[0][0] >= 1 else None
     return now, window
 
 
@@ -63,6 +63,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trials', type=int, default=5)
     options = parser.parse_args()
+    print('rate-source', json.dumps(revision(ROOT)), flush=True)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Bulk) as server:
         root = Path(tmp)
         files = {name: root / (name + SUFFIX) for name in ('jd2j', 'daemon')}
@@ -87,7 +88,7 @@ def main():
                         for name in names:
                             runner.add(folder, name)
                         start = time.perf_counter()
-                        subprocess.run(runner.cmd(folder, 'run', *limits), check=True, env=runner.env, cwd=folder, stdout=subprocess.DEVNULL)
+                        subprocess.run(runner.cmd(folder, 'run', *limits), check=True, timeout=120, env=runner.env, cwd=folder, stdout=subprocess.DEVNULL)
                         seconds = time.perf_counter() - start
                     else:
                         seconds, window = through_daemon(files['daemon'], runner, folder, names, limits)
