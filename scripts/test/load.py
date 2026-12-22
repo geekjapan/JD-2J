@@ -355,7 +355,7 @@ def guidance(root, runner, binaries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trials', type=int, default=5)
-    parser.add_argument('--history', default='1,100,1000,10000,40000')
+    parser.add_argument('--history', default='1,100,1000,10000,37000,40000')
     parser.add_argument('--only', default='guidance,startup,transfer,saturated,history')
     options = parser.parse_args()
     counts = list(map(int, options.history.split(',')))
