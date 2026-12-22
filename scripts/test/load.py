@@ -22,7 +22,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from interface import channel, click, close_native, connect_native, eventually, job_at, measure, native_environment, snapshot
+from interface import DESKTOP, Fixture as Files, channel, click, close_native, connect_native, eventually, job_at, measure, native_environment, snapshot, processes, wait_for_cleanup
 from native import DIGEST, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT, gui_environment
 
@@ -31,9 +31,11 @@ RESPONSE_LIMIT = 8 << 20
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 
 
-class Fixture(Origin):
+class Fixture(Files):
     def do_GET(self):
-        if self.path == '/small':
+        if self.path == '/file/alpha':
+            super().do_GET()
+        elif self.path == '/small':
             self.send_response(200)
             self.send_header('Content-Length', '5')
             self.end_headers()
@@ -47,12 +49,12 @@ class Fixture(Origin):
             self.send_error(503)
         elif self.path.startswith('/held-'):
             self.path = '/busy'
-            super().do_GET()
+            Origin.do_GET(self)
         else:
-            super().do_GET()
+            Origin.do_GET(self)
 
 
-def build(folder):
+def build(folder, chosen):
     base = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false', '-ldflags', '-s -w']
     files = {n: folder / (n + SUFFIX) for n in ('cli', 'daemon', 'native')}
     env = dict(os.environ, GOWORK='off', CGO_ENABLED='0')
@@ -62,21 +64,25 @@ def build(folder):
     subprocess.run(
         [*base, '-tags', 'interface_probe', '-o', files['native'], './frontend/native'], check=True, cwd=ROOT, env=native
     )
+    if 'wails' in chosen:
+        files['wails'] = folder / ('wails' + SUFFIX)
+        tags = 'production,release,interface_probe' + (',gtk3' if sys.platform == 'linux' else '')
+        subprocess.run([*base, '-tags', tags, '-o', files['wails'], '.'], check=True, cwd=DESKTOP, env=gui_environment())
     return files
 
 
 class Sampler:
     """Poll Core, window and children until stopped. The peak is the largest simultaneous sum."""
 
-    def __init__(self, daemon, window):
+    def __init__(self, daemon, window, before=None):
         self.rows, self.error, self.done = [], None, threading.Event()
-        self.pids = daemon, window
+        self.pids, self.before = (daemon, window), before
         self.thread = threading.Thread(target=self.poll, daemon=True)
 
     def poll(self):
         try:
             while not self.done.is_set():
-                self.rows.append(measure({}, *self.pids, native=True))
+                self.rows.append(measure(self.before or {}, *self.pids, native=self.before is None))
                 self.done.wait(0.05)
         except Exception as error:
             self.error = error
@@ -157,7 +163,7 @@ def seed(folder, count):
     db = sqlite3.connect(folder / '.jd2j/queue.db', timeout=30, isolation_level=None)
     try:
         columns = [r[1] for r in db.execute('PRAGMA table_info(jobs)')]
-        row = dict(zip(columns, db.execute("SELECT * FROM jobs WHERE state='complete'").fetchone(), strict=True))
+        row = dict(zip(columns, db.execute("SELECT * FROM jobs WHERE state='complete' AND name='sample.bin'").fetchone(), strict=True))
         db.execute('BEGIN IMMEDIATE')
         db.executemany(
             f'INSERT INTO jobs({",".join(columns)}) VALUES({",".join("?" * len(columns))})',
@@ -256,6 +262,22 @@ def startup(root, runner, binaries, trial):
     return dict(peak=sampler.peak['rss'], settled=sampler.rows[-1]['rss'], samples=len(sampler.rows))
 
 
+def move(remote, names):
+    """Run twelve paced jobs to completion and return latencies, peak concurrency and duration."""
+    latency, running, start = [], 0, time.monotonic()
+    while True:
+        elapsed, jobs = remote.call('jobs')
+        states = [j['state'] for j in jobs if j['name'] in names]
+        if all(s == 'complete' for s in states):
+            break
+        require('failed' not in states and time.monotonic() - start < 120, 'paced transfer')
+        latency.append(elapsed)
+        running = max(running, states.count('running'))
+        time.sleep(0.1)
+    require(running == 2, 'transfers did not overlap')
+    return latency, running, time.monotonic() - start
+
+
 def transfer(root, runner, binaries, trial):
     """Twelve paced 32 MiB files, two at a time, sampled from the last enqueue to the last completion."""
     names = [f'paced-{i}.bin' for i in range(12)]
@@ -264,26 +286,56 @@ def transfer(root, runner, binaries, trial):
         remote = Remote(url, daemon)
         for name in names:
             remote.add(runner.origin, name, size=TOTAL, sha256=DIGEST, parts=2)
-        latency, running = [], 0
-        start = time.monotonic()
         with Sampler(daemon.proc.pid, peer.proc.pid) as sampler:
-            while True:
-                elapsed, jobs = remote.call('jobs')
-                states = [j['state'] for j in jobs]
-                if all(s == 'complete' for s in states):
-                    break
-                require('failed' not in states and time.monotonic() - start < 120, 'paced transfer')
-                latency.append(elapsed)
-                running = max(running, states.count('running'))
-                time.sleep(0.1)
-        seconds = time.monotonic() - start
-        require(running == 2, 'transfers did not overlap')
+            latency, running, seconds = move(remote, names)
+        eventually(lambda: all(job_at(peer, name, 'complete') for name in names), 'window did not show the transfers')
+        require(snapshot(peer)['role'] == 'admin', 'window disconnected')
+        wait_for_cleanup(folder)
         for name in names:
             runner.check(folder, name)
         close_native(peer, daemon, code)
         return dict(peak=sampler.peak['rss'], core=sampler.peak['core'], window=sampler.peak['window'],
                     samples=len(sampler.rows), seconds=round(seconds, 2), running=running,
                     list_ms=round(median(latency), 1), list_max_ms=round(max(latency), 1))
+
+
+def wails(root, runner, binaries, count, trial):
+    """Measure the WebView shell with its completed page open. COUNT 0 means paced transfers instead of history."""
+    label = f'wails-{count}-{trial}'
+    folder, profile = root / label, root / (label + '-profile')
+    folder.mkdir(mode=0o700)
+    env = dict(os.environ, JD2J_TEST_MODE='bench', JD2J_TEST_ORIGIN=runner.origin, JD2J_TEST_DIGEST=DIGEST,
+               WEBVIEW2_USER_DATA_FOLDER=str(profile), XDG_DATA_HOME=str(profile / 'data'), XDG_CACHE_HOME=str(profile / 'cache'))
+    before = processes()
+    with channel([binaries['daemon'], '-dir', folder, '-fixture-origin', runner.origin], folder, runner.env) as daemon:
+        url = daemon.line()
+        with channel([binaries['wails'], url], folder, env, stderr=subprocess.DEVNULL) as peer:
+            require(peer.line() == 'ready' and peer.line().startswith('size-'), 'WebView start')
+            code = peer.line().removeprefix('pair-')
+            daemon.grant(code)
+            require(peer.line() == 'populated', 'WebView queue')
+            remote = Remote(url, daemon)
+            if count > 1:
+                seed(folder, count)
+            names = [f'paced-{i}.bin' for i in range(12)] if count == 0 else []
+            for name in names:
+                remote.add(runner.origin, name, size=TOTAL, sha256=DIGEST, parts=2)
+            pids = daemon.proc.pid, peer.proc.pid
+            with Sampler(*pids, before) as sampler:
+                if names:
+                    move(remote, names)
+                else:
+                    time.sleep(8)
+            require(peer.proc.poll() is None, 'WebView exited')
+            list_bytes = (remote.call('jobs'), remote.size)[1]
+            # The page logs out when it gives up, so a live session shows it is still connected.
+            daemon.send('revoke ' + code)
+            connected = daemon.line() == 'ok'
+        daemon.send('stop')
+        require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
+    peak, last = sampler.peak, sampler.rows[-1]
+    return dict(jobs=count or 13, transfers=len(names), connected=connected, list_bytes=list_bytes, peak=peak['rss'], core=peak['core'],
+                window=peak['window'], helpers=peak['helpers'], settled=last['rss'], samples=len(sampler.rows))
 
 
 def saturated(root, runner, binaries, trial):
@@ -319,8 +371,12 @@ def saturated(root, runner, binaries, trial):
         stopped = 1000 * (time.perf_counter() - start)
         eventually(lambda: sum(j['state'] == 'complete' for j in remote.jobs().values()) == 90, 'freed slot was not reused', 60)
         require(remote.jobs()['held-1.bin']['state'] == 'running', 'other holder was disturbed')
+        ended = [j['state'] for n, j in remote.jobs().items() if n.startswith('wait-')]
+        require(sorted(ended) == ['cancelled'] * 10 + ['complete'] * 90, 'unexpected final states')
+        require(snapshot(peer)['role'] == 'admin', 'window disconnected')
         close_native(peer, daemon, code)
-        return dict({k: round(max(v), 1) for k, v in times.items()}, stopped_ms=round(stopped, 1), completed=90, cancelled=10)
+        return dict({k: round(max(v), 1) for k, v in times.items()}, stopped_ms=round(stopped, 1),
+                    completed=ended.count('complete'), cancelled=ended.count('cancelled'))
 
 
 def guidance(root, runner, binaries):
@@ -360,10 +416,12 @@ def main():
     options = parser.parse_args()
     counts = list(map(int, options.history.split(',')))
     chosen = options.only.split(',')
-    result = dict(os=platform.system(), version=platform.release(), arch=platform.machine(), cpus=os.cpu_count(), limit=LIMIT)
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    changed = bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
+    result = dict(commit=commit, changed=changed, os=platform.system(), version=platform.release(), arch=platform.machine(), cpus=os.cpu_count(), limit=LIMIT)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        binaries = build(root)
+        binaries = build(root, chosen)
         with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
             server.events, server.lock = [], threading.Lock()
             server.blocked, server.release, server.cancelled = (threading.Event() for _ in range(3))
@@ -374,11 +432,16 @@ def main():
                     result['guidance'] = guidance(root, runner, binaries)
                     print('load-guidance', json.dumps(result['guidance'], ensure_ascii=False), flush=True)
                 for trial in range(options.trials):
-                    for name in ('startup', 'transfer', 'saturated'):
+                    for name, stage in (('startup', startup), ('transfer', transfer), ('saturated', saturated)):
                         if name in chosen:
-                            row = globals()[name](root, runner, binaries, trial)
+                            row = stage(root, runner, binaries, trial)
                             result.setdefault(name, []).append(row)
                             print('load-' + name, trial + 1, json.dumps(row), flush=True)
+                    if 'wails' in chosen:
+                        for count in [0, *counts]:
+                            row = wails(root, runner, binaries, count, trial)
+                            result.setdefault('wails', []).append(row)
+                            print('load-wails', trial + 1, json.dumps(row), flush=True)
                     if 'history' in chosen:
                         # Rotate the order so drift does not favour one size.
                         k = trial % len(counts)
