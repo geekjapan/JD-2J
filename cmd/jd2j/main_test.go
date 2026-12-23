@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/geekjapan/JD-2J/internal/download"
 )
 
 func TestExplainFailures(t *testing.T) {
@@ -45,6 +50,58 @@ func TestExplainFailures(t *testing.T) {
 			t.Errorf("%q does not mention %q", text, want)
 		}
 	}
+}
+
+// Without -size and -sha256 the source cannot be at fault, only the file on this machine.
+func TestExplainChangedPartialFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const half = 1 << 20
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(2*half))
+		_, _ = w.Write(make([]byte, half))
+		w.(http.Flusher).Flush()
+		if err := changePartial(dir, half); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write(make([]byte, half))
+	}))
+	defer srv.Close()
+	err := run(t.Context(), []string{"get", "-dir", dir, "-fixture-origin", srv.URL, "-name", "a", srv.URL}, io.Discard)
+	if err == nil {
+		t.Fatal("published a changed file")
+	}
+	if text := explain(err); download.Reason(err.Error()) != "integrity" || !strings.Contains(text, "partial file") || !strings.Contains(text, "cancel") {
+		t.Errorf("a changed partial file is explained as %q", text)
+	}
+}
+
+// changePartial waits until the first part of the only transfer is on disk.
+func changePartial(dir string, size int64) error {
+	for range 1000 {
+		names, err := filepath.Glob(filepath.Join(dir, ".jd2j", "*.part"))
+		if err != nil {
+			return err
+		}
+		if len(names) == 1 {
+			f, err := os.OpenFile(names[0], os.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+			info, err := f.Stat()
+			if err == nil && info.Size() >= size {
+				_, err = f.WriteAt([]byte("changed"), 0)
+				return errors.Join(err, f.Close())
+			}
+			if err = errors.Join(err, f.Close()); err != nil {
+				return err
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.New("no partial file")
 }
 
 func TestCLI(t *testing.T) {

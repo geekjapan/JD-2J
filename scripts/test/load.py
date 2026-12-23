@@ -591,6 +591,7 @@ def refuse(args, folder, env):
 def guidance(root, runner, binaries):
     """Record what the window, the API and the CLI say after each recoverable failure, then judge it."""
     collision, mismatch, exhausted = 'name-collision', 'hash-mismatch', 'retries-exhausted'
+    changed = 'changed-on-disk'
     cases = [(mismatch, 'mismatch.bin', '/small', '0' * 64), (exhausted, 'retry.bin', '/unavailable', '')]
     result = {label: {} for label in (collision, mismatch, exhausted)}
     with session(root, runner, binaries, 'guidance') as (folder, url, daemon, peer):
@@ -614,6 +615,16 @@ def guidance(root, runner, binaries):
             job = remote.jobs()[name]
             require(not (folder / name).exists(), 'failed output published')
             result[label].update(window=state['selected'], api=job.get('error'), retries=job['retries'])
+        # Nothing to compare with was given here, so only the change on disk can explain the failure.
+        click(peer, 'propose', file='changed.bin', url=runner.origin + '/held-changed', hash='')
+        click(peer, 'confirm')
+        eventually(lambda: remote.jobs()['changed.bin']['received'] >= 10 << 20, changed)
+        with open(folder / '.jd2j' / (remote.jobs()['changed.bin']['id'] + '.part'), 'r+b') as part:
+            part.write(b'changed')
+        runner.server.cancelled.set()
+        eventually(lambda: job_at(peer, 'changed.bin', 'failed'), changed, 90)
+        require(not (folder / 'changed.bin').exists(), 'changed output published')
+        result[changed] = dict(window=snapshot(peer, job='changed.bin')['selected'], api=remote.jobs()['changed.bin'].get('error'))
         with channel([binaries['cli'], 'remote', url], folder, runner.env, stderr=subprocess.PIPE) as terminal:
             daemon.grant(json.loads(terminal.line())['code'])
             require(json.loads(terminal.line())['role'] == 'admin', 'remote role')
@@ -647,6 +658,8 @@ def guidance(root, runner, binaries):
     failures = {label: result[label] for label in (collision, mismatch, exhausted)}
     distinct(failures, 'window', {collision: '別の保存名', mismatch: 'ハッシュ', exhausted: '再試行'})
     distinct(failures, 'api', {})
+    require(result[changed]['api'] == 'integrity' and '変更' in result[changed]['window'],
+            f'changed file not explained {result[changed]}')
     distinct(failures, 'remote', {collision: 'another name'})
     distinct(failures, 'cli', {collision: 'another -name', mismatch: '-sha256', exhausted: 'retries'})
     for mode in ('delete', 'wal'):

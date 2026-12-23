@@ -133,6 +133,8 @@ func TestNativeFailureText(t *testing.T) {
 	// A failed job keeps its name, so adding it again before cancelling it ends in a collision.
 	if text := failureText(download.Job{Failure: "integrity"}); !strings.Contains(text, "中止") {
 		t.Errorf("integrity leaves out the cancel step: %s", text)
+	} else if !strings.Contains(text, "変更") {
+		t.Errorf("integrity blames only the expected values, which may not be given: %s", text)
 	}
 	// Reasons from a later daemon, and the single one an older daemon sends, keep the general advice.
 	if failureText(download.Job{Failure: "later"}) != general || general == "" {

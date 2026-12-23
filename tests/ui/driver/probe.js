@@ -247,7 +247,7 @@ async function run() {
       await until("crawler-answer",()=>!id("proposal").open && !id("add").hasAttribute("aria-busy"));
     }
     await until("crawler-complete",()=>id("finished").textContent==="3");
-    for (const [path,name,words] of [["/small","mismatch.bin",["SHA-256","登録し直"]],["/unavailable","retry.bin",["再試行 2 回","再開"]]]) {
+    for (const [path,name,words] of [["/small","mismatch.bin",["SHA-256","変更","登録し直"]],["/unavailable","retry.bin",["再試行 2 回","再開"]]]) {
       await add(path,name);
       const failed=()=>[...document.querySelectorAll('#jobs li[data-state="failed"]')].find(li=>li.textContent.includes(name));
       await until("failed-row",failed);
