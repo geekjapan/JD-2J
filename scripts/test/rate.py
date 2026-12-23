@@ -179,7 +179,7 @@ def main():
                     window = fastest(cumulative(server.sent))
                     print('rate-sample', trial + 1, json.dumps(dict(
                         client=client, limit=rate, jobs=jobs, files=count, seconds=round(seconds, 2), average=round(average, 1),
-                        used=round(average / rate, 2) if rate else None, fastest_second=round(window, 1),
+                        used=round(average / rate, 2) if rate else None, fastest_second=round(window, 1) if window else None,
                         fastest_recorded=round(recorded, 1) if recorded else None, requests=server.most,
                     )), flush=True)
                     case = f'{client}-{rate}-{jobs} trial {trial + 1}'
