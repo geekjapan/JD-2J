@@ -14,7 +14,7 @@
     __proto__:null,
     transfer:() => "配信元・空き容量・ハッシュを確認してください。",
     collision:() => "保存先に同じ名前のファイルがあります。中止し、別の保存名で登録し直してください。",
-    integrity:() => "サイズか SHA-256 が指定値と一致しません。指定値と配信元を確認し、中止して登録し直してください。",
+    integrity:() => "サイズか SHA-256 が指定値と違うか、転送中のファイルが保存先で変更されました。指定値、配信元、保存先を確認し、中止して登録し直してください。",
     unavailable:job => "配信元が応答しないか、エラーを返しました。再試行 " + job.retries + " 回で打ち切りました。時間をおいて再開してください。"
   };
   // The daemon sends a bounded window. "past" holds one page of older finished jobs while someone reads them.
