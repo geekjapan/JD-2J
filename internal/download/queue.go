@@ -1144,16 +1144,19 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		return err
 	}
 	for ctx.Err() == nil {
-		for len(ids) > 0 && reading < e.opt.Jobs && len(active) < limit && ctx.Err() == nil {
-			key := ids[0]
-			ids = ids[1:]
-			active[key] = true
-			reading++
-			go func() {
-				err := e.runJob(ctx, key, stopOnDisk, func() { results <- result{id: key, received: true} })
-				stopOnDisk(err)
-				results <- result{id: key, err: err}
-			}()
+		if n := min(len(ids), e.opt.Jobs-reading, limit-len(active)); n > 0 && ctx.Err() == nil {
+			var batch sync.WaitGroup
+			batch.Add(n)
+			for _, key := range ids[:n] {
+				active[key] = true
+				reading++
+				go func() {
+					err := e.runJob(ctx, key, stopOnDisk, func() { results <- result{id: key, received: true} }, &batch)
+					stopOnDisk(err)
+					results <- result{id: key, err: err}
+				}()
+			}
+			ids = ids[n:]
 		}
 		if poll == nil && len(active) == 0 {
 			return first
@@ -1245,9 +1248,13 @@ func (e *Engine) claim(ctx context.Context, id string) (leave func(), err error)
 	return leave, err
 }
 
-func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error), received func()) error {
+// runJob reads what the first request needs and leaves the batch. The claims wait for the whole batch, because a commit
+// keeps every other job from the database.
+func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error), received func(), batch *sync.WaitGroup) error {
 	e.busy.Add(1)
 	defer e.busy.Add(-1)
+	loaded := sync.OnceFunc(batch.Done)
+	defer loaded()
 	job, err := scan(e.db.QueryRowContext(parent, jobColumns+"WHERE id=?", id))
 	if err != nil {
 		return err
@@ -1256,11 +1263,17 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 		return context.Cause(parent)
 	}
 	if job.State == "publishing" {
+		loaded()
 		return e.finish(parent, job)
 	}
 	if job.State != "queued" {
 		return nil
 	}
+	t, err := e.load(job)
+	if err != nil {
+		return err
+	}
+	loaded()
 	ctx, cancel := context.WithTimeout(parent, e.opt.Timeout)
 	received = sync.OnceFunc(received)
 	// The first request does not wait for the commit that claims the job. Its response does, before it touches a file.
@@ -1268,6 +1281,7 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 	var refused error
 	claimed, done := make(chan struct{}), make(chan error)
 	go func() {
+		batch.Wait()
 		leave, refused = e.claim(parent, id)
 		close(claimed)
 		if refused != nil {
@@ -1277,7 +1291,9 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 		}
 		e.watch(ctx, id, cancel, stopOnDisk, done)
 	}()
-	size, sum, err := e.download(ctx, job, func() error { <-claimed; return refused }, received, func() { received(); leave() })
+	t.claimed = func() error { <-claimed; return refused }
+	t.received = received
+	size, sum, err := t.download(ctx, func() { received(); leave() })
 	<-claimed
 	if refused != nil {
 		cancel()

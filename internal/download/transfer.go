@@ -124,15 +124,20 @@ type transfer struct {
 	ending        bool
 }
 
-// download ends with the publishing state. finished reports that change as enlisted.
-func (e *Engine) download(ctx context.Context, j Job, claimed func() error, received, finished func()) (length int64, checksum string, failure error) {
-	if err := e.free(j.Name); err != nil {
-		return 0, "", err
-	}
-	t := transfer{Engine: e, job: j, claimed: claimed, received: received, client: e.client, retries: e.opt.Retries, resume: true, sums: map[int64][sha256.Size]byte{}}
+func (e *Engine) load(j Job) (*transfer, error) {
+	t := &transfer{Engine: e, job: j, client: e.client, retries: e.opt.Retries, resume: true, sums: map[int64][sha256.Size]byte{}}
 	if e.db.QueryRow(`SELECT url,expected,size,etag,source,total,
  etag='' AND source='' AND total=-1 AND NOT EXISTS(SELECT 1 FROM blocks WHERE id=jobs.id) FROM jobs WHERE id=?`, j.ID).Scan(&t.raw, &t.expected, &t.size, &t.rep.ETag, &t.rep.Source, &t.rep.Total, &t.fresh) != nil {
-		return 0, "", ErrDisk
+		return nil, ErrDisk
+	}
+	return t, nil
+}
+
+// download ends with the publishing state. finished reports that change as enlisted.
+func (t *transfer) download(ctx context.Context, finished func()) (length int64, checksum string, failure error) {
+	j := t.job
+	if err := t.free(j.Name); err != nil {
+		return 0, "", err
 	}
 	if j.Parts < 1 || j.Parts > 16 {
 		return 0, "", ErrState
@@ -140,7 +145,7 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 	if t.raw == acceptedPlan {
 		expires, err := t.authorize()
 		if err == nil {
-			err = claimed() // Each request of a plan checks that its job is running.
+			err = t.claimed() // Each request of a plan checks that its job is running.
 		}
 		if err != nil {
 			return 0, "", err
@@ -155,7 +160,7 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 			return 0, "", err
 		}
 		t.raw = target
-		t.client = e.opt.directClient(u)
+		t.client = t.opt.directClient(u)
 		defer t.client.CloseIdleConnections()
 	}
 	t.limiter.start()
@@ -167,7 +172,7 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 	defer func() {
 		failure = worse(failure, t.settled())
 		if t.ending {
-			e.ending.Add(-1)
+			t.Engine.ending.Add(-1)
 		}
 	}()
 	started := !t.resume || !strong(t.rep.ETag) || t.rep.Total < 1
