@@ -608,21 +608,62 @@ func TestParallelLimitAndRate(t *testing.T) {
 	}
 }
 
-type stalledReader struct{ stall time.Duration }
+type transport func(*http.Request) (*http.Response, error)
 
-func (r stalledReader) Read(b []byte) (int, error) {
-	time.Sleep(r.stall)
-	return len(b), nil
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// served answers in memory, so that a test can run on a synthetic clock. read observes the bytes that the engine takes.
+func served(e *Engine, read func(n int), handler http.HandlerFunc) {
+	e.client = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		handler(w, r)
+		resp := w.Result()
+		resp.Request = r
+		resp.Body = watchedBody{resp.Body, read}
+		return resp, nil
+	})}
 }
 
-// Time spent outside the limiter counts toward the limit instead of adding to it.
+type slowDisk struct {
+	*os.File
+	write func(off int64)
+	sync  time.Duration
+}
+
+func (f slowDisk) WriteAt(b []byte, off int64) (int, error) {
+	if f.write != nil {
+		f.write(off)
+	}
+	return f.File.WriteAt(b, off)
+}
+
+func (f slowDisk) Sync() error {
+	time.Sleep(f.sync)
+	return f.File.Sync()
+}
+
+type watchedBody struct {
+	io.Reader
+	read func(n int)
+}
+
+func (b watchedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.read(n)
+	return n, err
+}
+
+func (watchedBody) Close() error { return nil }
+
+// Time spent on slow reads and durable writes counts toward the limit instead of adding to it.
 func TestRateCreditsSlowWork(t *testing.T) {
 	const rate = 16 << 20
+	data := make([]byte, 16*blockSize)
 	for _, test := range []struct {
-		name    string
-		readers int
-		stall   time.Duration
-		pause   time.Duration
+		name  string
+		jobs  int
+		stall time.Duration
+		sync  time.Duration
 	}{
 		{"slow reads", 1, 250 * time.Microsecond, 0},
 		{"durable writes", 1, 0, 35 * time.Millisecond},
@@ -631,29 +672,135 @@ func TestRateCreditsSlowWork(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir := private(t)
 			synctest.Test(t, func(t *testing.T) {
-				e := openTest(t, dir, &httptest.Server{}, Options{BytesPerSecond: rate})
-				e.limiter.start()
-				start := time.Now()
-				var group sync.WaitGroup
-				for range test.readers {
-					group.Go(func() {
-						r := pacedReader{t.Context(), stalledReader{test.stall}, &e.limiter}
-						for range 16 {
-							if _, err := io.CopyN(io.Discard, r, blockSize); err != nil {
-								t.Error(err)
-							}
-							time.Sleep(test.pause)
-						}
-					})
+				e := openTest(t, dir, &httptest.Server{}, Options{Jobs: test.jobs, BytesPerSecond: rate})
+				served(e, func(int) { time.Sleep(test.stall) }, func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, data, `"a"`) })
+				e.wrapStage = func(f *os.File) stage { return slowDisk{File: f, sync: test.sync} }
+				for i := range test.jobs {
+					add(t, e, Spec{URL: "https://example.invalid/", Name: "file" + strconv.Itoa(i)})
 				}
-				group.Wait()
-				used := float64(test.readers) * 16 * float64(blockSize) / time.Since(start).Seconds() / rate
+				start := time.Now()
+				if err := e.Run(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+				used := float64(test.jobs*len(data)) / time.Since(start).Seconds() / rate
 				if used < 0.9 || used > 1.0001 {
 					t.Fatalf("used %.2f of the limit", used)
 				}
 			})
 		})
 	}
+}
+
+// The blocks held for a slow disk depend on the connections, not on the number of jobs.
+func TestSlowDiskBoundsBlocks(t *testing.T) {
+	const jobs, connections, size = 12, 4, 8 * blockSize
+	data := make([]byte, size)
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{Jobs: jobs, Connections: connections})
+		var read, written atomic.Int64
+		served(e, func(n int) { read.Add(int64(n)) }, func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, data, `"a"`) })
+		release := make(chan struct{})
+		e.wrapStage = func(f *os.File) stage {
+			return slowDisk{File: f, write: func(off int64) {
+				if off > 0 {
+					<-release
+				}
+				written.Add(blockSize)
+			}}
+		}
+		for i := range jobs {
+			add(t, e, Spec{URL: "https://example.invalid/", Name: "file" + strconv.Itoa(i), Parts: 2})
+		}
+		done := make(chan error, 1)
+		go func() { done <- e.Run(t.Context(), "") }()
+		time.Sleep(time.Minute)
+		if held := (read.Load() - written.Load()) / blockSize; held < connections || held > connections+2 {
+			t.Errorf("held %d blocks for %d connections", held, connections)
+		}
+		close(release)
+		if err := <-done; err != nil || written.Load() != jobs*size {
+			t.Fatal(err, written.Load())
+		}
+	})
+}
+
+func TestDiskFailureStopsStalledOrigin(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, blockSize+10))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	e.wrapStage = func(f *os.File) stage { return &fullDisk{File: f, mode: "full"} }
+	add(t, e, Spec{URL: srv.URL, Name: "output"})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := e.Run(ctx, ""); !errors.Is(err, ErrDisk) || ctx.Err() != nil {
+		t.Fatal(err, ctx.Err())
+	}
+}
+
+// A new job must not wait for the poll that finds the jobs of other processes.
+func TestAddedJobStartsAtOnce(t *testing.T) {
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{})
+		first := make(chan time.Time, 1)
+		served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) {
+			first <- time.Now()
+			serveRange(w, r, []byte("data"), `"a"`)
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- e.Watch(ctx, func(context.Context) error { return nil }, nil) }()
+		time.Sleep(250 * time.Millisecond)
+		start := time.Now()
+		j := add(t, e, Spec{URL: "https://example.invalid/", Name: "file"})
+		if waited := (<-first).Sub(start); waited > 10*time.Millisecond {
+			t.Errorf("first request after %s", waited)
+		}
+		time.Sleep(time.Second)
+		state(t, e, j.ID, "complete")
+		cancel()
+		<-done
+	})
+}
+
+// A finished download waits for the disk alone, so it must not keep the next one from the network.
+func TestNextJobReadsDuringPublication(t *testing.T) {
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{Jobs: 1})
+		second := make(chan struct{})
+		served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/file1" {
+				close(second)
+			}
+			serveRange(w, r, []byte("data"), `"a"`)
+		})
+		var once sync.Once
+		e.fault = func(phase string) error {
+			if phase == "before-link" {
+				once.Do(func() {
+					select {
+					case <-second:
+					case <-time.After(time.Minute):
+						t.Error("the next job waited for the publication")
+					}
+				})
+			}
+			return nil
+		}
+		for i := range 2 {
+			name := "file" + strconv.Itoa(i)
+			add(t, e, Spec{URL: "https://example.invalid/" + name, Name: name, Priority: 1 - i})
+		}
+		if err := e.Run(t.Context(), ""); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestRateAfterIdle(t *testing.T) {
