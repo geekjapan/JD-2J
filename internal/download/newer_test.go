@@ -48,8 +48,14 @@ func TestNewerSchemaIsNamedAndUntouched(t *testing.T) {
 	}
 }
 
-// A later release that uses WAL and crashes leaves its version in the log, with the old one still in the main file.
+// A daemon that is killed leaves its log and the index of the log. A copy or a restore may lack the index.
 func TestNewerSchemaInWriteAheadLog(t *testing.T) {
+	t.Run("killed", func(t *testing.T) { refuseLog(t, "", "-wal", "-shm") })
+	t.Run("restored", func(t *testing.T) { refuseLog(t, "", "-wal") })
+}
+
+// The version is only in the log, with the old one still in the main file.
+func refuseLog(t *testing.T, files ...string) {
 	source, dir := private(t), private(t)
 	for _, folder := range []string{source, dir} {
 		e, err := Open(folder, Options{})
@@ -69,7 +75,7 @@ func TestNewerSchemaInWriteAheadLog(t *testing.T) {
 	}
 	copied := filepath.Join(dir, privateDir, "queue.db")
 	before := map[string][]byte{}
-	for _, suffix := range []string{"", "-wal"} {
+	for _, suffix := range files {
 		if before[suffix], err = os.ReadFile(path + suffix); err != nil {
 			t.Fatal(err)
 		}
