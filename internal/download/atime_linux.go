@@ -17,8 +17,15 @@ func skipAtime(root *os.Root) {
 		return
 	}
 	defer dir.Close()
-	flags, err := unix.IoctlGetInt(int(dir.Fd()), unix.FS_IOC_GETFLAGS)
-	if err == nil && flags&noAtime == 0 {
-		_ = unix.IoctlSetPointerInt(int(dir.Fd()), unix.FS_IOC_SETFLAGS, flags|noAtime)
+	setAttribute(dir, noAtime)
+}
+
+// keepAtime removes the inherited attribute from a new working file, which later becomes the user's file.
+func keepAtime(f *os.File) { setAttribute(f, 0) }
+
+func setAttribute(f *os.File, value int) {
+	flags, err := unix.IoctlGetInt(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+	if err == nil && flags&noAtime != value {
+		_ = unix.IoctlSetPointerInt(int(f.Fd()), unix.FS_IOC_SETFLAGS, flags&^noAtime|value)
 	}
 }

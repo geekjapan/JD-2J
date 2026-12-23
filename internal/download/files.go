@@ -125,6 +125,7 @@ func (s *storage) openStage(id string, write bool) (*os.File, error) {
 			f.Close()
 			return nil, stageError(err)
 		}
+		keepAtime(f)
 		return f, nil
 	}
 	if err != nil {
