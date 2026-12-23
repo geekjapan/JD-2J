@@ -123,9 +123,19 @@ async function run() {
   click(id("connect"));
   await until("withdraw",()=>id("grant").textContent.startsWith("revoke ") && !id("connect").hasAttribute("aria-disabled"));
   check(document.activeElement===id("grant") && id("pair-roles").hidden);
-  window.fetch = fetchAPI;
+  // Name the reply in the failure, because the page shows one message for several causes. 000 means no reply.
+  let reply = "";
+  window.fetch = async (url,options) => {
+    reply = "-000";
+    const res = await fetchAPI(url,options);
+    reply = "-" + res.status;
+    return res;
+  };
   click(id("withdraw"));
-  await until("released",()=>!id("connect").hidden && !id("grant").textContent);
+  await until("released",()=>!id("connect").hidden && !id("grant").textContent).catch(e=>{
+    stage += reply;
+    throw e;
+  });
   let interrupted = false;
   window.fetch = async (url,options) => {
     const res = await fetchAPI(url,options);

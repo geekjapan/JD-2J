@@ -574,10 +574,13 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
             )
             return record
         challenge = feedback.line()
-        require(
-            challenge.startswith('pair-'),
-            challenge if challenge.startswith('failed-') else 'no pairing request',
-        )
+        if challenge.startswith('failed-'):
+            # A daemon that is stopping reports its reason only after it has closed the queue.
+            try:
+                raise RuntimeError(f'{challenge}, daemon exit {daemon.proc.wait(timeout=10)}')
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(challenge + ', daemon running') from None
+        require(challenge.startswith('pair-'), 'no pairing request')
         daemon.grant(challenge[5:])
         final = 'close' if mode == 'desktop' else 'detached'
         for expected in ('configured', 'paused', 'aliased', 'mapped', 'transferring', final):
