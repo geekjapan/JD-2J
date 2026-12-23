@@ -1,7 +1,7 @@
 {
   "darwin": {
     "arch": "arm64",
-    "sha256": "36fb1ea53dedacefc9d50271f67fda0287033dccb76017c79754191f191b6553",
+    "sha256": "ff0212954486b65fad2100c7c9f786bad1bc697a8a4ebe3fb8918d1354ad0b56",
     "retained": "ccc8b35616abc96ab2cd60e3c3e2cd893308573152e1e973bbcc54e358c27f28",
     "native": [
       "6896729e08f97a3e13e5778058e61c01638ef1783655028bf264c13d93414a4f",
@@ -13,7 +13,7 @@
   },
   "linux": {
     "arch": "amd64",
-    "sha256": "58c126ad9ca34df5be589548afc08a842e88404865b4a369523a8a4e4b9cbea4",
+    "sha256": "9999f81c87937cd61c461251a7eb480738e22bec9ea5944defc7914913aa0fc2",
     "retained": "8e745388a068fe73ee3cc20b3e59387d7067aecc188b54fbd41ebeeafdb89378",
     "native": [
       "8fccafa2d55e9eede2c4bde7d5ad4488e988efec22c6581330be8ff515fb4206",
@@ -27,7 +27,7 @@
   },
   "windows": {
     "arch": "amd64",
-    "sha256": "e7d31e354703cb4fd9b05c530e20997eae4cd7417823e3e5d52d3ce63002a4bd",
+    "sha256": "507f392311c7d16cf11807bd90bb4e1b8e0e2e808967ad15eee356def2c62ea8",
     "retained": "00e73d1e23394b6ba59cbb0fccc633d4cffbc4e8f95b7d20d62bb905e20033ff",
     "native": [
       "84c0faaee2e8268ff50a42e67cedd85737c2141228b947eb01a77325a6ce81a0",
