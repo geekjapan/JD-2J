@@ -131,6 +131,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 			s.root.Close()
 		}
 	}()
+	skipAtime(s.root)
 	dbPath := filepath.Join(privateDir, "queue.db")
 	for _, file := range []string{"queue.db", "control.lock", "worker.lock"} {
 		f, createErr := s.root.OpenFile(filepath.Join(privateDir, file), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
