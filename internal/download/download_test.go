@@ -770,6 +770,40 @@ func TestCommittedChangeReturnsAtOnce(t *testing.T) {
 	})
 }
 
+// A commit holds the only connection to the database. The one that claims a job must not start before the jobs that
+// begin with it have read what they need for their first request.
+func TestJobsThatStartTogetherAskAtOnce(t *testing.T) {
+	const jobs, commit = 4, 50 * time.Millisecond
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{Jobs: jobs})
+		start := time.Now()
+		var late atomic.Int32
+		served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) {
+			if time.Since(start) > 0 {
+				late.Add(1)
+			}
+			serveRange(w, r, []byte("data"), `"a"`)
+		})
+		e.fault = func(phase string) error {
+			if phase == "before-commit" {
+				time.Sleep(commit)
+			}
+			return nil
+		}
+		for i := range jobs {
+			add(t, e, Spec{URL: "https://example.invalid/", Name: "file" + strconv.Itoa(i)})
+		}
+		start = time.Now()
+		if err := e.Run(t.Context(), ""); err != nil {
+			t.Fatal(err)
+		}
+		if n := late.Load(); n > 0 {
+			t.Fatalf("%d of %d first requests waited for a commit", n, jobs)
+		}
+	})
+}
+
 // The end of a job needs one flush and two commits. A commit of block records that starts shortly before must not add
 // a third, whatever the time since the last one.
 func TestEndWaitsForTwoCommits(t *testing.T) {
