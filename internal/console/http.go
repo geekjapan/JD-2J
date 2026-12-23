@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/consolehttp"
+	"github.com/geekjapan/JD-2J/internal/download"
 )
 
 func Origin(addr string, tls bool) (string, error) {
@@ -128,7 +129,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, nil)
 		return
 	}
-	if r.Method == "GET" && r.URL.Path == "/v1/events" {
+	if r.Method == "GET" && (r.URL.Path == "/v1/events" || r.URL.Path == "/v1/queue/events") {
 		s.events(w, r, key)
 		return
 	}
@@ -157,8 +158,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, key digest) {
 	defer ticker.Stop()
 	var last []byte
 	var sent time.Time
+	// Released clients follow /v1/events, which keeps sending every job and grows with the history.
+	windowed := r.URL.Path == "/v1/queue/events"
 	for {
-		jobs, err := s.jobs()
+		var q download.Queue
+		var err error
+		if windowed {
+			q, err = s.queue()
+		} else {
+			q.Jobs, err = s.jobs()
+		}
 		s.mu.Lock()
 		record, valid := s.active(key, time.Now())
 		snapshot := s.display(s.role(record.actor))
@@ -173,7 +182,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, key digest) {
 			}
 			return
 		}
-		snapshot["jobs"] = jobs
+		snapshot["jobs"] = q.Jobs
+		if windowed {
+			snapshot["counts"], snapshot["older"] = q.Counts, q.Older
+		}
 		data, err := json.Marshal(snapshot)
 		if err != nil {
 			if last == nil {

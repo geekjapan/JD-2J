@@ -40,11 +40,43 @@ func (p preferences) options() []string {
 	return ids
 }
 
+// The rows are one window of the queue, or one page of finished jobs when past is set. The counts cover every job.
 type view struct {
 	code, role, message string
 	prefs               preferences
 	jobs                []download.Job
+	counts              download.Counts
+	older               string
+	past                bool
 	plan                *console.PlanSummary
+}
+
+func (v view) title() string {
+	if v.role == "" {
+		return ""
+	}
+	ended := 0
+	for _, j := range v.jobs {
+		if j.Finished() {
+			ended++
+		}
+	}
+	c := v.counts
+	text := fmt.Sprintf("未完了 %d 件", c.Active)
+	if active := len(v.jobs) - ended; !v.past && active < c.Active {
+		text += fmt.Sprintf("のうち %d 件", active)
+	}
+	text += fmt.Sprintf("　完了 %d", c.Complete)
+	if c.Cancelled > 0 {
+		text += fmt.Sprintf("・中止 %d", c.Cancelled)
+	}
+	text += " 件"
+	if v.past {
+		text += fmt.Sprintf("のうち以前の %d 件", ended)
+	} else if ended < c.Complete+c.Cancelled {
+		text += fmt.Sprintf("のうち新しい %d 件", ended)
+	}
+	return text
 }
 
 type command struct {
@@ -58,6 +90,8 @@ type controller struct {
 	client         *consoleclient.Client
 	paired         time.Time
 	revocationCode string
+	latest         []download.Job // The last window, compared for notices even while a page is shown.
+	outdated       bool
 }
 
 func (c *controller) leave() bool {
@@ -70,7 +104,7 @@ func (c *controller) leave() bool {
 	if !ok {
 		c.message = what + "を確認できません。デーモンで revoke " + c.revocationCode + " を実行してから再接続してください。"
 	}
-	c.client, c.revocationCode = nil, ""
+	c.client, c.revocationCode, c.latest, c.outdated = nil, "", nil, false
 	return ok
 }
 
@@ -123,18 +157,18 @@ func (c *controller) update(ctx context.Context, reload bool) error {
 		c.plan = nil
 		c.message = "計画の期限が切れました。もう一度確認してください。"
 	}
-	var jobs []download.Job
-	if err = c.call(ctx, "jobs", nil, &jobs); err != nil {
+	window, err := c.client.Queue(ctx)
+	outdated := errors.Is(err, consoleclient.ErrOutdated)
+	if err != nil && !outdated {
 		return err
 	}
-	for _, j := range jobs {
-		if !filename.Valid(j.Name) || j.ID == "" || states[j.State] == "" {
-			return consoleclient.ErrRemote
-		}
+	jobs := window.Jobs
+	if !displayable(jobs) {
+		return consoleclient.ErrRemote
 	}
-	if !reload && c.prefs.Settings.Notify && c.plan == nil && c.jobs != nil {
-		previous := make(map[string]string, len(c.jobs))
-		for _, j := range c.jobs {
+	if !reload && c.prefs.Settings.Notify && c.plan == nil && c.latest != nil {
+		previous := make(map[string]string, len(c.latest))
+		for _, j := range c.latest {
 			previous[j.ID] = j.State
 		}
 		for _, j := range jobs {
@@ -144,8 +178,25 @@ func (c *controller) update(ctx context.Context, reload bool) error {
 			}
 		}
 	}
-	c.jobs = jobs
+	// The job that makes the list too long has usually just finished. This matters more than its notice.
+	if outdated && !c.outdated {
+		c.message = "履歴が多く、古い版のデーモンでは一部しか表示できません。デーモンを更新してください。"
+	}
+	c.outdated = outdated
+	c.latest, c.counts = jobs, window.Counts
+	if !c.past {
+		c.jobs, c.older = jobs, window.Older
+	}
 	return nil
+}
+
+func displayable(jobs []download.Job) bool {
+	for _, j := range jobs {
+		if !filename.Valid(j.Name) || j.ID == "" || states[j.State] == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *controller) act(ctx context.Context, a command) error {
@@ -165,7 +216,20 @@ func (c *controller) act(ctx context.Context, a command) error {
 	if c.client == nil {
 		return nil
 	}
-	if a.id == refresh || a.id == idle {
+	if a.id == older {
+		page, err := c.client.Older(ctx, c.older)
+		if err != nil {
+			return err
+		}
+		if !displayable(page.Jobs) {
+			return consoleclient.ErrRemote
+		}
+		c.jobs, c.older, c.past = page.Jobs, page.Older, true
+		return nil
+	}
+	if a.id == refresh || a.id == newest || a.id == idle {
+		c.past = c.past && a.id == idle
+		c.outdated = c.outdated && a.id != refresh
 		return c.update(ctx, a.id == refresh)
 	}
 	if c.role != "admin" && c.role != "operator" {
@@ -250,6 +314,7 @@ func (c *controller) act(ctx context.Context, a command) error {
 	default:
 		return consoleclient.HTTPError(400)
 	}
+	c.past = false
 	return c.update(ctx, a.id == save)
 }
 

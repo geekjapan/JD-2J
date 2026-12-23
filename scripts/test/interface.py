@@ -170,7 +170,7 @@ def native_outage(binary, url, daemon, folder, runner):
             if unavailable.is_set():
                 self.send_error(503)
                 return
-            require(self.path in ('/v1/pair', '/v1/session', '/v1/settings', '/v1/jobs', '/v1/leave'), 'route')
+            require(self.path in ('/v1/pair', '/v1/session', '/v1/settings', '/v1/queue', '/v1/leave'), 'route')
             headers = {'Origin': url}
             if self.headers.get('Authorization'):
                 headers['Authorization'] = self.headers['Authorization']
@@ -418,7 +418,7 @@ def check_cli(cli, url, daemon, folder, runner):
         peer.command('site {"name":"library","plugin":"remove"}')
         require(peer.command('settings')['sites'] == {}, 'site removal')
         add('background.bin', '/busy')
-        eventually(lambda: peer.command('next')['jobs'][-1]['received'] > 0, 'background task')
+        eventually(lambda: any(j['name'] == 'background.bin' and j['received'] > 0 for j in peer.command('next')['jobs']), 'background task')
         peer.send('quit')
         require(peer.proc.wait(timeout=10) == 0, 'CLI exit')
 
@@ -638,7 +638,7 @@ def window_endpoint(pid):
 
 def check_webview(binary, url, daemon, folder, env):
     # Only the isolated reader session crosses this loopback observer. No browser driver is running.
-    steps = ['pair', 'session', 'events']
+    steps = ['pair', 'session', 'queue/events']
     auth = challenge = None
 
     class Reader(Origin):
@@ -669,7 +669,7 @@ def check_webview(binary, url, daemon, folder, env):
                 upstream.request(self.command, self.path, body=body, headers=headers)
                 response = upstream.getresponse()
                 require(response.status == (201 if step == 'pair' else 200), 'unexpected reader response')
-                if step == 'events':
+                if step == 'queue/events':
                     data = response.readline(65536)
                     require(data.startswith(b'data: ') and data.endswith(b'\n'), 'no queue event')
                     jobs = json.loads(data[6:])['jobs']
@@ -708,7 +708,7 @@ def check_webview(binary, url, daemon, folder, env):
                                 stdout=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
         output = Pipe(proc)
         try:
-            for step in ('pair', 'session', 'events'):
+            for step in ('pair', 'session', 'queue/events'):
                 observer.handle_request()
                 require(step not in steps and proc.poll() is None, 'packaged WebView did not reach ' + step)
             require(output.line() == 'connected' and proc.poll() is None, 'first queue not rendered')

@@ -54,6 +54,8 @@ const (
 	notify
 	notice
 	selected
+	older
+	newest
 	firstLabel
 )
 
@@ -86,9 +88,12 @@ func layout() {
 	create(discard, button, "見送る", 24, 528, 148, 38)
 	create(confirm, button, "承認して保存", 184, 528, 260, 38)
 
-	create(queueTitle, heading, "転送キュー", 476, 66, 302, 28)
-	create(refresh, button, "更新", 792, 62, 124, 36)
-	create(queue, list, "転送キュー", 476, 108, 440, 192)
+	title(heading, "転送キュー", 476, 66, 140)
+	create(older, button, "以前", 624, 62, 92, 36)
+	create(newest, button, "最新", 724, 62, 92, 36)
+	create(refresh, button, "更新", 824, 62, 92, 36)
+	create(queueTitle, label, "件数", 476, 102, 440, 24)
+	create(queue, list, "転送キュー", 476, 130, 440, 170)
 	create(selected, label, "選択中のジョブ", 476, 308, 440, 28)
 	create(pause, button, "一時停止", 476, 345, 140, 36)
 	create(resume, button, "再開", 626, 345, 140, 36)
@@ -144,6 +149,8 @@ func (s *screen) buttons() {
 	admin := !s.busy && s.role == "admin" && s.plan == nil
 	enable(connect, !s.busy)
 	enable(refresh, !s.busy && s.role != "")
+	enable(older, !s.busy && s.older != "")
+	enable(newest, !s.busy && s.past)
 	for _, id := range []int{address, file, size, hash, source, site, propose} {
 		enable(id, writer && s.plan == nil)
 	}
@@ -237,9 +244,9 @@ func (s *screen) apply(v view, op int) {
 			}
 		}
 		fill(queue, labels, index)
-		set(queueTitle, fmt.Sprintf("転送キュー　%d 件", len(labels)))
 	}
 	s.view = v
+	set(queueTitle, s.title())
 	set(notice, s.message)
 	s.buttons()
 }

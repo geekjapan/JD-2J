@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const byId = id => document.getElementById(id);
-  const pages = {queue:"ダウンロードキュー",done:"完了したファイル",plugins:"プラグイン",settings:"設定",history:"操作ログ"};
+  const pages = {queue:"ダウンロードキュー",done:"完了と中止",plugins:"プラグイン",settings:"設定",history:"操作ログ"};
   const roles = {admin:"管理者",operator:"操作",reader:"閲覧"};
   const states = {
     queued:"待機中", running:"ダウンロード中", pausing:"一時停止中", paused:"一時停止",
@@ -9,7 +9,10 @@
   };
   const errors = {400:"入力内容を確認してください。",401:"接続が失効しました。再接続してください。",403:"この操作は許可されていません。",
     404:"対象がありません。",409:"同名のファイル、または最新の転送状態を確認してください。",429:"リクエストが多すぎます。少し待ってください。"};
-  let token = "", approval = "", role = "", page = "queue", snapshot, timer;
+  // The daemon sends a bounded window. "past" holds one page of older finished jobs while someone reads them.
+  let token = "", approval = "", role = "", page = "queue", snapshot, past, timer;
+  const activeRows = 500, finishedRows = 50;
+  const finished = job => job.state==="complete" || job.state==="cancelled";
   const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
   const elem = (tag,text) => {
     const node = document.createElement(tag);
@@ -45,7 +48,7 @@
   }
 
   function lock(button) {
-    if (button.hasAttribute("aria-busy") || button.matches('.change[data-waiting]')) button.setAttribute("aria-disabled","true");
+    if (button.hasAttribute("aria-busy") || button.hasAttribute("data-waiting")) button.setAttribute("aria-disabled","true");
     else button.removeAttribute("aria-disabled");
   }
 
@@ -71,7 +74,7 @@
     byId("revoke").textContent = "";
     byId("revoke").hidden = true;
     role = "";
-    snapshot = undefined;
+    snapshot = past = undefined;
     document.querySelector(".skip").hidden = true;
     byId("workspace").hidden = true;
     for (const id of ["identity","count","finished","totals"]) byId(id).textContent = "";
@@ -179,11 +182,19 @@
     }
   });
 
+  // A daemon without /v1/queue/events sends every job. Keep the rows it would have sent, and count the rest.
+  function windowed(data) {
+    const active = data.jobs.filter(j=>!finished(j));
+    const total = state => data.jobs.filter(j=>j.state===state).length;
+    return {...data,older:"",outdated:true,jobs:[...active.slice(0,activeRows),...data.jobs.filter(finished).slice(-finishedRows).reverse()],
+      counts:{active:active.length,running:total("running"),failed:total("failed"),complete:total("complete"),cancelled:total("cancelled")}};
+  }
+
   async function follow(active) {
-    let failures = 0;
+    let failures = 0, path = "queue/events";
     while (token === active) {
       try {
-        const response = await request("events",null,true);
+        const response = await request(path,null,true);
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
@@ -196,7 +207,8 @@
             const event = pending.slice(0,end);
             pending = pending.slice(end+2);
             if (event.startsWith("data: ")) {
-              update(JSON.parse(event.slice(6)));
+              const data = JSON.parse(event.slice(6));
+              update(data.counts ? data : windowed(data));
               byId("connection").textContent = "接続中";
               failures = 0;
             }
@@ -204,6 +216,10 @@
         }
         await reader.cancel();
       } catch (e) {
+        if (e === 404 && token === active && path !== "events") {
+          path = "events";
+          continue;
+        }
         if (e === 401 && token === active) {
           disconnect();
           announce(errors[401],true);
@@ -227,13 +243,13 @@
     const accountsChanged = JSON.stringify(snapshot?.sites)!==JSON.stringify(data.sites);
     const previous = snapshot;
     snapshot = data;
-    byId("count").textContent = data.jobs.filter(j=>j.state!=="complete").length;
-    byId("finished").textContent = data.jobs.filter(j=>j.state==="complete").length;
+    byId("count").textContent = data.counts.active;
+    byId("finished").textContent = data.counts.complete + data.counts.cancelled;
     if (changed) plugins(previous);
     if (accountsChanged || changed) sites();
     if (page === "queue" || page === "done") render();
     if (reportConnection && page === "queue" && byId("main").getClientRects().length &&
-        byId("count").textContent === String(byId("jobs").childElementCount)) {
+        data.jobs.filter(j=>!finished(j)).length === byId("jobs").childElementCount) {
       reportConnection = false;
       fetch("/connected",{method:"POST", credentials:"omit", redirect:"error", mode:"same-origin",
         headers:{"Content-Type":"application/json","X-JD2J":"1"}, body:"{}"}).catch(()=>{});
@@ -272,6 +288,7 @@
 
   async function show(next) {
     page = next;
+    past = undefined;
     const transfers = page === "queue" || page === "done";
     for (const button of document.querySelectorAll("nav button")) {
       if (button.dataset.page === page) button.setAttribute("aria-current","page");
@@ -366,34 +383,52 @@
 
   function render() {
     const completed = page === "done";
-    const all = snapshot?.jobs || [];
-    const shown = all.filter(job => (job.state==="complete") === completed);
+    const counts = snapshot?.counts || {active:0,running:0,complete:0,cancelled:0};
+    const shown = (past || snapshot)?.jobs.filter(job => finished(job) === completed) || [];
     const list = byId("jobs");
     const rows = new Map([...list.children].map(li => [li.dataset.id,li]));
-    byId("totals").textContent = (completed ? "完了 " : "全 ") + shown.length + " 件" +
-      (completed ? "" : "　 /　 転送中 " + shown.filter(j=>j.state==="running").length + " 件");
+    const total = completed ? counts.complete + counts.cancelled : counts.active;
+    let text = completed ? "完了 " + counts.complete : "未完了 " + total;
+    if (completed && counts.cancelled) text += "・中止 " + counts.cancelled;
+    text += " 件";
+    if (past) text += "のうち以前の " + shown.length + " 件";
+    else if (shown.length < total) text += "のうち" + (completed ? "新しい " : " ") + shown.length + " 件";
+    if (!completed) text += "　 /　 転送中 " + counts.running + " 件";
+    if (completed && snapshot?.outdated && shown.length < total) text += "　デーモンを更新すると、以前の履歴も表示できます。";
+    byId("totals").textContent = text;
+    byId("pages").hidden = !completed || !past && !snapshot?.older;
+    byId("older").toggleAttribute("data-waiting",!(past || snapshot)?.older);
+    byId("newest").toggleAttribute("data-waiting",!past);
+    lock(byId("older"));
+    lock(byId("newest"));
     byId("empty").hidden = shown.length > 0;
-    byId("empty-title").textContent = completed ? "完了したファイルはありません" : "キューは空です";
+    byId("empty-title").textContent = completed ? "完了または中止した転送はありません" : "キューは空です";
     byId("empty-text").textContent = completed ? "ダウンロードが終わると、ここに表示されます。" :
       (role==="reader" ? "追加された転送の進捗をここで確認できます。" : "リンクを追加すると、ここで進捗を確認できます。");
-    for (const job of shown) {
+    const kept = new Set(shown.map(job => job.id));
+    for (const [id,li] of rows) {
+      if (kept.has(id)) continue;
+      if (li.contains(document.activeElement)) byId("main").focus();
+      li.remove();
+    }
+    for (const [index,job] of shown.entries()) {
       let li = rows.get(job.id);
       if (!li) {
         li = byId("job").content.firstElementChild.cloneNode(true);
         li.dataset.id = job.id;
         li.querySelector("strong").textContent = job.name;
         li.querySelector("progress").setAttribute("aria-label",job.name + " の進捗");
-        list.append(li);
       }
-      rows.delete(job.id);
+      // Moving a row drops its focus, so leave the ones already in place.
+      if (list.children[index] !== li) list.insertBefore(li,list.children[index] || null);
       li.dataset.state = job.state;
       const progress = li.querySelector("progress");
       let size = units(job.received);
       if (job.total >= 0) size += " / " + units(job.total);
-      const pct = completed ? 100 : (job.total > 0 ? Math.floor(100*job.received/job.total) : null);
+      const pct = job.state==="complete" ? 100 : (job.total > 0 ? Math.floor(100*job.received/job.total) : null);
       if (pct === null) progress.removeAttribute("value");
       else progress.value = pct;
-      progress.hidden = !completed && pct === null && job.state !== "running";
+      progress.hidden = pct === null && job.state !== "running";
       li.querySelector("small").textContent = (states[job.state] || job.state) + " · " + size +
         (pct === null ? "" : " · " + pct + "%");
       const expired = job.error==="expired";
@@ -418,11 +453,20 @@
         };
       }
     }
-    for (const old of rows.values()) {
-      if (old.contains(document.activeElement)) byId("main").focus();
-      old.remove();
-    }
   }
+  byId("older").onclick = event => perform(event.currentTarget,async () => {
+    const from = (past || snapshot)?.older;
+    if (!from) return;
+    const older = await request("queue/older/" + from);
+    if (page !== "done") return;
+    past = older;
+    render();
+    window.scrollTo(0,0);
+  });
+  byId("newest").onclick = () => {
+    past = undefined;
+    render();
+  };
 
   function plugins(previous) {
     const list = byId("plugin-list");

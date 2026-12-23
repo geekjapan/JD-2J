@@ -32,7 +32,8 @@ func window(origin string, target *url.URL, files http.Handler) http.Handler {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			kind := r.Header.Get("Content-Type")
-			events := r.Request.URL.Path == "/v1/events" && r.StatusCode == 200 && kind == "text/event-stream"
+			path := r.Request.URL.Path
+			events := (path == "/v1/events" || path == "/v1/queue/events") && r.StatusCode == 200 && kind == "text/event-stream"
 			if r.StatusCode < 200 || (r.StatusCode >= 300 && r.StatusCode < 400) || (kind != "application/json" && !events) || len(r.Trailer) > 0 {
 				return errors.New("unexpected response")
 			}

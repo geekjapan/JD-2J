@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
+import shutil
 import sqlite3
 from statistics import median
 import subprocess
@@ -27,7 +29,7 @@ from native import DIGEST, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT, gui_environment
 
 LIMIT = 150_000_000
-RESPONSE_LIMIT = 8 << 20
+ENDED_ROWS = 50
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 
 
@@ -59,15 +61,16 @@ def revision(checkout):
     return dict(commit=commit, changed=bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=checkout)))
 
 
-def build(folder, chosen):
+def build(folder, chosen, root=ROOT):
+    folder.mkdir(exist_ok=True)
     base = ['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false', '-ldflags', '-s -w']
     files = {n: folder / (n + SUFFIX) for n in ('cli', 'daemon', 'native')}
     env = dict(os.environ, GOWORK='off', CGO_ENABLED='0')
-    subprocess.run([*base, '-o', files['cli'], './cmd/jd2j'], check=True, cwd=ROOT, env=env)
-    subprocess.run([*base, '-o', files['daemon'], './cmd/daemon'], check=True, cwd=ROOT, env=env)
+    subprocess.run([*base, '-o', files['cli'], './cmd/jd2j'], check=True, cwd=root, env=env)
+    subprocess.run([*base, '-o', files['daemon'], './cmd/daemon'], check=True, cwd=root, env=env)
     native = dict(gui_environment(), GOWORK='off', CGO_ENABLED='1')
     subprocess.run(
-        [*base, '-tags', 'interface_probe', '-o', files['native'], './frontend/native'], check=True, cwd=ROOT, env=native
+        [*base, '-tags', 'interface_probe', '-o', files['native'], './frontend/native'], check=True, cwd=root, env=native
     )
     if 'wails' in chosen:
         files['wails'] = folder / ('wails' + SUFFIX)
@@ -137,7 +140,7 @@ class Remote:
         daemon.send('grant ' + pair['code'] + ' admin')
         require(daemon.line() == 'ok', 'operator grant')
 
-    def call(self, path, body=None):
+    def request(self, path, body=None):
         headers = {'Origin': self.url}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token
@@ -150,11 +153,15 @@ class Remote:
             response = conn.getresponse()
             data = response.read()
             elapsed = 1000 * (time.perf_counter() - start)
-            require(response.status // 100 == 2, f'{path} returned {response.status}')
             self.size = len(data)
-            return elapsed, json.loads(data)
+            return response.status, elapsed, data
         finally:
             conn.close()
+
+    def call(self, path, body=None):
+        status, elapsed, data = self.request(path, body)
+        require(status // 100 == 2, f'{path} returned {status}')
+        return elapsed, json.loads(data)
 
     def add(self, origin, name, path=None, **extra):
         return self.call('jobs', dict(url=origin + (path or '/' + name), name=name, **extra))[1]
@@ -164,19 +171,19 @@ class Remote:
 
 
 def seed(folder, count):
-    """Clone the one genuinely completed row, changing only its identity, name and creation time."""
+    """Clone the one genuinely completed row, changing only its identity, name and times. The original stays the newest."""
     db = sqlite3.connect(folder / '.jd2j/queue.db', timeout=30, isolation_level=None)
     try:
         columns = [r[1] for r in db.execute('PRAGMA table_info(jobs)')]
         row = dict(zip(columns, db.execute("SELECT * FROM jobs WHERE state='complete' AND name='sample.bin'").fetchone(), strict=True))
+        def clone(i):
+            copy = dict(row, id=f'SEED{i:022d}', name=f'archive-{i:06d}.part01.rar', created=row['created'] + i)
+            if row.get('finished'):
+                copy['finished'] = row['finished'] - count + i
+            return [copy[c] for c in columns]
+
         db.execute('BEGIN IMMEDIATE')
-        db.executemany(
-            f'INSERT INTO jobs({",".join(columns)}) VALUES({",".join("?" * len(columns))})',
-            [
-                [dict(row, id=f'SEED{i:022d}', name=f'archive-{i:06d}.part01.rar', created=row['created'] + i)[c] for c in columns]
-                for i in range(1, count)
-            ],
-        )
+        db.executemany(f'INSERT INTO jobs({",".join(columns)}) VALUES({",".join("?" * len(columns))})', map(clone, range(1, count)))
         db.execute('COMMIT')
     finally:
         db.close()
@@ -202,6 +209,21 @@ def cpu_seconds(pid):
     return total
 
 
+def listed(cli, url, daemon, folder, env):
+    """Return the number of jobs `remote list` prints, or None when the client gives up."""
+    with channel([cli, 'remote', url], folder, env, stderr=subprocess.DEVNULL) as peer:
+        daemon.grant(json.loads(peer.line())['code'])
+        require(json.loads(peer.line()) == {'role': 'admin'}, 'no role')
+        peer.send('list')
+        try:
+            jobs = json.loads(peer.line())
+        except RuntimeError:
+            return None
+        peer.send('quit')
+        require(peer.proc.wait(timeout=10) == 0, 'client exit')
+        return len({j['id'] for j in jobs})
+
+
 def history(root, runner, binaries, count, trial):
     with session(root, runner, binaries, f'history-{count}-{trial}') as (folder, url, daemon, peer):
         code = connect_native(peer, daemon)
@@ -221,15 +243,18 @@ def history(root, runner, binaries, count, trial):
         cpu = [None if b is None else round(100 * (a - b) / wall, 1) for a, b in zip(after, before)]
         state = snapshot(peer)
         connected = state['role'] == 'admin'
-        record = dict(jobs=count, connected=connected, rows=len(state['jobs']), notice=state['notice'],
+        record = dict(jobs=count, connected=connected, rows=len(state['jobs']), title=state['title'], notice=state['notice'],
                       settled=settled['rss'], core=settled['core'], window=settled['window'], peak=sampler.peak['rss'],
                       cpu_core=cpu[0], cpu_window=cpu[1])
         remote = Remote(url, daemon)
-        record['list_ms'] = round(median(remote.call('jobs')[0] for _ in range(5)), 1)
-        record['list_bytes'] = remote.size
-        require(connected == (record['list_bytes'] <= RESPONSE_LIMIT), 'unexpected connection state')
+        # The window polls the bounded list. A daemon without it is polled for every job.
+        polled = 'queue' if remote.request('queue')[0] == 200 else 'jobs'
+        record['list_ms'] = round(median(remote.call(polled)[0] for _ in range(9)), 2)
+        record.update(list_path=polled, list_bytes=remote.size)
+        record['all_ms'] = round(median(remote.call('jobs')[0] for _ in range(3)), 1)
+        record['all_bytes'] = remote.size
+        record['cli_jobs'] = listed(binaries['cli'], url, daemon, folder, runner.env)
         if connected:
-            require(record['rows'] == count and f'{count} 件' in state['title'], 'history not displayed')
             probe, refresh = [], []
             for _ in range(5):
                 start = time.perf_counter()
@@ -240,13 +265,169 @@ def history(root, runner, binaries, count, trial):
                 refresh.append(1000 * (time.perf_counter() - start))
             record.update(probe_ms=round(median(probe), 1), refresh_ms=round(median(refresh), 1))
             close_native(peer, daemon, code)
+    record['restart_ms'] = round(median(restart(folder, runner, binaries) for _ in range(3)), 1)
+    return record
+
+
+def restart(folder, runner, binaries):
     start = time.perf_counter()
     with channel([binaries['daemon'], '-dir', folder], folder, runner.env) as daemon:
         require(daemon.line().startswith('http://127.0.0.1:'), 'daemon restart')
-        record['restart_ms'] = round(1000 * (time.perf_counter() - start), 1)
+        elapsed = 1000 * (time.perf_counter() - start)
+        daemon.send('stop')
+        require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
+    return elapsed
+
+
+def first_reply(url, token, path):
+    """Return the exact first JSON a released client would parse from PATH."""
+    conn = HTTPConnection(url.split('://')[1], timeout=60)
+    try:
+        conn.request('GET', '/v1/' + path, headers={'Origin': url, 'Authorization': 'Bearer ' + token})
+        response = conn.getresponse()
+        require(response.status == 200, path + ' refused')
+        return response.readline() if path == 'events' else response.read()
+    finally:
+        conn.close()
+
+
+def mixed(root, runner, binaries, old, count):
+    """Open a new window and client on the OLD daemon with COUNT finished jobs."""
+    with session(root, runner, dict(binaries, daemon=old['daemon']), f'mixed-{count}') as (folder, url, daemon, peer):
+        code = connect_native(peer, daemon)
+        first_job(peer, runner)
+        seed(folder, count)
+        time.sleep(3)
+        state = snapshot(peer)
+        record = dict(jobs=count, connected=state['role'] == 'admin', rows=len(state['jobs']), title=state['title'], notice=state['notice'])
+        errors = root / f'mixed-{count}.txt'
+        with errors.open('w', encoding='utf-8') as sink, channel([binaries['cli'], 'remote', url], folder, runner.env, stderr=sink) as remote:
+            daemon.grant(json.loads(remote.line())['code'])
+            require(json.loads(remote.line()) == {'role': 'admin'}, 'no role')
+            try:
+                record['cli_jobs'] = len(remote.command('list'))
+                remote.send('next')
+                record['settings'] = 'settings' in remote.command('settings')
+                remote.send('quit')
+                record['cli_exit'] = remote.proc.wait(timeout=10)
+            except RuntimeError:
+                record['cli_exit'] = remote.proc.wait(timeout=10)
+        record['cli_notice'] = errors.read_text(encoding='utf-8').strip()
+        if record['connected']:
+            # The window must still act on jobs, not merely stay open.
+            remote = Remote(url, daemon)
+            remote.add(runner.origin, 'last.bin', '/small')
+            eventually(lambda: job_at(peer, 'last.bin', 'complete'), 'window stopped following the old daemon')
+            close_native(peer, daemon, code)
+    return record
+
+
+def released(root, runner, binaries, old, count):
+    """Compare both daemons on one queue, then let the OLD client control the migrated copy."""
+    (root / 'old-home').mkdir()
+    before = Runner(old['cli'], root / 'old-home', runner.server)
+    source = root / 'released-old'
+    source.mkdir(mode=0o700)
+    jobs = {state: before.add(source, state + '&.bin') for state in ('complete', 'cancelled', 'paused', 'failed')}
+    before.call(source, 'cancel', jobs['cancelled']['id'])
+    before.call(source, 'pause', jobs['paused']['id'])
+    db = sqlite3.connect(source / '.jd2j/queue.db')
+    db.execute("UPDATE jobs SET state='failed',failure='HTTP 404' WHERE id=?", [jobs['failed']['id']])
+    db.execute("UPDATE jobs SET state='complete',name='sample.bin',sha=expected,total=size WHERE id=?", [jobs['complete']['id']])
+    db.commit()
+    db.close()
+    seed(source, count)
+    migrated = root / 'released-new'
+    shutil.copytree(source, migrated)
+    replies, record = [], dict(jobs=count + 3)
+    for folder, daemon_file in ((source, old['daemon']), (migrated, binaries['daemon'])):
+        start = time.perf_counter()
+        with channel([daemon_file, '-dir', folder], folder, runner.env) as daemon:
+            url = daemon.line()
+            record['first_open_ms'] = round(1000 * (time.perf_counter() - start), 1)
+            remote = Remote(url, daemon)
+            replies.append([first_reply(url, remote.token, path) for path in ('jobs', 'events')])
+            daemon.send('stop')
+            require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
+    record['bytes'] = [len(reply) for reply in replies[0]]
+    record['same_jobs'], record['same_events'] = (a == b for a, b in zip(*replies))
+    listed_before = before.call(source, 'list')
+    record['old_list'] = before.call(migrated, 'list') == listed_before and len(listed_before) == count + 3
+    record['old_cancel'] = before.call(migrated, 'cancel', jobs['paused']['id'])['state'] == 'cancelled'
+    with channel([binaries['daemon'], '-dir', migrated], migrated, runner.env) as daemon:
+        remote = Remote(daemon.line(), daemon)
+        status, _, data = remote.request('queue')
+        page = json.loads(data)
+        # Cancelling through the old release must count and order like any other end.
+        record['seen_after'] = status == 200 and [j['id'] for j in page['jobs'][:2]] == [jobs['failed']['id'], jobs['paused']['id']] \
+            and page['counts']['complete'] == count and page['counts']['cancelled'] == 2
         daemon.send('stop')
         require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
     return record
+
+
+def compatible(root, runner, binaries, old):
+    result = dict(mixed=[mixed(root, runner, binaries, old, count) for count in (37400, 40000)], released=released(root, runner, binaries, old, 100000))
+    with session(root, runner, dict(binaries, native=old['native']), 'old-window') as (folder, url, daemon, peer):
+        code = connect_native(peer, daemon)
+        first_job(peer, runner)
+        seed(folder, 1000)
+        eventually(lambda: len(snapshot(peer)['jobs']) == 1000, 'old window lost the list of the new daemon')
+        close_native(peer, daemon, code)
+        result['old_window_rows'] = 1000
+    if 'wails' in binaries:
+        result['page'] = wails(root, runner, dict(binaries, daemon=old['daemon']), 1000, 'old', 'bench')
+    return result
+
+
+def misfits(found):
+    problems = []
+    for r in found['mixed']:
+        advised = '更新' in r['notice'] and 'update the daemon' in r['cli_notice']
+        for name, ok in (
+            ('window connected', r['connected']), ('total in title', f"{r['jobs']} 件" in r['title']), ('rows', r['rows'] == ENDED_ROWS),
+            ('remote list complete', r.get('cli_jobs') == r['jobs']), ('remote connected', r.get('settings') and r['cli_exit'] == 0),
+            ('advice', advised == (r['jobs'] == 40000)),
+        ):
+            if not ok:
+                problems.append(f"old daemon {r['jobs']}: {name}")
+    if not found.get('page', {}).get('live', True):
+        problems.append('old daemon: page stopped')
+    return problems + [f'released: {k}' for k, v in found['released'].items() if v is False]
+
+
+def judge(result):
+    """List every way the measured histories break the promise that their length does not matter."""
+    problems = []
+    rows = result.get('history', [])
+    for r in rows:
+        shown = min(r['jobs'], ENDED_ROWS)
+        for name, ok in (
+            ('window connected', r['connected']),
+            (f'{shown} rows', r['rows'] == shown),
+            ('total in title', f"{r['jobs']} 件" in r['title']),
+            ('peak within limit', r['peak'] <= LIMIT),
+            ('remote list complete', r['cli_jobs'] == r['jobs']),
+        ):
+            if not ok:
+                problems.append(f"history {r['jobs']}: {name}")
+    for stage, bound in (('history', lambda base: base + 5_000_000), ('wails', lambda base: 1.1 * base)):
+        samples = [r for r in result.get(stage, []) if not r.get('transfers')]
+        base = [r for r in samples if r['jobs'] == 1000]
+        if not base:
+            continue
+        for count in sorted({r['jobs'] for r in samples} - {1000}):
+            group = [r for r in samples if r['jobs'] == count]
+            allowed = bound(median(r['peak'] for r in base))
+            if max(r['peak'] for r in group) > allowed:
+                problems.append(f"{stage} {count}: peak {max(r['peak'] for r in group)} above {allowed:.0f}")
+            for key in ('list_ms', 'restart_ms') if stage == 'history' else ():
+                here, there = (median(r[key] for r in g) for g in (group, base))
+                if count > 1000 and here > 3 * there:
+                    problems.append(f'{stage} {count}: {key} {here} against {there}')
+    if 'compatible' in result:
+        problems += misfits(result['compatible'])
+    return problems + [f"wails {r['jobs']}: list stopped" for r in result.get('wails', []) if not r['live']]
 
 
 def startup(root, runner, binaries, trial):
@@ -333,13 +514,18 @@ def wails(root, runner, binaries, count, trial, mode):
                     time.sleep(8)
             require(peer.proc.poll() is None, 'WebView exited')
             list_bytes = (remote.call('jobs'), remote.size)[1]
-            # The page retries forever, so this proves only that its session was never closed.
+            # The page names this job once it draws it, then opens an older page and comes back.
+            remote.add(runner.origin, 'last.bin', '/small')
+            try:
+                live = [peer.line(), peer.line()] == ['drawn-last', 'paged']
+            except (RuntimeError, queue.Empty):
+                live = False
             daemon.send('revoke ' + code)
             require(daemon.line() == 'ok', 'WebView session ended')
         daemon.send('stop')
         require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
     peak, last = sampler.peak, sampler.rows[-1]
-    return dict(mode=mode, jobs=count or 13, transfers=len(names), list_bytes=list_bytes, peak=peak['rss'], core=peak['core'],
+    return dict(mode=mode, jobs=count or 13, transfers=len(names), live=live, list_bytes=list_bytes, peak=peak['rss'], core=peak['core'],
                 window=peak['window'], helpers=peak['helpers'], settled=last['rss'], samples=len(sampler.rows))
 
 
@@ -416,22 +602,28 @@ def guidance(root, runner, binaries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trials', type=int, default=5)
-    parser.add_argument('--history', default='1,100,1000,10000,37000,40000')
+    parser.add_argument('--history', default='1000,10000,37500,40000,100000')
     parser.add_argument('--only', default='guidance,startup,transfer,saturated,history')
     parser.add_argument('--wails-mode', choices=('bench', 'wide'), default='bench', help='current or former larger window')
+    parser.add_argument('--old', type=Path, help='checkout of 506d407, the last release without the bounded list')
     options = parser.parse_args()
     counts = list(map(int, options.history.split(',')))
-    chosen = options.only.split(',')
+    chosen = list(filter(None, options.only.split(',')))
     result = dict(revision(ROOT), os=platform.system(), version=platform.release(), arch=platform.machine(), cpus=os.cpu_count(), limit=LIMIT)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        binaries = build(root, chosen)
+        binaries = build(root / 'new', chosen)
         with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
             server.events, server.lock = [], threading.Lock()
             server.blocked, server.release, server.cancelled = (threading.Event() for _ in range(3))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             runner = Runner(binaries['cli'], root, server)
             try:
+                if options.old:
+                    result['old'] = revision(options.old)
+                    old = build(root / 'old', [], options.old.resolve(strict=True))
+                    result['compatible'] = compatible(root, runner, binaries, old)
+                    print('load-compatible', json.dumps(result['compatible'], ensure_ascii=False), flush=True)
                 if 'guidance' in chosen:
                     result['guidance'] = guidance(root, runner, binaries)
                     print('load-guidance', json.dumps(result['guidance'], ensure_ascii=False), flush=True)
@@ -456,7 +648,9 @@ def main():
             finally:
                 server.shutdown()
         result['load'] = os.getloadavg() if hasattr(os, 'getloadavg') else None
+    result['problems'] = judge(result)
     print('load-metrics ' + json.dumps(result, ensure_ascii=False, separators=(',', ':')), flush=True)
+    require(not result['problems'], '; '.join(result['problems']))
 
 
 if __name__ == '__main__':

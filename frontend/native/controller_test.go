@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -115,6 +116,103 @@ func TestNativeLeaveNotice(t *testing.T) {
 		}
 		srv.Close()
 	}
+}
+
+// A daemon without the bounded list sends every job. 37,500 of them pass the 8 MiB reply limit.
+func TestNativeLongHistoryFromOldDaemon(t *testing.T) {
+	count := 100
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/pair":
+			io.WriteString(w, `{"code":"ABCDEFGHIJ","token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"}`)
+		case "/v1/leave":
+			io.WriteString(w, "{}")
+		case "/v1/session":
+			io.WriteString(w, `{"role":"operator"}`)
+		case "/v1/settings":
+			io.WriteString(w, `{"settings":{"parts":4,"priority":0,"notify":true},"plugins":{}}`)
+		case "/v1/jobs":
+			fmt.Fprintf(w, `[{"id":"LIVE","name":"live.bin","state":"paused","priority":0,"parts":1,"total":-1,"received":0,"retries":0}`)
+			for i := range count {
+				fmt.Fprintf(w, `,{"id":"JOB%05d","name":"archive-%06d.part01.rar","state":"complete","priority":0,"parts":1,"total":5,"received":5,"sha256":"%064d","retries":0}`, i, i, 0)
+			}
+			io.WriteString(w, "]\n")
+		default:
+			w.WriteHeader(404)
+			io.WriteString(w, `{"error":404}`)
+		}
+	}))
+	defer srv.Close()
+	var c controller
+	if err := c.act(t.Context(), command{id: connect, url: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.leave()
+	if err := c.act(t.Context(), command{id: idle}); err != nil || c.role != "operator" || strings.Contains(c.message, "更新") {
+		t.Fatal("short history", err, c.message)
+	}
+	count = 45000
+	if err := c.act(t.Context(), command{id: idle}); err != nil || c.role != "operator" {
+		t.Fatal("window gave up on a long history", err)
+	}
+	if len(c.jobs) != 51 || c.jobs[0].ID != "LIVE" || c.jobs[1].ID != "JOB44999" || !strings.Contains(c.message, "デーモンを更新") {
+		t.Fatal("unexpected window", len(c.jobs), c.message)
+	}
+	if c.title() != "未完了 1 件　完了 45000 件のうち新しい 50 件" || c.older != "" {
+		t.Fatal("unexpected title or link to pages the old daemon lacks", c.title(), c.older)
+	}
+	c.message = ""
+	if err := c.act(t.Context(), command{id: idle}); err != nil || c.message != "" {
+		t.Fatal("the advice covers every later notice", err, c.message)
+	}
+	if err := c.act(t.Context(), command{id: refresh}); err != nil || !strings.Contains(c.message, "デーモンを更新") {
+		t.Fatal("the advice is lost", err)
+	}
+}
+
+func TestNativeOlderPages(t *testing.T) {
+	window := `{"jobs":[{"id":"A","name":"a.bin","state":"queued"},{"id":"B","name":"b.bin","state":"complete"}],"counts":{"active":3,"complete":60,"cancelled":2},"older":"B"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, map[string]string{
+			"/v1/pair": `{"code":"ABCDEFGHIJ","token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"}`, "/v1/leave": "{}", "/v1/session": `{"role":"operator"}`,
+			"/v1/settings": `{"settings":{"notify":true}}`, "/v1/queue": window, "/v1/control": "{}",
+			"/v1/queue/older/B": `{"jobs":[{"id":"C","name":"c.bin","state":"cancelled"}],"older":""}`,
+		}[r.URL.Path])
+	}))
+	defer srv.Close()
+	var c controller
+	act := func(a command, rows, title string) {
+		t.Helper()
+		if err := c.act(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		for _, j := range c.jobs {
+			got += j.ID
+		}
+		if got != rows || c.title() != title {
+			t.Fatal("unexpected rows", got, c.title())
+		}
+	}
+	const newestTitle, olderTitle = "未完了 3 件のうち 1 件　完了 60・中止 2 件のうち新しい 1 件", "未完了 3 件　完了 60・中止 2 件のうち以前の 1 件"
+	act(command{id: connect, url: srv.URL}, "", "")
+	defer c.leave()
+	act(command{id: idle}, "AB", newestTitle)
+	act(command{id: older}, "C", olderTitle)
+	if c.older != "" {
+		t.Fatal("offered a page past the end")
+	}
+	// The page stays while the queue moves on behind it.
+	window = `{"jobs":[{"id":"A","name":"a.bin","state":"complete"}],"counts":{"complete":61},"older":""}`
+	act(command{id: idle}, "C", "未完了 0 件　完了 61 件のうち以前の 1 件")
+	if c.message != "完了  a.bin" {
+		t.Fatal("missed a completion while reading an older page", c.message)
+	}
+	act(command{id: newest}, "A", "未完了 0 件　完了 61 件のうち新しい 1 件")
+	window = `{"jobs":[{"id":"B","name":"b.bin","state":"complete"}],"counts":{"complete":1},"older":"B"}`
+	act(command{id: idle}, "B", "未完了 0 件　完了 1 件")
+	act(command{id: older}, "C", "未完了 0 件　完了 1 件のうち以前の 1 件")
+	act(command{id: pause, job: "A"}, "B", "未完了 0 件　完了 1 件")
 }
 
 func TestNativeStaleDisconnect(t *testing.T) {

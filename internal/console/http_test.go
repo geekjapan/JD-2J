@@ -116,12 +116,15 @@ func TestOriginAndForgery(t *testing.T) {
 	for _, path := range []string{"jobs", "control", "settings", "accounts", "sites", "plugins", "preview", "leave"} {
 		call(t, s, "", path, sample, 401)
 	}
-	for _, path := range []string{"jobs", "events", "admin", "session", "settings"} {
+	for _, path := range []string{"jobs", "events", "queue", "queue/events", "queue/older/X", "admin", "session", "settings"} {
 		call(t, s, "", path, "", 401)
 	}
 	p := pair(t, s, "")
 	call(t, s, p.Token, "jobs", sample, 403)
 	call(t, s, p.Token, "events", "", 401)
+	call(t, s, p.Token, "queue/events", "", 401)
+	call(t, s, p.Token, "queue", "", 403)
+	call(t, s, p.Token, "queue/older/X", "", 403)
 	if s.Command("grant "+p.Code+" unknown") || !s.Command("grant "+p.Code+" admin") || s.Command("grant "+p.Code+" reader") {
 		t.Fatal("expected a single local grant")
 	}
@@ -257,9 +260,9 @@ func TestSessionAndRequestLimits(t *testing.T) {
 	}
 }
 
-func stream(t *testing.T, ts *httptest.Server, token string) (*bufio.Reader, func() string, func()) {
+func stream(t *testing.T, ts *httptest.Server, token, path string) (*bufio.Reader, func() string, func()) {
 	t.Helper()
-	r, err := http.NewRequestWithContext(t.Context(), "GET", ts.URL+"/v1/events", nil)
+	r, err := http.NewRequestWithContext(t.Context(), "GET", ts.URL+"/v1/"+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +296,7 @@ func TestInitialEventFailure(t *testing.T) {
 	ts.Start()
 	defer ts.Close()
 	p := pair(t, s, "admin")
-	scan, frame, closeStream := stream(t, ts, p.Token)
+	scan, frame, closeStream := stream(t, ts, p.Token, "events")
 	defer closeStream()
 	frame()
 	if err := s.db.Close(); err != nil {
@@ -334,7 +337,7 @@ func TestEventStreamAndRevocation(t *testing.T) {
 	ts.Start()
 	defer ts.Close()
 	p := pair(t, s, "admin")
-	scan, frame, closeStream := stream(t, ts, p.Token)
+	scan, frame, closeStream := stream(t, ts, p.Token, "events")
 	defer closeStream()
 	if !strings.Contains(frame(), `"jobs":[]`) {
 		t.Fatal("missing first snapshot")

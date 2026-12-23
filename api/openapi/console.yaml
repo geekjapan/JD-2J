@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: JD-2J Console
-  version: 1.1.0
+  version: 1.2.0
   description: |
     デーモンが出力したオリジンを使用する。平文はループバックのみ、外部は TLS 1.3 が必須。
     Host と送信元が一致すること。クエリ、転送ヘッダーと Cookie は使用しない。
@@ -70,7 +70,8 @@ paths:
   /v1/jobs:
     get:
       operationId: listJobs
-      summary: 作成順でキューを返す
+      summary: 作成順で全件を返す
+      description: 応答は履歴の件数に比例して大きくなる。画面の表示には GET /v1/queue を使う。
       x-minimum-role: reader
       responses:
         '200':
@@ -97,6 +98,48 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Job'}
+        default: {$ref: '#/components/responses/Rejected'}
+  /v1/queue:
+    get:
+      operationId: readQueue
+      summary: 未完了と最近終了したジョブ、全体の件数を返す
+      description: |
+        件数の上限があり、応答は履歴の件数で増えない。未完了は最大500件で作成順に並べ、転送中、失敗と一時停止、優先度、作成順の順に選ぶ。
+        続けて、終了（完了と中止済み）を終了時刻の新しい順に最大50件返す。1.2.0 より前のデーモンは 404 を返す。
+      x-minimum-role: reader
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Queue'}
+        default: {$ref: '#/components/responses/Rejected'}
+  /v1/queue/older/{id}:
+    get:
+      operationId: readOlder
+      summary: 指定した終了済みジョブより前に終了したジョブを、新しい順に最大50件返す
+      x-minimum-role: reader
+      parameters:
+        - {name: id, in: path, required: true, description: 前の応答の older。終了済みのジョブでなければ 404, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Page'}
+        default: {$ref: '#/components/responses/Rejected'}
+  /v1/queue/events:
+    get:
+      operationId: followQueue
+      summary: GET /v1/queue の内容と設定を送る。200 ms 間隔で変更を確認し、無変更でも5秒ごとに送信する
+      x-minimum-role: reader
+      responses:
+        '200':
+          description: SSE の各 data 行が QueueSnapshot の JSON。切断後は再接続して最新の状態を取得する
+          content:
+            text/event-stream:
+              schema: {type: string}
+              x-data-schema: {$ref: '#/components/schemas/QueueSnapshot'}
         default: {$ref: '#/components/responses/Rejected'}
   /v1/plan:
     post:
@@ -168,7 +211,7 @@ paths:
   /v1/events:
     get:
       operationId: subscribe
-      summary: 現在のキューと設定を毎回全件送る。200 ms 間隔で変更を確認し、無変更でも5秒ごとに送信する
+      summary: 現在のキューと設定を毎回全件送る。履歴の件数に比例するため、画面の表示には GET /v1/queue/events を使う。200 ms 間隔で変更を確認し、無変更でも5秒ごとに送信する
       x-minimum-role: reader
       responses:
         '200':
@@ -442,6 +485,33 @@ components:
     Jobs:
       type: array
       items: {$ref: '#/components/schemas/Job'}
+    Counts:
+      type: object
+      additionalProperties: false
+      required: [active, running, failed, complete, cancelled]
+      description: 応答に含めなかったジョブも数える。active は未完了の合計で、running と failed を含む。
+      properties:
+        active: {type: integer, minimum: 0}
+        running: {type: integer, minimum: 0}
+        failed: {type: integer, minimum: 0}
+        complete: {type: integer, minimum: 0}
+        cancelled: {type: integer, minimum: 0}
+    Older: {type: string, description: 続きを読むためのジョブ ID。それより前の終了済みがなければ空文字列。}
+    Queue:
+      type: object
+      additionalProperties: false
+      required: [jobs, counts, older]
+      properties:
+        jobs: {type: array, maxItems: 550, items: {$ref: '#/components/schemas/Job'}}
+        counts: {$ref: '#/components/schemas/Counts'}
+        older: {$ref: '#/components/schemas/Older'}
+    Page:
+      type: object
+      additionalProperties: false
+      required: [jobs, older]
+      properties:
+        jobs: {type: array, maxItems: 50, items: {$ref: '#/components/schemas/Job'}}
+        older: {$ref: '#/components/schemas/Older'}
     Settings:
       type: object
       additionalProperties: false
@@ -466,6 +536,19 @@ components:
       required: [jobs, settings, plugins, origins, sites]
       properties:
         jobs: {$ref: '#/components/schemas/Jobs'}
+        settings: {$ref: '#/components/schemas/Settings'}
+        plugins: {$ref: '#/components/schemas/Grants'}
+        origins: {$ref: '#/components/schemas/Origins'}
+        crawlers: {$ref: '#/components/schemas/Crawlers'}
+        sites: {$ref: '#/components/schemas/References'}
+    QueueSnapshot:
+      type: object
+      additionalProperties: false
+      required: [jobs, counts, older, settings, plugins, origins, sites]
+      properties:
+        jobs: {type: array, maxItems: 550, items: {$ref: '#/components/schemas/Job'}}
+        counts: {$ref: '#/components/schemas/Counts'}
+        older: {$ref: '#/components/schemas/Older'}
         settings: {$ref: '#/components/schemas/Settings'}
         plugins: {$ref: '#/components/schemas/Grants'}
         origins: {$ref: '#/components/schemas/Origins'}
