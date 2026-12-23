@@ -943,6 +943,42 @@ func TestWorkerTurn(t *testing.T) {
 	}
 }
 
+// Slow storage and many jobs can keep a worker behind the others for longer than a control request may take.
+func TestWorkerQueue(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "queued"})
+	tx, err := e.beginWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 4
+	done := make(chan error, workers)
+	for range workers {
+		go func() { done <- e.change("UPDATE jobs SET priority=priority+1 WHERE id=?", j.ID) }()
+	}
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err = takeTurn(e, ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("cancelled worker kept waiting", err)
+	}
+	time.Sleep(6500 * time.Millisecond)
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range workers {
+		if err = <-done; err != nil {
+			t.Error("worker failed behind the other workers", err)
+		}
+	}
+	if j, err = e.Get(j.ID); err != nil || j.Priority != workers {
+		t.Fatal("lost write", j, err)
+	}
+}
+
 func takeTurn(e *Engine, ctx context.Context) error {
 	tx, err := e.turn(ctx)
 	if err != nil {
