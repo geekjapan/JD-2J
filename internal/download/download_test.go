@@ -750,6 +750,27 @@ func TestStalledFlushKeepsReading(t *testing.T) {
 	})
 }
 
+// Records wait up to commitEvery to share a commit. A transfer that waits for them has no use for company.
+func TestFullQueueCommitsAtOnce(t *testing.T) {
+	data := make([]byte, 80*blockSize)
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{})
+		served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(time.Millisecond) // Each block gets a flush of its own.
+			serveRange(w, r, data, `"a"`)
+		})
+		add(t, e, Spec{URL: "https://example.invalid/", Name: "file"})
+		start := time.Now()
+		if err := e.Run(t.Context(), ""); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > commitEvery/2 {
+			t.Fatalf("took %s, because blocks waited for a commit that waited for company", took)
+		}
+	})
+}
+
 // A change that another commit included must not wait for a commit of its own.
 func TestCommittedChangeReturnsAtOnce(t *testing.T) {
 	dir := private(t)
