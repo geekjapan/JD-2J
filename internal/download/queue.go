@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/filename"
@@ -51,9 +53,12 @@ type Job struct {
 type Engine struct {
 	*storage
 	db        *sql.DB
+	reads     *sql.DB
+	snapshots atomic.Bool
 	opt       Options
 	client    *http.Client
 	slots     chan struct{}
+	next      chan struct{}
 	limiter   limiter
 	fault     func(string) error
 	wrapStage func(*os.File) stage
@@ -127,6 +132,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 			s.root.Close()
 		}
 	}()
+	skipAtime(s.root)
 	dbPath := filepath.Join(privateDir, "queue.db")
 	for _, file := range []string{"queue.db", "control.lock", "worker.lock"} {
 		f, createErr := s.root.OpenFile(filepath.Join(privateDir, file), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
@@ -143,24 +149,26 @@ func Open(dir string, opt Options) (*Engine, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	path := filepath.ToSlash(filepath.Join(s.dir, privateDir, "queue.db"))
-	if runtime.GOOS == "windows" {
-		path = "/" + path
-	}
-	u := url.URL{Scheme: "file", Path: path}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
-	db, err := sql.Open("sqlite", u.String()+"?_txlock=exclusive&_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
-	if err != nil {
+	const options = "?_txlock=exclusive&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_pragma="
+	base, err := s.connect("queue.db", options+"busy_timeout(5000)")
+	alone, ae := s.connect("queue.db", options+"locking_mode(EXCLUSIVE)")
+	if err != nil || ae != nil {
 		return nil, ErrDisk
 	}
+	queue := connector{base, alone}
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	db := e.db
 	defer func() {
 		if !ok {
 			db.Close()
+			e.reads.Close()
 		}
 	}()
 	db.SetMaxOpenConns(1)
+	e.reads.SetMaxOpenConns(2)
 	var v int
-	if db.QueryRow("PRAGMA user_version").Scan(&v) != nil {
+	if e.patient(func() error { return db.QueryRow("PRAGMA user_version").Scan(&v) }) != nil {
 		return nil, ErrDisk
 	}
 	if v < 0 || v > 3 {
@@ -179,12 +187,225 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if err != nil || ae != nil || !os.SameFile(actual, named) {
 		return nil, ErrName
 	}
-	e := &Engine{storage: s, db: db, opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
 	if err = e.prepareHistory(); err != nil {
 		return nil, err
 	}
 	ok = true
 	return e, nil
+}
+
+func (s *storage) connect(file, options string) (driver.Connector, error) {
+	path := filepath.ToSlash(filepath.Join(s.dir, privateDir, file))
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	return sqlite.NewConnector(u.String() + options)
+}
+
+type connector struct {
+	driver.Connector
+	alone driver.Connector // Keeps every other process out.
+}
+
+// Connect leaves a write-ahead log to the daemon that chose it. If the storage has no shared memory for one, as
+// after a move of a killed daemon's queue, it returns the queue to the rollback journal. SQLite reads a log
+// without shared memory only while no other process has the queue open.
+func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := journaled(ctx, c.Connector, false)
+	if !memoryFault(err) {
+		return conn, err
+	}
+	// Two such connections would block each other for as long as they wait, so close each one before a retry.
+	undo := whileBusy(func() error {
+		conn, err := journaled(ctx, c.alone, true)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	})
+	if undo != nil {
+		return nil, err
+	}
+	return journaled(ctx, c.Connector, false)
+}
+
+func memoryFault(err error) bool {
+	var cause *sqlite.Error
+	if !errors.As(err, &cause) {
+		return false
+	}
+	switch cause.Code() {
+	case sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_IOERR_SHMSIZE, sqlite3.SQLITE_IOERR_SHMLOCK, sqlite3.SQLITE_IOERR_SHMMAP:
+		return true
+	}
+	// The reason, where SQLite knows one, is in the higher bits.
+	return cause.Code()&255 == sqlite3.SQLITE_CANTOPEN
+}
+
+// journaled applies the rollback journal, which belongs to a connection, and replaces a log only if asked to.
+func journaled(ctx context.Context, c driver.Connector, replace bool) (driver.Conn, error) {
+	conn, err := c.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := pragma(ctx, conn, "journal_mode")
+	if err == nil && (mode != "wal" || replace) {
+		mode, err = pragma(ctx, conn, "journal_mode=TRUNCATE")
+		if err == nil && mode != "truncate" {
+			err = ErrDisk
+		}
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func pragma(ctx context.Context, conn driver.Conn, text string) (string, error) {
+	rows, err := conn.(driver.QueryerContext).QueryContext(ctx, "PRAGMA "+text, nil)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	value := make([]driver.Value, 1)
+	if err = rows.Next(value); err != nil {
+		return "", err
+	}
+	return fmt.Sprint(value[0]), nil
+}
+
+// shareReads gives readers the last commit while the next one is written. Under a rollback journal each commit
+// locks them out for five flushes. If the format cannot change, readers wait as before.
+func (e *Engine) shareReads() error {
+	if e.dropJournal() && e.setJournal("wal") == nil {
+		e.reads.SetMaxIdleConns(2)
+		e.snapshots.Store(true)
+		return nil
+	}
+	err := e.setJournal("truncate")
+	if err != nil {
+		// A connection that has begun to use a log keeps asking for shared memory. Connect does without it.
+		e.db.SetMaxIdleConns(-1)
+		e.db.SetMaxIdleConns(1)
+		err = e.setJournal("truncate")
+	}
+	return err
+}
+
+// sharesMemory writes to a log beside the queue. SQLite first asks for shared memory after the change of format has
+// committed, and from then on no process can open the queue on storage that refuses it.
+func (e *Engine) sharesMemory() bool {
+	const file = "probe.db"
+	path := filepath.Join(privateDir, file)
+	remove := func() {
+		for _, suffix := range []string{"-shm", "-wal", "-journal", ""} {
+			_ = e.root.Remove(path + suffix)
+		}
+	}
+	remove()
+	defer remove()
+	f, err := e.root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil || f.Close() != nil {
+		return false
+	}
+	base, err := e.connect(file, "?_pragma=synchronous(OFF)")
+	if err != nil {
+		return false
+	}
+	db := sql.OpenDB(base)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var mode string
+	if db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode) != nil || mode != "wal" {
+		return false
+	}
+	_, err = db.Exec("CREATE TABLE probe(id)")
+	return err == nil
+}
+
+// dropJournal reports whether the storage can hold a write-ahead log and the change to it can commit, which SQLite
+// does by removing the journal. Windows refuses that while another process that has written to the queue has it
+// open. After a failed change, processes that open the queue fail until the journal is rolled back, so try while
+// it is empty.
+func (e *Engine) dropJournal() bool {
+	tx, err := e.beginWrite()
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
+	var mode string
+	if err = tx.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode == "wal" {
+		return err == nil
+	}
+	if !e.sharesMemory() {
+		return false
+	}
+	// SQLite removes the journal of the old mode here, and ignores a failure.
+	if tx.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode) != nil {
+		return false
+	}
+	_, err = e.root.Lstat(filepath.Join(privateDir, "queue.db-journal"))
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// setJournal changes the format and checks it. After a failure the connection can report the format it was
+// asked for, so only the answer after an access to the file counts. Setting "truncate" undoes a failed change.
+func (e *Engine) setJournal(want string) error {
+	var mode string
+	err := whileBusy(func() error { return e.db.QueryRow("PRAGMA journal_mode=" + want).Scan(&mode) })
+	if err != nil {
+		return storageFault("journal", err)
+	}
+	var v int
+	if err = e.db.QueryRow("PRAGMA user_version").Scan(&v); err == nil {
+		err = e.db.QueryRow("PRAGMA journal_mode").Scan(&mode)
+	}
+	if err != nil || mode != want {
+		return storageFault("journal", err)
+	}
+	return nil
+}
+
+// restoreJournal puts the queue back into the format that released versions use. If another process still
+// reads it, the log stays and the next daemon to stop removes it. Commits are durable in both formats.
+func (e *Engine) restoreJournal() {
+	if !e.snapshots.Swap(false) {
+		return
+	}
+	e.reads.SetMaxIdleConns(-1)
+	var mode string
+	_ = e.db.QueryRow("PRAGMA journal_mode=TRUNCATE").Scan(&mode)
+}
+
+// read runs a query on the snapshot connections of a running daemon, or on the writer's connection.
+func (e *Engine) read(query func(*sql.DB) error) error {
+	if e.snapshots.Load() {
+		return query(e.reads)
+	}
+	return e.patient(func() error { return query(e.db) })
+}
+
+// patient asks the workers of every process to pause if a read has to wait. SQLite only polls for the lock,
+// at most ten times a second, while workers release it for about a millisecond between commits.
+func (e *Engine) patient(read func() error) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	timer := time.AfterFunc(50*time.Millisecond, func() {
+		defer close(done)
+		if f, err := e.controlLock(ctx); err == nil {
+			<-ctx.Done()
+			f.Close()
+		}
+	})
+	defer func() {
+		cancel()
+		if !timer.Stop() {
+			<-done
+		}
+	}()
+	return read()
 }
 
 func (opt Options) directClient(confirmed *url.URL) *http.Client {
@@ -196,7 +417,7 @@ func (opt Options) directClient(confirmed *url.URL) *http.Client {
 
 func (e *Engine) Close() error {
 	e.client.CloseIdleConnections()
-	return errors.Join(e.db.Close(), e.root.Close())
+	return errors.Join(e.reads.Close(), e.db.Close(), e.root.Close())
 }
 
 // A confirmed direct transfer remains origin-bound across process restarts.
@@ -292,9 +513,20 @@ func scan(row interface{ Scan(...any) error }) (Job, error) {
 	return j, nil
 }
 
-func (e *Engine) Get(id string) (Job, error) { return scan(e.db.QueryRow(jobColumns+"WHERE id=?", id)) }
-func (e *Engine) List() ([]Job, error) {
-	return collect(e.db.Query(jobColumns + "ORDER BY created,id"))
+func (e *Engine) Get(id string) (j Job, err error) {
+	err = e.read(func(db *sql.DB) error {
+		j, err = scan(db.QueryRow(jobColumns+"WHERE id=?", id))
+		return err
+	})
+	return j, err
+}
+
+func (e *Engine) List() (jobs []Job, err error) {
+	err = e.read(func(db *sql.DB) error {
+		jobs, err = collect(db.Query(jobColumns + "ORDER BY created,id"))
+		return err
+	})
+	return jobs, err
 }
 
 func (e *Engine) change(query string, args ...any) error {
@@ -302,10 +534,12 @@ func (e *Engine) change(query string, args ...any) error {
 }
 
 func (e *Engine) changeContext(ctx context.Context, query string, args ...any) error {
-	if err := e.yieldControl(ctx); err != nil {
+	tx, err := e.turn(ctx)
+	if err != nil {
 		return err
 	}
-	r, err := e.db.ExecContext(ctx, query, args...)
+	defer tx.Rollback()
+	r, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return queryError(ctx, err)
 	}
@@ -316,7 +550,29 @@ func (e *Engine) changeContext(ctx context.Context, query string, args ...any) e
 	if n != 1 {
 		return ErrState
 	}
+	if tx.Commit() != nil {
+		return ErrDisk
+	}
 	return nil
+}
+
+// turn starts a worker's write behind the control requests that came first. It keeps their signal while SQLite
+// polls for the end of the commit before it, and releases it before the flushes of its own.
+// Only the next worker of this process waits for the signal. The others wait here without a time limit, since
+// their number times one slow commit can exceed the limit for control requests.
+func (e *Engine) turn(ctx context.Context) (*sql.Tx, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case e.next <- struct{}{}:
+	}
+	defer func() { <-e.next }()
+	f, err := e.controlLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return e.beginWrite()
 }
 
 func queryError(ctx context.Context, err error) error {
@@ -335,16 +591,24 @@ func storageFault(stage string, err error) error {
 }
 
 // Retry only acquiring the writer lock. Never replay a statement or a commit.
-func (e *Engine) beginWrite() (*sql.Tx, error) {
+func (e *Engine) beginWrite() (tx *sql.Tx, err error) {
+	err = whileBusy(func() error {
+		tx, err = e.db.Begin()
+		return err
+	})
+	if err != nil {
+		return nil, storageFault("begin", err)
+	}
+	return tx, nil
+}
+
+func whileBusy(try func() error) error {
 	end := time.Now().Add(6 * time.Second)
 	for delay := 8 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
-		tx, err := e.db.Begin()
-		if err == nil {
-			return tx, nil
-		}
+		err := try()
 		var cause *sqlite.Error
-		if !errors.As(err, &cause) || cause.Code()&255 != sqlite3.SQLITE_BUSY || time.Now().After(end) {
-			return nil, storageFault("begin", err)
+		if err == nil || !errors.As(err, &cause) || cause.Code()&255 != sqlite3.SQLITE_BUSY || time.Now().After(end) {
+			return err
 		}
 		time.Sleep(delay)
 	}
@@ -395,39 +659,55 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	return j, err
 }
 
-// A pending control holds this signal while waiting for SQLite. Workers pass
-// through it before the next write, never holding it during an I/O operation.
+// A pending control holds this signal while waiting for SQLite and until its commit. Workers take it to start a
+// write and never hold it during their flushes. The system queues the waiters, so none is passed over for long.
 func (e *Engine) controlLock(ctx context.Context) (*os.File, error) {
-	end := time.Now().Add(6 * time.Second)
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		f, err := e.lock("control.lock")
-		if !errors.Is(err, ErrBusy) {
-			return f, err
-		}
-		if time.Now().After(end) {
-			return nil, storageFault("control wait", err)
-		}
-		if err = delay(ctx, 10*time.Millisecond); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-}
-
-func (e *Engine) yieldControl(ctx context.Context) error {
-	f, err := e.controlLock(ctx)
+	f, err := e.openLock("control.lock")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if f.Close() != nil {
-		return ErrDisk
+	locked := make(chan error, 1)
+	go func() { locked <- lockFile(f, true) }()
+	limit := time.NewTimer(6 * time.Second)
+	defer limit.Stop()
+	select {
+	case err = <-locked:
+		if err != nil {
+			f.Close()
+			return nil, ErrDisk
+		}
+		return f, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-limit.C:
+		err = storageFault("control wait", ErrBusy)
 	}
-	return ctx.Err()
+	go func() {
+		<-locked
+		f.Close()
+	}()
+	return nil, err
 }
 
 func (e *Engine) lock(name string) (*os.File, error) {
+	f, err := e.openLock(name)
+	if err != nil {
+		return nil, err
+	}
+	if err = lockFile(f, false); err != nil {
+		f.Close()
+		if err != ErrBusy {
+			return nil, ErrDisk
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func (e *Engine) openLock(name string) (*os.File, error) {
 	if err := e.checkPrivate(name); err != nil {
 		return nil, err
 	}
@@ -438,13 +718,6 @@ func (e *Engine) lock(name string) (*os.File, error) {
 	}
 	if err = e.checkFile(f, path); err != nil {
 		f.Close()
-		return nil, err
-	}
-	if err = lockFile(f); err != nil {
-		f.Close()
-		if err != ErrBusy {
-			return nil, ErrDisk
-		}
 		return nil, err
 	}
 	return f, nil
@@ -529,6 +802,10 @@ func (e *Engine) Watch(ctx context.Context, ready func(context.Context) error, s
 	if ready == nil {
 		return ErrState
 	}
+	if err = e.shareReads(); err != nil {
+		return err
+	}
+	defer e.restoreJournal()
 	return e.drain(ctx, "", ready, shutdown)
 }
 

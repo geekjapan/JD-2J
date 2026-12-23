@@ -78,7 +78,10 @@ CREATE TRIGGER job_finished AFTER UPDATE OF state ON jobs WHEN NEW.state<>OLD.st
  UPDATE jobs SET finished=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000 WHERE id=NEW.id;
 END;`
 
-func (e *Engine) prepareHistory() error {
+// prepareHistory runs on every Open, so like other reads it must not miss the gaps between a worker's commits.
+func (e *Engine) prepareHistory() error { return e.patient(e.addHistory) }
+
+func (e *Engine) addHistory() error {
 	const ready = "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='jobs_finished'"
 	var n int
 	if err := e.db.QueryRow(ready).Scan(&n); err != nil {
@@ -122,8 +125,16 @@ const (
 )
 
 // Queue reads the window and the counts from one snapshot, so a job that ends meanwhile appears once.
-func (e *Engine) Queue() (Queue, error) {
-	tx, err := e.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+func (e *Engine) Queue() (q Queue, err error) {
+	err = e.read(func(db *sql.DB) error {
+		q, err = window(db)
+		return err
+	})
+	return q, err
+}
+
+func window(db *sql.DB) (Queue, error) {
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return Queue{}, storageFault("begin", err)
 	}
@@ -141,16 +152,24 @@ func (e *Engine) Queue() (Queue, error) {
 }
 
 // Older returns the finished jobs that ended before ID. An unknown or unfinished ID is ErrState.
-func (e *Engine) Older(id string) (Page, error) {
+func (e *Engine) Older(id string) (p Page, err error) {
+	err = e.read(func(db *sql.DB) error {
+		p, err = older(db, id)
+		return err
+	})
+	return p, err
+}
+
+func older(db *sql.DB, id string) (Page, error) {
 	var at int64
-	err := e.db.QueryRow("SELECT "+finishedAt+" FROM jobs WHERE id=? AND "+finished, id).Scan(&at)
+	err := db.QueryRow("SELECT "+finishedAt+" FROM jobs WHERE id=? AND "+finished, id).Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Page{}, ErrState
 	}
 	if err != nil {
 		return Page{}, storageFault("read job", err)
 	}
-	return page(e.db.Query(olderQuery, at, id, FinishedRows+1))
+	return page(db.Query(olderQuery, at, id, FinishedRows+1))
 }
 
 func count(tx *sql.Tx) (c Counts, err error) {

@@ -773,6 +773,503 @@ func TestConcurrentOpenAndControl(t *testing.T) {
 	state(t, e, j.ID, "queued")
 }
 
+// A commit holds its connection through several flushes. Readers of a running daemon must not queue behind it.
+func TestReadsDuringCommit(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "listed"})
+	if _, err := e.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	ended := add(t, e, Spec{URL: srv.URL, Name: "ended"})
+	if _, err := e.Control(ended.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func(context.Context) error { close(ready); return nil }, nil) }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatal(err)
+	}
+	tx, err := e.beginWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec("UPDATE jobs SET priority=7 WHERE id=?", j.ID); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan string, 1)
+	go func() {
+		jobs, listErr := e.List()
+		one, getErr := e.Get(j.ID)
+		window, windowErr := e.Queue()
+		page, pageErr := e.Older(ended.ID)
+		read <- fmt.Sprint(len(jobs), listErr, one.Priority, getErr, len(window.Jobs), window.Counts, windowErr, len(page.Jobs), pageErr)
+	}()
+	select {
+	case got := <-read:
+		if got != "2 <nil> 0 <nil> 2 {1 0 0 0 1} <nil> 0 <nil>" {
+			t.Error("uncommitted or missing row", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("readers waited for the writer")
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if one, err := e.Get(j.ID); err != nil || one.Priority != 7 {
+		t.Fatal("commit not visible", one, err)
+	}
+	stop()
+	if err = <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// Released versions open the queue at rest, so it goes back to the format they use.
+	var mode string
+	if err = e.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "truncate" {
+		t.Fatal("journal mode after the daemon", mode, err)
+	}
+	absent(t, filepath.Join(dir, privateDir, "queue.db-wal"))
+	if one, err := e.Get(j.ID); err != nil || one.Priority != 7 {
+		t.Fatal("commit lost", one, err)
+	}
+}
+
+// holdJournal keeps SQLite from removing the journal until release. On Windows the peer's open handle does, as
+// after any write by another process. Elsewhere the directory refuses the removal.
+func holdJournal(t *testing.T, dir string) (release func()) {
+	t.Helper()
+	release = func() {}
+	if runtime.GOOS != "windows" {
+		if os.Geteuid() == 0 {
+			t.Skip("root removes files from any directory")
+		}
+		private := filepath.Join(dir, privateDir)
+		if err := os.Chmod(private, 0500); err != nil {
+			t.Fatal(err)
+		}
+		release = func() {
+			if err := os.Chmod(private, 0700); err != nil {
+				t.Error(err)
+			}
+		}
+		t.Cleanup(release)
+	}
+	err := os.Remove(filepath.Join(dir, privateDir, "queue.db-journal"))
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal("journal is not held", err)
+	}
+	t.Log("held:", err)
+	return release
+}
+
+// checkFormat compares the file with what the engine relies on, and opens the queue like another process.
+func checkFormat(t *testing.T, e *Engine, dir string, wal bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, privateDir, "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, want := data[18], byte(1)
+	if wal {
+		want = 2
+	}
+	if version != want || e.snapshots.Load() != wal {
+		t.Error("format in the file, snapshot reads, want log", version, e.snapshots.Load(), wal)
+	}
+	other, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal("another process cannot open the queue", err)
+	}
+	if err = other.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A daemon starts while another process that has written to the queue still has it open.
+func TestDaemonBesidePeer(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	peer := openTest(t, dir, srv, Options{})
+	j := add(t, peer, Spec{URL: srv.URL, Name: "shared"})
+	if _, err := peer.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	daemon := func(wal bool, started func()) {
+		t.Helper()
+		e := openTest(t, dir, srv, Options{})
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		ready, done := make(chan struct{}), make(chan error, 1)
+		go func() { done <- e.Watch(ctx, func(context.Context) error { close(ready); return nil }, nil) }()
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatal("daemon did not start", err)
+		}
+		started()
+		checkFormat(t, e, dir, wal)
+		before := state(t, e, j.ID, "paused").Priority
+		if err := e.change("UPDATE jobs SET priority=priority+1 WHERE id=?", j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := state(t, e, j.ID, "paused").Priority; got != before+1 {
+			t.Error("commit not visible", got)
+		}
+		stop()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal("daemon failed", err)
+		}
+		checkFormat(t, e, dir, false)
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	daemon(false, holdJournal(t, dir))
+	if got := state(t, peer, j.ID, "paused").Priority; got != 1 {
+		t.Error("peer does not see the commit", got)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	daemon(true, func() {})
+}
+
+// The change of format commits by removing the journal. If that fails, the file, its journal and the
+// connection disagree, and every later access fails until the change is undone.
+func TestUnfinishedJournalChange(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	peer := openTest(t, dir, srv, Options{})
+	j := add(t, peer, Spec{URL: srv.URL, Name: "shared"})
+	e := openTest(t, dir, srv, Options{})
+	release := holdJournal(t, dir)
+	var mode string
+	err := e.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
+	if err == nil {
+		t.Fatal("change succeeded with a held journal")
+	}
+	t.Log("change:", mode, err)
+	if err := e.shareReads(); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	checkFormat(t, e, dir, false)
+	state(t, e, j.ID, "queued")
+	state(t, peer, j.ID, "queued")
+}
+
+// refuseMemory stops SQLite from opening the shared memory of a database until release, as some network shares do.
+func refuseMemory(t *testing.T, dir, file string) (release func()) {
+	t.Helper()
+	path := filepath.Join(dir, privateDir, file+"-shm")
+	var err error
+	if runtime.GOOS == "windows" {
+		err = os.Mkdir(path, 0700)
+	} else {
+		err = os.Symlink("held", path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// A write-ahead log needs shared memory, which SQLite first asks for after the change of format has committed.
+func TestDaemonWithoutSharedMemory(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "shared"})
+	if _, err := e.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	release := refuseMemory(t, dir, "queue.db")
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func(context.Context) error { close(ready); return nil }, nil) }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatal("daemon did not start", err)
+	}
+	if err := e.change("UPDATE jobs SET priority=7 WHERE id=?", j.ID); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	checkFormat(t, e, dir, false)
+	if got := state(t, e, j.ID, "paused").Priority; got != 7 {
+		t.Error("commit not visible", got)
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal("daemon failed", err)
+	}
+	checkFormat(t, e, dir, false)
+}
+
+func TestSharedMemoryProbe(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	// A daemon killed during the check leaves its files.
+	for _, file := range []string{"probe.db", "probe.db-wal"} {
+		if err := os.WriteFile(filepath.Join(dir, privateDir, file), []byte("left"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !e.sharesMemory() {
+		t.Error("shared memory not found")
+	}
+	left, err := filepath.Glob(filepath.Join(dir, privateDir, "probe*"))
+	if err != nil || len(left) != 0 {
+		t.Error("files left", left, err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, privateDir, "probe.db-shm", "held"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if e.sharesMemory() {
+		t.Error("shared memory found")
+	}
+}
+
+// The queue of a killed daemon keeps its log. It has to open after a move to storage without shared memory.
+func TestLogWithoutSharedMemory(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	from, to := private(t), private(t)
+	killed := openTest(t, from, srv, Options{})
+	if err := killed.shareReads(); err != nil {
+		t.Fatal(err)
+	}
+	defer killed.restoreJournal()
+	j := add(t, killed, Spec{URL: srv.URL, Name: "logged"})
+	e := openTest(t, to, srv, Options{})
+	e.db.SetMaxIdleConns(-1)
+	for _, file := range []string{"queue.db", "queue.db-wal"} {
+		data, err := os.ReadFile(filepath.Join(from, privateDir, file))
+		if err != nil || len(data) == 0 {
+			t.Fatal("no log to move", file, err)
+		}
+		if err = os.WriteFile(filepath.Join(to, privateDir, file), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := refuseMemory(t, to, "queue.db")
+	state(t, e, j.ID, "queued")
+	release()
+	checkFormat(t, e, to, false)
+}
+
+// SQLite does not wait for another writer when it changes the format.
+func TestJournalChangeWaits(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	peer := openTest(t, dir, srv, Options{})
+	if _, err := peer.db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() {
+		_, err := peer.db.Exec("ROLLBACK")
+		done <- err
+	})
+	if err := e.shareReads(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkFormat(t, e, dir, true)
+	e.restoreJournal()
+	checkFormat(t, e, dir, false)
+}
+
+// SQLite polls for a lock at most ten times a second, so a reader can miss every gap between two commits.
+func TestReaderSignal(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	writer := openTest(t, dir, srv, Options{})
+	add(t, writer, Spec{URL: srv.URL, Name: "waiting"})
+	// Hold the lock like an endless series of commits, until a reader asks the workers to pause.
+	blocked := func(read func() error) {
+		t.Helper()
+		tx, err := writer.beginWrite()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- read() }()
+		end := time.Now().Add(3 * time.Second)
+		for asked := false; !asked; time.Sleep(time.Millisecond) {
+			f, err := writer.lock("control.lock")
+			if asked = errors.Is(err, ErrBusy); err == nil {
+				f.Close()
+			} else if !asked {
+				t.Fatal(err)
+			}
+			if time.Now().After(end) {
+				t.Error("reader did not ask the workers to pause")
+				break
+			}
+		}
+		if err = tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err = takeTurn(writer, t.Context()); err != nil {
+			t.Fatal("signal retained", err)
+		}
+	}
+	var other *Engine
+	blocked(func() (err error) {
+		other, err = Open(dir, Options{})
+		return err
+	})
+	defer other.Close()
+	blocked(func() error {
+		jobs, err := other.List()
+		if err == nil && len(jobs) != 1 {
+			err = ErrState
+		}
+		return err
+	})
+	blocked(func() error {
+		q, err := other.Queue()
+		if err == nil && len(q.Jobs) != 1 {
+			err = ErrState
+		}
+		return err
+	})
+	blocked(func() error {
+		if _, err := other.Older("missing"); !errors.Is(err, ErrState) {
+			return fmt.Errorf("older page: %w", err)
+		}
+		return nil
+	})
+	dropHistory(t, writer)
+	blocked(other.prepareHistory)
+	checkCounts(t, other)
+}
+
+// Requests that follow each other closely leave gaps far shorter than any polling interval.
+func TestWorkerTurn(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	worker := openTest(t, dir, srv, Options{})
+	control := openTest(t, dir, srv, Options{})
+	j := add(t, worker, Spec{URL: srv.URL, Name: "crowded"})
+	busy := func() error {
+		f, err := control.controlLock(t.Context())
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		tx, err := control.beginWrite()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		time.Sleep(150 * time.Millisecond)
+		return nil
+	}
+	stop, started, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		err := busy()
+		close(started)
+		for err == nil {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+				err = busy()
+			}
+		}
+		done <- err
+	}()
+	<-started
+	for range 5 {
+		start := time.Now()
+		if err := worker.change("UPDATE jobs SET priority=1-priority WHERE id=?", j.ID); err != nil {
+			t.Error("worker failed behind control requests", err)
+			break
+		}
+		if wait := time.Since(start); wait > 2*time.Second {
+			t.Error("worker waited for", wait)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Slow storage and many jobs can keep a worker behind the others for longer than a control request may take.
+func TestWorkerQueue(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "queued"})
+	tx, err := e.beginWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 4
+	done := make(chan error, workers)
+	for range workers {
+		go func() { done <- e.change("UPDATE jobs SET priority=priority+1 WHERE id=?", j.ID) }()
+	}
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err = takeTurn(e, ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("cancelled worker kept waiting", err)
+	}
+	time.Sleep(6500 * time.Millisecond)
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range workers {
+		if err = <-done; err != nil {
+			t.Error("worker failed behind the other workers", err)
+		}
+	}
+	if j, err = e.Get(j.ID); err != nil || j.Priority != workers {
+		t.Fatal("lost write", j, err)
+	}
+}
+
+func takeTurn(e *Engine, ctx context.Context) error {
+	tx, err := e.turn(ctx)
+	if err != nil {
+		return err
+	}
+	return tx.Rollback()
+}
+
 func TestControlSignal(t *testing.T) {
 	if dir := os.Getenv("JD2J_TEST_CONTROL_DIR"); dir != "" {
 		e, err := Open(dir, Options{})
@@ -782,7 +1279,7 @@ func TestControlSignal(t *testing.T) {
 		defer e.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
-		if err = e.yieldControl(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		if err = takeTurn(e, ctx); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("worker ignored another process", err)
 		}
 		return
@@ -805,7 +1302,7 @@ func TestControlSignal(t *testing.T) {
 	if release := lock.Close(); release != nil || err != nil {
 		t.Fatal(release, err, string(out))
 	}
-	if err = e.yieldControl(ctx); err != nil {
+	if err = takeTurn(e, ctx); err != nil {
 		t.Fatal("signal retained", err)
 	}
 }
@@ -832,7 +1329,7 @@ func TestControlBusy(t *testing.T) {
 			f, err := first.lock("control.lock")
 			if errors.Is(err, ErrBusy) {
 				ctx, end := context.WithTimeout(wait, 100*time.Millisecond)
-				observed = first.yieldControl(ctx)
+				observed = takeTurn(first, ctx)
 				end()
 				break
 			}

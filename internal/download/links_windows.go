@@ -111,21 +111,22 @@ func (s *storage) privateFile(name string) error {
 	if err := checkACL(sd, info, true); err != nil {
 		return err
 	}
-	return checkLinks(f, info)
+	return namedLink(f, info)
 }
 
-func checkLinks(f *os.File, _ os.FileInfo) error {
+func linkCount(f *os.File, _ os.FileInfo) (uint64, error) {
 	var info windows.ByHandleFileInformation
 	if windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info) != nil {
-		return ErrDisk
+		return 0, ErrDisk
 	}
-	if info.NumberOfLinks != 1 {
-		return ErrName
-	}
-	return nil
+	return uint64(info.NumberOfLinks), nil
 }
-func lockFile(f *os.File) error {
-	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+func lockFile(f *os.File, wait bool) error {
+	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK)
+	if !wait {
+		flags |= windows.LOCKFILE_FAIL_IMMEDIATELY
+	}
+	err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &windows.Overlapped{})
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return ErrBusy
 	}

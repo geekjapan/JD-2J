@@ -219,12 +219,9 @@ func (t *transfer) reset(rep representation) error {
 	if t.size != nil && rep.Total >= 0 && *t.size != rep.Total {
 		return ErrIntegrity
 	}
-	if err := t.yieldControl(context.Background()); err != nil {
-		return err
-	}
-	tx, err := t.beginWrite()
+	tx, err := t.turn(context.Background())
 	if err != nil {
-		return ErrDisk
+		return err
 	}
 	defer tx.Rollback()
 	if _, err = tx.Exec("DELETE FROM blocks WHERE id=?", t.job.ID); err != nil {
@@ -360,10 +357,12 @@ func (t *transfer) save(ctx context.Context, off int64, b []byte) error {
 	if err = t.point("after-sync"); err != nil {
 		return err
 	}
-	if err = t.yieldControl(ctx); err != nil {
+	tx, err := t.turn(ctx)
+	if err != nil {
 		return err
 	}
-	if _, err = t.db.Exec("INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", t.job.ID, off, off+int64(n), fingerprint(string(b))); err != nil {
+	defer tx.Rollback()
+	if _, err = tx.Exec("INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", t.job.ID, off, off+int64(n), fingerprint(string(b))); err != nil || tx.Commit() != nil {
 		return ErrDisk
 	}
 	return t.point("after-checkpoint")
