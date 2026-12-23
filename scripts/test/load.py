@@ -449,15 +449,20 @@ def startup(root, runner, binaries, trial):
 
 
 def move(remote, names):
-    """Run twelve paced jobs to completion and return latencies, peak concurrency and duration."""
-    latency, running, start = [], 0, time.monotonic()
+    """Run twelve paced jobs to completion and return latencies, peak concurrency and duration.
+
+    Windows and pages follow the bounded queue. Released clients and `remote list` still read every job.
+    """
+    latency, running, start = dict(queue=[], jobs=[]), 0, time.monotonic()
     while True:
-        elapsed, jobs = remote.call('jobs')
-        states = [j['state'] for j in jobs if j['name'] in names]
+        elapsed, window = remote.call('queue')
+        every = remote.call('jobs')[0]
+        states = [j['state'] for j in window['jobs'] if j['name'] in names]
         if all(s == 'complete' for s in states):
             break
         require('failed' not in states and time.monotonic() - start < 120, 'paced transfer')
-        latency.append(elapsed)
+        latency['queue'].append(elapsed)
+        latency['jobs'].append(every)
         running = max(running, states.count('running'))
         time.sleep(0.1)
     require(running == 2, 'transfers did not overlap')
@@ -482,7 +487,8 @@ def transfer(root, runner, binaries, trial):
         close_native(peer, daemon, code)
         return dict(peak=sampler.peak['rss'], core=sampler.peak['core'], window=sampler.peak['window'],
                     samples=len(sampler.rows), seconds=round(seconds, 2), running=running,
-                    list_ms=round(median(latency), 1), list_max_ms=round(max(latency), 1))
+                    list_ms=round(median(latency['queue']), 1), list_max_ms=round(max(latency['queue']), 1),
+                    all_ms=round(median(latency['jobs']), 1), all_max_ms=round(max(latency['jobs']), 1))
 
 
 def wails(root, runner, binaries, count, trial, mode):
