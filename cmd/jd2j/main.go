@@ -223,11 +223,24 @@ func batches(ctx context.Context, db *download.Engine, r io.Reader, w io.Writer,
 	}
 }
 
+// The error names the cause. Add the next step where the user can fix it.
+func explain(err error) string {
+	switch download.Reason(err.Error()) {
+	case "collision":
+		return err.Error() + ". Choose another -name. The existing file or job is unchanged."
+	case "integrity":
+		return err.Error() + ". Check -size, -sha256 and the source, then cancel the failed job and add it again."
+	case "unavailable":
+		return err.Error() + ". The source did not answer properly and no retries remain. Resume the job and run it later."
+	}
+	return err.Error()
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "jd2j:", err)
+		fmt.Fprintln(os.Stderr, "jd2j:", explain(err))
 		os.Exit(1)
 	}
 }

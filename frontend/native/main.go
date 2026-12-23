@@ -144,6 +144,19 @@ func rowText(j download.Job) string {
 	return fmt.Sprintf("%s　%s　%s", states[j.State], progress, j.Name)
 }
 
+// One line of the selected job. A daemon of another version may send a reason this window does not know.
+func failureText(j download.Job) string {
+	switch j.Failure {
+	case "collision":
+		return "保存名が重複。中止し、別の名前で登録し直してください。"
+	case "integrity":
+		return "ハッシュ・サイズ不一致。値を確認し、登録し直してください。"
+	case "unavailable":
+		return fmt.Sprintf("配信元エラー、再試行 %d 回で打切り。後で再開してください。", j.Retries)
+	}
+	return "転送失敗。配信元・空き容量・ハッシュを確認してください。"
+}
+
 func (s *screen) buttons() {
 	writer := !s.busy && (s.role == "admin" || s.role == "operator")
 	admin := !s.busy && s.role == "admin" && s.plan == nil
@@ -170,7 +183,7 @@ func (s *screen) buttons() {
 	if j.Failure == "expired" {
 		info = "期限切れ。中止して取得条件をもう一度確認してください。"
 	} else if j.State == "failed" {
-		info = "転送失敗。配信元・空き容量・ハッシュを確認してください。"
+		info = failureText(j)
 	}
 	set(selected, info)
 	s.row = selection(queue)

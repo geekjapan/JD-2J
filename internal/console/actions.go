@@ -54,9 +54,7 @@ func decode(raw []byte, required, optional string, out any) bool {
 }
 
 func safe(job download.Job) download.Job {
-	if job.Failure != "" && job.Failure != "expired" {
-		job.Failure = "transfer"
-	}
+	job.Failure = download.Reason(job.Failure)
 	return job
 }
 

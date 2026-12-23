@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/geekjapan/JD-2J/internal/console"
 	"github.com/geekjapan/JD-2J/internal/consoleclient"
+	"github.com/geekjapan/JD-2J/internal/download"
 )
 
 func TestNativePlanBoundary(t *testing.T) {
@@ -113,6 +115,53 @@ func TestNativeLeaveNotice(t *testing.T) {
 			if strings.Contains(c.message, "切断") != (role != "") || strings.Contains(c.message, "revoke ABCDEFGHIJ") != (reply != 200) {
 				t.Errorf("role %q, reply %d: %s", role, reply, c.message)
 			}
+		}
+		srv.Close()
+	}
+}
+
+func TestNativeFailureText(t *testing.T) {
+	general := failureText(download.Job{Failure: "transfer"})
+	seen := map[string]string{general: "transfer"}
+	for reason, word := range map[string]string{"collision": "別の名前", "integrity": "ハッシュ", "unavailable": "再試行 2 回"} {
+		text := failureText(download.Job{Failure: reason, Retries: 2})
+		if other, ok := seen[text]; ok || !strings.Contains(text, word) {
+			t.Errorf("%s is explained like %s: %s", reason, other, text)
+		}
+		seen[text] = reason
+	}
+	// Reasons from a later daemon, and the single one an older daemon sends, keep the general advice.
+	if failureText(download.Job{Failure: "later"}) != general || general == "" {
+		t.Error("unknown reason not explained")
+	}
+}
+
+func TestNativeConflictText(t *testing.T) {
+	for reply, word := range map[string]string{`{"error":409,"reason":"collision"}`: "別の保存名", `{"error":409}`: "競合", `{"error":409,"reason":"later"}`: "競合"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/pair":
+				io.WriteString(w, `{"code":"ABCDEFGHIJ","token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"}`)
+			case "/v1/leave":
+				io.WriteString(w, "{}")
+			default:
+				w.WriteHeader(409)
+				io.WriteString(w, reply)
+			}
+		}))
+		requests, results := make(chan command), make(chan view)
+		ctx, stop := context.WithCancel(t.Context())
+		c := new(controller)
+		go c.run(ctx, requests, results)
+		requests <- command{id: connect, url: srv.URL}
+		<-results
+		c.role, c.plan = "operator", &console.PlanSummary{ID: "x"}
+		requests <- command{id: confirm, plan: "x"}
+		if v := <-results; !strings.Contains(v.message, word) || v.role != "operator" {
+			t.Errorf("%s shown as %q, role %q", reply, v.message, v.role)
+		}
+		stop()
+		for range results {
 		}
 		srv.Close()
 	}

@@ -41,6 +41,9 @@ func TestNewerSchemaIsNamedAndUntouched(t *testing.T) {
 			if err != nil || !bytes.Equal(before, after) {
 				t.Error("newer queue was changed", err)
 			}
+			if left, err := filepath.Glob(path + "-*"); err != nil || len(left) != 0 {
+				t.Error("left journal files beside a newer queue", left, err)
+			}
 		})
 	}
 }

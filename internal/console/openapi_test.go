@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/geekjapan/JD-2J/internal/download"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
 	"go.yaml.in/yaml/v3"
 )
@@ -113,6 +114,11 @@ func TestOpenAPI(t *testing.T) {
 	var job struct{ ID string }
 	if err = json.Unmarshal(test("jobs", "operator", sample, 201), &job); err != nil {
 		t.Fatal(err)
+	}
+	validate(at(data, "components", "responses", "Rejected", "content", "application/json", "schema"), call(t, s, token, "jobs", sample, 409))
+	for _, failure := range []string{"expired", "destination already exists", "content verification failed", "HTTP 503", "HTTP 404"} {
+		body, _ := json.Marshal(safe(download.Job{ID: job.ID, Name: "a.bin", State: "failed", Parts: 1, Total: -1, Failure: failure}))
+		validate(map[string]any{"$ref": "#/components/schemas/Job"}, body)
 	}
 	for _, approve := range []bool{false, true} {
 		var plan proposal

@@ -91,6 +91,27 @@ CREATE TABLE IF NOT EXISTS withheld(
 );
 PRAGMA user_version=3;`
 
+const schemaVersion = 3
+
+func (s *storage) checkVersion(options string) error {
+	c, err := s.connect("queue.db", options)
+	if err != nil {
+		return err
+	}
+	db := sql.OpenDB(c)
+	defer db.Close()
+	_, err = userVersion(db)
+	return err
+}
+
+func userVersion(db *sql.DB) (v int, err error) {
+	err = db.QueryRow("PRAGMA user_version").Scan(&v)
+	if err == nil && v > schemaVersion {
+		err = fmt.Errorf("queue schema %d, supported up to %d: %w", v, schemaVersion, ErrVersion)
+	}
+	return v, err
+}
+
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
 	for attempt := 0; ; attempt++ {
@@ -149,6 +170,11 @@ func Open(dir string, opt Options) (*Engine, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
+	// Selecting the journal mode below rewrites a WAL database. Look at the file first without locks or side
+	// files, and refuse a newer one untouched. The writable connection reads the authoritative version again.
+	if err := s.checkVersion("?immutable=1"); errors.Is(err, ErrVersion) {
+		return nil, err
+	}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
 	const options = "?_txlock=exclusive&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_pragma="
 	base, err := s.connect("queue.db", options+"busy_timeout(5000)")
@@ -168,13 +194,20 @@ func Open(dir string, opt Options) (*Engine, error) {
 	db.SetMaxOpenConns(1)
 	e.reads.SetMaxOpenConns(2)
 	var v int
-	if e.patient(func() error { return db.QueryRow("PRAGMA user_version").Scan(&v) }) != nil {
+	err = e.patient(func() (err error) {
+		v, err = userVersion(db)
+		return err
+	})
+	if errors.Is(err, ErrVersion) {
+		return nil, err
+	}
+	if err != nil {
 		return nil, ErrDisk
 	}
-	if v < 0 || v > 3 {
+	if v < 0 {
 		return nil, ErrState
 	}
-	if v < 3 {
+	if v < schemaVersion {
 		if _, err = db.Exec("BEGIN IMMEDIATE;" + schema + "COMMIT;"); err != nil {
 			return nil, ErrDisk
 		}

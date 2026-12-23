@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 
 	"github.com/geekjapan/JD-2J/internal/filename"
+	api "github.com/geekjapan/JD-2J/pkg/pluginapi"
 )
 
 var (
@@ -24,7 +26,30 @@ var (
 	ErrDisk      = errors.New("local storage failed")
 	ErrState     = errors.New("invalid job state")
 	ErrBusy      = errors.New("worker already active")
+	ErrVersion   = errors.New("this queue was saved by a newer JD-2J, use that version or restore the backup made before the update")
 )
+
+// Reason classifies a stored failure for clients. The stored text is the same in every release,
+// so queues written by older ones need no migration. Anything unknown is a plain transfer failure.
+func Reason(failure string) string {
+	switch failure {
+	case "":
+		return ""
+	case api.Expired.Error():
+		return "expired"
+	case ErrCollision.Error():
+		return "collision"
+	case ErrIntegrity.Error():
+		return "integrity"
+	case ErrTransfer.Error():
+		return "unavailable"
+	}
+	var status int
+	if _, err := fmt.Sscanf(failure, "HTTP %d", &status); err == nil && failure == fmt.Sprintf("HTTP %d", status) && retryStatus(status) {
+		return "unavailable"
+	}
+	return "transfer"
+}
 
 const privateDir = ".jd2j"
 

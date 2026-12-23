@@ -85,6 +85,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out io.Writer, ass
 		return handler.authorize(principal, x, current)
 	}
 	db, err := download.Open(*dir, options)
+	if errors.Is(err, download.ErrVersion) {
+		return err
+	}
 	if err != nil {
 		return errors.New("cannot open private queue")
 	}

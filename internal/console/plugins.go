@@ -382,7 +382,10 @@ func (s *Server) enqueue(p *proposal) (int, any) {
 		job, err = s.db.Add(p.spec)
 	}
 	s.reportStorage(err)
-	if errors.Is(err, download.ErrCollision) || errors.Is(err, download.ErrName) {
+	if errors.Is(err, download.ErrCollision) {
+		return 409, rejection("collision")
+	}
+	if errors.Is(err, download.ErrName) {
 		return 409, nil
 	}
 	if errors.Is(err, api.Denied) || errors.Is(err, api.Expired) {

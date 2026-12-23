@@ -377,6 +377,11 @@ components:
       additionalProperties: false
       properties:
         error: {type: integer, minimum: 400, maximum: 599}
+        reason:
+          enum: [collision]
+          description: |
+            原因が複数ある状態コードの内訳。collision は同じ保存名のファイルか未完了の転送があり、別の保存名が必要なことを示す。
+            値は追加されることがある。省略時と知らない値は error だけで判断する。
     Empty: {type: object, maxProperties: 0}
     Pair:
       type: object
@@ -481,7 +486,13 @@ components:
         received: {type: integer, minimum: 0}
         retries: {type: integer, minimum: 0}
         sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
-        error: {enum: [transfer, expired], description: expired は計画の期限切れ。中止してリンクを再登録する。}
+        error:
+          enum: [transfer, expired, collision, integrity, unavailable]
+          description: |
+            失敗の理由。expired は計画の期限切れで、中止してリンクを再登録する。collision は保存先に同名のファイルがあり、別の保存名で登録し直す。
+            integrity はサイズか SHA-256 の不一致で、指定値と配信元を確認して登録し直す。
+            unavailable は 429・5xx・通信の失敗が続き再試行を打ち切った状態で、時間をおいて再開する。transfer はそれ以外の失敗。
+            値は追加されることがある。知らない値は transfer と同じに扱う。
     Jobs:
       type: array
       items: {$ref: '#/components/schemas/Job'}
