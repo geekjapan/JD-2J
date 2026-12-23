@@ -178,6 +178,23 @@ func (s *storage) checkFile(f *os.File, path string) error {
 	return checkPath(filepath.Join(s.dir, path), named, true)
 }
 
+func checkLinks(f *os.File, info os.FileInfo) error {
+	n, err := linkCount(f, info)
+	if err == nil && n != 1 {
+		err = ErrName
+	}
+	return err
+}
+
+// namedLink checks a file that was looked up by name. No link at all means that it was removed between the lookup
+// and the reading of its status, as SQLite does with its log and journal. A second name leaves two or more.
+func namedLink(f *os.File, info os.FileInfo) error {
+	if n, err := linkCount(f, info); err == nil && n == 0 {
+		return fs.ErrNotExist
+	}
+	return checkLinks(f, info)
+}
+
 func digest(ctx context.Context, f io.ReaderAt, off, length int64) (string, error) {
 	r := io.NewSectionReader(f, off, length)
 	h := sha256.New()

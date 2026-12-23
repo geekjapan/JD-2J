@@ -45,15 +45,15 @@ func (s *storage) privateFile(name string) error {
 	if err := checkPath(name, info, true); err != nil {
 		return err
 	}
-	return checkLinks(nil, info)
+	return namedLink(nil, info)
 }
 
-func checkLinks(_ *os.File, info os.FileInfo) error {
+func linkCount(_ *os.File, info os.FileInfo) (uint64, error) {
 	s, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || s.Nlink != 1 {
-		return ErrName
+	if !ok {
+		return 0, ErrName
 	}
-	return nil
+	return uint64(s.Nlink), nil
 }
 func lockFile(f *os.File, wait bool) error {
 	how := syscall.LOCK_EX
