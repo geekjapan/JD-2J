@@ -229,6 +229,7 @@ async function run() {
   click(id("composer").querySelector(".primary"));
   await review("alias.bin",true,true);
   await until("alias",()=>id("composer").hidden && id("finished").textContent==="2");
+  await signal("aliased");
   if (config.origin.startsWith("https://")) {
     for (const answer of ["discard","confirm"]) {
       click(id("add"));
@@ -252,6 +253,12 @@ async function run() {
       await until("failed-row",failed);
       stage="explain-"+name.split(".")[0];
       check(words.every(word=>failed().textContent.includes(word)));
+      // Cancelling discards the partial file, which a failed job keeps.
+      const ask=window.confirm;
+      window.confirm=()=>true;
+      click(failed().querySelector(".cancel"));
+      window.confirm=ask;
+      await until("cancel-failed",()=>!failed());
     }
     await add("/pause","check.bin",true,"taken");
     stage="explain-name";

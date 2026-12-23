@@ -580,7 +580,7 @@ def window(mode, binary, url, daemon, folder, runner, profile, start, before):
         )
         daemon.grant(challenge[5:])
         final = 'close' if mode == 'desktop' else 'detached'
-        for expected in ('configured', 'paused', 'mapped', 'transferring', final):
+        for expected in ('configured', 'paused', 'aliased', 'mapped', 'transferring', final):
             try:
                 actual = feedback.line()
             except queue.Empty:
@@ -822,7 +822,7 @@ def trial(mode, folder, runner, binaries, profile):
                 wait_for_cleanup(folder)
                 jobs = runner.call(folder, 'list')
                 if not packaged and mode != 'cli':
-                    failed = {j['name']: j['error'] for j in jobs if j['state'] == 'failed'}
+                    failed = {j['name']: j['error'] for j in jobs if j['state'] == 'cancelled'}
                     require(failed == {'mismatch.bin': 'content verification failed', 'retry.bin': 'HTTP 503'},
                             'explained failures')
                     jobs = [j for j in jobs if j['name'] not in failed]
