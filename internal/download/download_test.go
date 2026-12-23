@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -604,5 +605,52 @@ func TestParallelLimitAndRate(t *testing.T) {
 	}
 	if peak.Load() != 2 || time.Since(start) < 230*time.Millisecond {
 		t.Fatal("incorrect concurrency or aggregate rate")
+	}
+}
+
+type stalledReader struct{ stall time.Duration }
+
+func (r stalledReader) Read(b []byte) (int, error) {
+	time.Sleep(r.stall)
+	return len(b), nil
+}
+
+// Time spent outside the limiter counts toward the limit instead of adding to it.
+func TestRateCreditsSlowWork(t *testing.T) {
+	const rate = 16 << 20
+	for _, test := range []struct {
+		name    string
+		readers int
+		stall   time.Duration
+		pause   time.Duration
+	}{
+		{"slow reads", 1, 250 * time.Microsecond, 0},
+		{"durable writes", 1, 0, 35 * time.Millisecond},
+		{"parallel", 4, 250 * time.Microsecond, 35 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := private(t)
+			synctest.Test(t, func(t *testing.T) {
+				e := openTest(t, dir, &httptest.Server{}, Options{BytesPerSecond: rate})
+				start := time.Now()
+				var group sync.WaitGroup
+				for range test.readers {
+					group.Go(func() {
+						r := pacedReader{t.Context(), stalledReader{test.stall}, &e.limiter}
+						for range 16 {
+							if _, err := io.CopyN(io.Discard, r, blockSize); err != nil {
+								t.Error(err)
+							}
+							time.Sleep(test.pause)
+						}
+					})
+				}
+				group.Wait()
+				used := float64(test.readers) * 16 * float64(blockSize) / time.Since(start).Seconds() / rate
+				if used < 0.9 || used > 1 {
+					t.Fatalf("used %.2f of the limit", used)
+				}
+			})
+		})
 	}
 }
