@@ -214,4 +214,4 @@ Linux x86-64 の `f3073dd` で実行したコマンドと結果は次のとお�
 | `gitleaks` 8.30.1 | 検出なし |
 | `ruff check` | 0.15.0 は0件、0.17.8 は775件で失敗。どちらも既定規則 |
 
-`ruff` の版はリポジトリで固定しておらず、新しい版の既定規則では失敗する。`interface.py` と `releases.py` の1回目は、Ubuntu 24.04 の AppArmor が Chrome for Testing の sandbox を禁じて失敗したため、環境の制約として Chrome に `--no-sandbox` を付けて再実行した。`core.py` が含む `internal/download` の `TestConcurrentOpenAndControl` は、同じ機械でこの試験だけを直列に60回実行すると9回失敗した。所要時間の中央値が約4.6秒で、試験の待ち5秒に近い。上の表の `core.py` は1回の実行で成功した。
+`ruff` の版はリポジトリで固定しておらず、新しい版の既定規則では失敗する。`interface.py` と `releases.py` の1回目は、Ubuntu 24.04 の AppArmor が Chrome for Testing の sandbox を禁じて失敗したため、環境の制約として Chrome に `--no-sandbox` を付けて再実行した。`core.py` が含む `internal/download` の `TestConcurrentOpenAndControl` は、同じ機械でこの試験だけを直列に30回実行すると、8回が `local storage failed` で失敗した。そのときのロードアベレージは約35。原因は特定していない。上の表の `core.py` は1回の実行で成功した。
