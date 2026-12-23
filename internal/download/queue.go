@@ -63,6 +63,7 @@ type Engine struct {
 	client    *http.Client
 	slots     chan struct{}
 	next      chan struct{}
+	running   chan struct{}
 	added     chan struct{}
 	limiter   limiter
 	buffers   buffers
@@ -261,7 +262,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrDisk
 	}
 	queue := connector{base, alone}
-	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), added: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond},
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), running: make(chan struct{}, opt.Jobs), added: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond},
 		buffers: buffers{used: make(chan struct{}, opt.Connections+spareBuffers)},
 		writes:  writes{turn: make(chan struct{}, 1), hurry: make(chan struct{}, 1)},
 	}
@@ -671,36 +672,46 @@ type writes struct {
 }
 
 type write struct {
-	ctx   context.Context
-	query string
-	args  []any
-	done  chan error
+	ctx    context.Context
+	query  string
+	args   []any
+	urgent bool
+	done   chan error
 }
 
-// A commit waits no longer than this for others to share it.
-const maxShare = 50 * time.Millisecond
+// A commit costs several flushes whatever its size, so changes that hold up nothing wait this long for others.
+const commitEvery = 200 * time.Millisecond
 
 var urgent = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
 
-// write returns once the change is durable. A commit costs several flushes whatever its size, so each one waits as
-// long as the previous one took. Commits then share a slow disk with the data, and a fast one hardly waits.
-// Closing now ends the wait, for a change that holds up its job. The short rest of it lets jobs that work in step
-// share their commits. ErrState means that the change matched no row.
+// write returns once the change is durable. ErrState means that it matched no row.
 func (e *Engine) write(ctx context.Context, now <-chan struct{}, query string, args ...any) error {
 	return e.settle(e.enlist(ctx, query, args...), now)
 }
 
 // enlist adds a change to the next commit. A change enlisted later is never durable before it.
 func (e *Engine) enlist(ctx context.Context, query string, args ...any) *write {
-	w := &write{ctx, query, args, make(chan error, 1)}
+	w := &write{ctx: ctx, query: query, args: args, done: make(chan error, 1)}
 	e.writes.mu.Lock()
 	defer e.writes.mu.Unlock()
 	e.writes.queue = append(e.writes.queue, w)
 	return w
 }
 
+// settle waits for the commit of w, and makes it if no other caller does. Closing now makes w urgent, because
+// something waits for it.
 func (e *Engine) settle(w *write, now <-chan struct{}) error {
 	q, stop := &e.writes, w.ctx.Done()
+	hasten := func() {
+		now = nil
+		q.mu.Lock()
+		w.urgent = true
+		q.mu.Unlock()
+		select {
+		case q.hurry <- struct{}{}:
+		default:
+		}
+	}
 	for mine := false; !mine; {
 		select {
 		case err := <-w.done:
@@ -708,11 +719,7 @@ func (e *Engine) settle(w *write, now <-chan struct{}) error {
 		case q.turn <- struct{}{}:
 			mine = true
 		case <-now:
-			now = nil
-			select {
-			case q.hurry <- struct{}{}:
-			default:
-			}
+			hasten()
 		case <-stop:
 			stop = nil
 			if q.withdraw(w) {
@@ -722,15 +729,33 @@ func (e *Engine) settle(w *write, now <-chan struct{}) error {
 	}
 	defer func() { <-q.turn }()
 	select {
-	case <-now:
-		time.Sleep(q.took / 8)
-	case <-q.hurry:
-		time.Sleep(q.took / 8)
-	case <-stop:
-	case <-time.After(time.Until(q.ended.Add(q.took))):
+	case err := <-w.done:
+		return err // The commit before this turn included the change.
+	default:
 	}
+	timer := time.NewTimer(time.Until(q.ended.Add(commitEvery)))
+	defer timer.Stop()
+	for waiting := true; waiting && !q.pressing(); {
+		select {
+		case <-now:
+			hasten()
+		case <-q.hurry: // It may be left from a change that is already durable.
+		case <-stop:
+			waiting = false
+		case <-timer.C:
+			waiting = false
+		}
+	}
+	// Jobs that work in step share their commits after a short rest.
+	time.Sleep(min(q.took, commitEvery) / 8)
 	e.commit(w)
 	return <-w.done
+}
+
+func (q *writes) pressing() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return slices.ContainsFunc(q.queue, func(w *write) bool { return w.urgent })
 }
 
 // withdraw reports whether no commit had taken the change yet.
@@ -748,12 +773,6 @@ func (q *writes) withdraw(w *write) bool {
 // the writes. If its change w is cancelled before that, the others stay for the next caller.
 func (e *Engine) commit(w *write) {
 	q := &e.writes
-	q.mu.Lock()
-	queued := slices.Contains(q.queue, w)
-	q.mu.Unlock()
-	if !queued {
-		return // The commit before this turn included the change.
-	}
 	tx, err := e.turn(w.ctx)
 	if err != nil && w.ctx.Err() != nil && errors.Is(err, w.ctx.Err()) {
 		q.withdraw(w)
@@ -769,7 +788,7 @@ func (e *Engine) commit(w *write) {
 		start := time.Now()
 		err = e.apply(tx, queue, results)
 		q.ended = time.Now()
-		q.took = min(q.ended.Sub(start), maxShare)
+		q.took = q.ended.Sub(start)
 	}
 	for i, w := range queue {
 		if err != nil {
@@ -1061,7 +1080,7 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		received bool
 		err      error
 	}
-	// A verified download only waits for its publication, so the next job starts to read meanwhile.
+	// A job that has read everything only waits for the disk, so the next one starts to read meanwhile.
 	// Its running state follows the publishing state of the first one, often in the same commit.
 	active, reading := make(map[string]bool), 0
 	limit := 2 * e.opt.Jobs
@@ -1204,6 +1223,20 @@ func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc
 	}
 }
 
+// claim records the job as running once fewer than the allowed number are. The caller ends that with leave.
+func (e *Engine) claim(ctx context.Context, id string) (leave func(), err error) {
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case e.running <- struct{}{}:
+	}
+	leave = sync.OnceFunc(func() { <-e.running })
+	if err = e.changeContext(ctx, "UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
+		leave()
+	}
+	return leave, err
+}
+
 func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error), received func()) error {
 	job, err := scan(e.db.QueryRowContext(parent, jobColumns+"WHERE id=?", id))
 	if err != nil {
@@ -1218,21 +1251,32 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 	if job.State != "queued" {
 		return nil
 	}
-	if err = e.changeContext(parent, "UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(parent, e.opt.Timeout)
-	done := make(chan error)
-	go e.watch(ctx, id, cancel, stopOnDisk, done)
-	size, sum, err := e.download(ctx, job)
-	if err == nil {
-		err = ctx.Err()
+	received = sync.OnceFunc(received)
+	// The first request does not wait for the commit that claims the job. Its response does, before it touches a file.
+	var leave func()
+	var refused error
+	claimed, done := make(chan struct{}), make(chan error)
+	go func() {
+		leave, refused = e.claim(parent, id)
+		close(claimed)
+		if refused != nil {
+			cancel()
+			close(done)
+			return
+		}
+		e.watch(ctx, id, cancel, stopOnDisk, done)
+	}()
+	size, sum, err := e.download(ctx, job, func() error { <-claimed; return refused }, received, func() { received(); leave() })
+	<-claimed
+	if refused != nil {
+		cancel()
+		if refused == ErrState {
+			return nil // A control came first.
+		}
+		return refused
 	}
-	if err == nil {
-		w := e.enlist(context.Background(), "UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, size, id)
-		received()
-		err = e.settle(w, urgent)
-	}
+	defer leave()
 	// A control request may affect the job state, but must not suppress a storage failure.
 	stopOnDisk(err)
 	cancel()

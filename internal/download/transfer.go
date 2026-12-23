@@ -1,9 +1,9 @@
 package download
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +24,9 @@ const rateCredit = 30 * time.Millisecond
 
 // Beyond one block per connection, this many let the connections keep reading while the disk is busy.
 const spareBuffers = 2
+
+// The next job reads while a file up to this size is checked. It then holds its first block for a moment only.
+const quickCheck = 256 << 20
 
 type limiter struct {
 	mu   sync.Mutex
@@ -105,7 +108,12 @@ type stage interface {
 type transfer struct {
 	*Engine
 	job           Job
+	claimed       func() error // Waits until the job is recorded as running.
+	received      func()       // Lets the next job start to read.
+	stage         *os.File
 	file          stage
+	sums          map[int64][sha256.Size]byte // Of the saved blocks, by their start.
+	saver         *saver
 	raw, expected string
 	size          *int64
 	rep           representation
@@ -115,11 +123,12 @@ type transfer struct {
 	fresh         bool
 }
 
-func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum string, failure error) {
+// download ends with the publishing state. finished reports that change as enlisted.
+func (e *Engine) download(ctx context.Context, j Job, claimed func() error, received, finished func()) (length int64, checksum string, failure error) {
 	if err := e.free(j.Name); err != nil {
 		return 0, "", err
 	}
-	t := transfer{Engine: e, job: j, client: e.client, retries: e.opt.Retries, resume: true}
+	t := transfer{Engine: e, job: j, claimed: claimed, received: received, client: e.client, retries: e.opt.Retries, resume: true, sums: map[int64][sha256.Size]byte{}}
 	if e.db.QueryRow(`SELECT url,expected,size,etag,source,total,
  etag='' AND source='' AND total=-1 AND NOT EXISTS(SELECT 1 FROM blocks WHERE id=jobs.id) FROM jobs WHERE id=?`, j.ID).Scan(&t.raw, &t.expected, &t.size, &t.rep.ETag, &t.rep.Source, &t.rep.Total, &t.fresh) != nil {
 		return 0, "", ErrDisk
@@ -129,6 +138,9 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 	}
 	if t.raw == acceptedPlan {
 		expires, err := t.authorize()
+		if err == nil {
+			err = claimed() // Each request of a plan checks that its job is running.
+		}
 		if err != nil {
 			return 0, "", err
 		}
@@ -146,26 +158,22 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 		defer t.client.CloseIdleConnections()
 	}
 	t.limiter.start()
-	f, err := e.openStage(j.ID, true)
-	if err != nil {
-		return 0, "", err
-	}
-	t.file = f
-	if e.wrapStage != nil {
-		t.file = e.wrapStage(f)
-	}
 	defer func() {
-		if f.Close() != nil {
+		if t.stage != nil && t.stage.Close() != nil {
 			failure = ErrDisk
 		}
 	}()
-	if !t.resume || !strong(t.rep.ETag) || t.rep.Total < 1 {
-		if err = t.start(ctx, t.resume); err != nil {
+	defer func() {
+		failure = worse(failure, t.settled())
+	}()
+	started := !t.resume || !strong(t.rep.ETag) || t.rep.Total < 1
+	if started {
+		if err := t.start(ctx, t.resume); err != nil {
 			return 0, "", err
 		}
 	}
 	if strong(t.rep.ETag) && t.rep.Total > 0 {
-		err = t.ranges(ctx)
+		err := t.ranges(ctx, started)
 		if errors.Is(err, ErrChanged) {
 			err = t.start(ctx, false)
 		}
@@ -176,16 +184,59 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 	if t.size != nil && *t.size != t.rep.Total {
 		return 0, "", ErrIntegrity
 	}
-	if err = f.Sync(); err != nil {
+	if t.rep.Total <= quickCheck {
+		t.received()
+	}
+	// Saving a block flushes the file, but an empty one has none.
+	if t.rep.Total == 0 && t.file.Sync() != nil {
 		return 0, "", ErrDisk
 	}
 	checked := make(chan error, 1)
-	go func() { checked <- t.checkBlocks(ctx, true, nil) }()
-	sum, err := verify(ctx, f, t.rep.Total, t.expected)
+	go func() { checked <- t.checkSums(ctx) }()
+	sum, err := verify(ctx, t.stage, t.rep.Total, t.expected)
 	if e := <-checked; e != nil {
 		return 0, "", e
 	}
-	return t.rep.Total, sum, err
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	// The last blocks share this commit.
+	w := t.enlist(context.Background(), "UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, t.rep.Total, j.ID)
+	finished()
+	return t.rep.Total, sum, t.settle(w, urgent)
+}
+
+// open waits for the claim, because a control may still remove the files of a queued job.
+func (t *transfer) open() error {
+	if t.file != nil {
+		return nil
+	}
+	if err := t.claimed(); err != nil {
+		return err
+	}
+	f, err := t.openStage(t.job.ID, true)
+	if err != nil {
+		return err
+	}
+	t.stage = f
+	t.file = f
+	if t.wrapStage != nil {
+		t.file = t.wrapStage(f)
+	}
+	return nil
+}
+
+// settled waits for the records that a finished transfer left to the next commit.
+func (t *transfer) settled() error {
+	if t.saver == nil {
+		return nil
+	}
+	s := t.saver
+	t.saver = nil
+	return s.finish()
 }
 
 func (t *transfer) retry(ctx context.Context, op func() error) error {
@@ -209,6 +260,9 @@ func (t *transfer) retry(ctx context.Context, op func() error) error {
 			return err
 		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+			return err
+		}
+		if err := t.claimed(); err != nil {
 			return err
 		}
 		e := t.change("UPDATE jobs SET retries=retries+1 WHERE id=? AND retries<? AND state='running'", t.job.ID, t.retries)
@@ -242,30 +296,33 @@ func (t *transfer) get(ctx context.Context, start, end int64, tag string, use fu
 	return use(resp)
 }
 
-func (t *transfer) reset(rep representation) error {
+// reset leaves the new source to the next commit. No block counts before it, because the changes keep their order.
+func (t *transfer) reset(rep representation) (*write, error) {
 	if t.size != nil && rep.Total >= 0 && *t.size != rep.Total {
-		return ErrIntegrity
+		return nil, ErrIntegrity
+	}
+	if err := t.open(); err != nil {
+		return nil, err
 	}
 	if !t.fresh {
 		if err := t.invalidate(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	t.fresh = false
+	clear(t.sums)
 	if err := t.point("after-invalidate"); err != nil {
-		return err
+		return nil, err
 	}
-	if t.file.Truncate(0) != nil || t.file.Sync() != nil {
-		return ErrDisk
+	// The flush of the first block covers this too. Nothing refers to the old contents any more.
+	if t.file.Truncate(0) != nil {
+		return nil, ErrDisk
 	}
 	if err := t.point("after-reset"); err != nil {
-		return err
-	}
-	if err := t.change("UPDATE jobs SET etag=?,source=?,total=? WHERE id=? AND state='running'", rep.ETag, rep.Source, rep.Total, t.job.ID); err != nil {
-		return err
+		return nil, err
 	}
 	t.rep = rep
-	return nil
+	return t.enlist(context.Background(), "UPDATE jobs SET etag=?,source=?,total=? WHERE id=? AND state='running'", rep.ETag, rep.Source, rep.Total, t.job.ID), nil
 }
 
 // invalidate forgets the recorded blocks before the stage loses them.
@@ -313,23 +370,32 @@ func (t *transfer) start(ctx context.Context, probe bool) error {
 					if err = validateRange(r, rep, 0, end); err != nil {
 						return err
 					}
-					// Recording the new source takes several flushes. The first block arrives meanwhile.
+					// Claiming the job and its new source takes several flushes. The first block arrives meanwhile.
 					ready := make(chan error, 1)
-					go func() { ready <- t.reset(rep) }()
+					described := make(chan error, 1)
+					go func() {
+						w, err := t.reset(rep)
+						ready <- err
+						if err == nil {
+							// The first block shares this commit, unless it is slow to arrive.
+							err = t.settle(w, nil)
+						}
+						described <- err
+					}()
 					b, err := t.block(ctx, r, 0, end)
 					e := <-ready
 					if err != nil {
-						return cmp.Or(e, err)
+						return worse(<-described, err)
 					}
 					defer t.buffers.give(b.data)
 					if e != nil {
 						return e
 					}
 					w, err := t.save(ctx, []block{b})
-					if err != nil {
-						return err
+					if err == nil {
+						err = t.record(w, urgent)
 					}
-					return t.record(w, urgent)
+					return worse(<-described, err)
 				default:
 					return fmt.Errorf("HTTP %d", r.StatusCode)
 				}
@@ -348,23 +414,21 @@ func (t *transfer) whole(ctx context.Context, cancel context.CancelFunc, r *http
 	if r.StatusCode != http.StatusOK || len(r.Header.Values("Content-Range")) > 0 {
 		return ErrProtocol
 	}
-	if err := t.reset(representation{Total: r.ContentLength}); err != nil {
+	w, err := t.reset(representation{Total: r.ContentLength})
+	if err == nil {
+		err = t.settle(w, urgent)
+	}
+	if err != nil {
 		return err
 	}
-	var mu sync.Mutex
-	var unsaved error
-	saver := t.saver(ctx, func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if unsaved == nil {
-			unsaved = err
-		}
-		cancel()
-	})
+	saver := t.startSaver(ctx, cancel)
 	defer func() {
-		saver.finish()
-		if unsaved != nil {
-			failure = unsaved
+		err := saver.drain()
+		if failure != nil {
+			err = t.settled() // A retry starts over, so nothing of this attempt may be recorded later.
+		}
+		if err != nil {
+			failure = err
 		}
 	}()
 	reader := pacedReader{ctx, r.Body, &t.limiter}
@@ -464,15 +528,20 @@ func (b *buffers) give(buf []byte) {
 // saver writes behind the connections of one transfer. Blocks that finish during a write share the next flush, and
 // blocks that finish during a commit share the next commit, so a slow disk gets fewer flushes instead of a slower transfer.
 type saver struct {
-	full chan block
-	last chan struct{}
-	done chan struct{}
+	cancel context.CancelFunc
+	full   chan block
+	last   chan struct{}
+	saved  chan struct{}
+	done   chan struct{}
+	mu     sync.Mutex
+	err    error
 }
 
-func (t *transfer) saver(ctx context.Context, fail func(error)) *saver {
-	s := &saver{make(chan block, cap(t.buffers.used)), make(chan struct{}), make(chan struct{})}
+func (t *transfer) startSaver(ctx context.Context, cancel context.CancelFunc) *saver {
+	s := &saver{cancel: cancel, full: make(chan block, cap(t.buffers.used)), last: make(chan struct{}), saved: make(chan struct{}), done: make(chan struct{})}
 	synced := make(chan *write, cap(t.buffers.used))
 	go func() {
+		defer close(s.saved)
 		defer close(synced)
 		for b := range s.full {
 			batch := []block{b}
@@ -484,7 +553,7 @@ func (t *transfer) saver(ctx context.Context, fail func(error)) *saver {
 				t.buffers.give(b.data)
 			}
 			if err != nil {
-				fail(err)
+				s.fail(err)
 			} else {
 				synced <- w
 			}
@@ -494,17 +563,47 @@ func (t *transfer) saver(ctx context.Context, fail func(error)) *saver {
 		defer close(s.done)
 		for w := range synced {
 			if err := t.record(w, s.last); err != nil {
-				fail(err)
+				s.fail(err)
 			}
 		}
 	}()
+	t.saver = s
 	return s
 }
 
-func (s *saver) finish() {
-	close(s.last)
+// worse returns the first failure, but never lets a cancellation or another failure hide one of the storage.
+func worse(first, second error) error {
+	if first == nil || errors.Is(second, ErrDisk) {
+		return second
+	}
+	return first
+}
+
+// fail stops the transfer.
+func (s *saver) fail(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = worse(s.err, err)
+	s.cancel()
+}
+
+func (s *saver) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+// drain waits until every block is durable. Their records may remain for the commit that finishes the job.
+func (s *saver) drain() error {
 	close(s.full)
+	<-s.saved
+	return s.failure()
+}
+
+func (s *saver) finish() error {
+	close(s.last)
 	<-s.done
+	return s.failure()
 }
 
 // save makes the blocks durable and adds them to the next commit.
@@ -518,7 +617,9 @@ func (t *transfer) save(ctx context.Context, batch []block) (*write, error) {
 		if err != nil || n != len(b.data) {
 			return nil, ErrDisk
 		}
-		rows = append(rows, t.job.ID, b.start, b.start+int64(n), fmt.Sprintf("%x", sha256.Sum256(b.data)))
+		sum := sha256.Sum256(b.data)
+		t.sums[b.start] = sum
+		rows = append(rows, t.job.ID, b.start, b.start+int64(n), hex.EncodeToString(sum[:]))
 	}
 	if err := t.point("after-write"); err != nil {
 		return nil, err
@@ -545,7 +646,25 @@ func (t *transfer) record(w *write, now <-chan struct{}) error {
 
 func blockEnd(start, total int64) int64 { return start + min(blockSize, total-start) }
 
-func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int64]bool) error {
+// checkSums compares the whole stage with what the transfer has saved.
+func (t *transfer) checkSums(ctx context.Context) error {
+	if err := t.point("before-check"); err != nil {
+		return err
+	}
+	for start := int64(0); start < t.rep.Total; start = blockEnd(start, t.rep.Total) {
+		actual, err := digest(ctx, t.file, start, blockEnd(start, t.rep.Total)-start)
+		if err != nil {
+			return err
+		}
+		if sum, ok := t.sums[start]; !ok || actual != hex.EncodeToString(sum[:]) {
+			return ErrIntegrity
+		}
+	}
+	return nil
+}
+
+// loadBlocks keeps the recorded blocks that are still intact.
+func (t *transfer) loadBlocks(ctx context.Context) error {
 	rows, err := t.db.Query("SELECT start,end,digest FROM blocks WHERE id=? ORDER BY start", t.job.ID)
 	if err != nil {
 		return ErrDisk
@@ -563,7 +682,7 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 		if rows.Scan(&start, &end, &sum) != nil {
 			return ErrDisk
 		}
-		if start < next || start%blockSize != 0 || start >= t.rep.Total || end != blockEnd(start, t.rep.Total) || complete && start != next {
+		if start < next || start%blockSize != 0 || start >= t.rep.Total || end != blockEnd(start, t.rep.Total) {
 			return ErrIntegrity
 		}
 		saved = append(saved, checkpoint{start, end, sum})
@@ -571,9 +690,6 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 	}
 	if rows.Err() != nil || rows.Close() != nil {
 		return ErrDisk
-	}
-	if complete && next != t.rep.Total {
-		return ErrIntegrity
 	}
 	if err := t.point("before-check"); err != nil {
 		return err
@@ -586,24 +702,26 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if e != nil || actual != b.sum {
-			if complete {
-				return ErrIntegrity
-			}
+		sum, _ := hex.DecodeString(b.sum)
+		if e != nil || actual != b.sum || len(sum) != sha256.Size {
 			if err = t.change("DELETE FROM blocks WHERE id=? AND start=?", t.job.ID, b.start); err != nil {
 				return err
 			}
-		} else if have != nil {
-			have[b.start] = true
+		} else {
+			t.sums[b.start] = [sha256.Size]byte(sum)
 		}
 	}
 	return nil
 }
 
-func (t *transfer) ranges(ctx context.Context) error {
-	have := map[int64]bool{}
-	if err := t.checkBlocks(ctx, false, have); err != nil {
+func (t *transfer) ranges(ctx context.Context, started bool) error {
+	if err := t.open(); err != nil {
 		return err
+	}
+	if !started {
+		if err := t.loadBlocks(ctx); err != nil {
+			return err
+		}
 	}
 	info, err := t.file.Stat()
 	if err != nil {
@@ -612,21 +730,17 @@ func (t *transfer) ranges(ctx context.Context) error {
 	if info.Size() > t.rep.Total {
 		return ErrIntegrity
 	}
+	var missing []int64
+	for start := int64(0); start < t.rep.Total; start = blockEnd(start, t.rep.Total) {
+		if _, ok := t.sums[start]; !ok {
+			missing = append(missing, start)
+		}
+	}
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	starts := make(chan int64)
 	var group sync.WaitGroup
-	var first error
-	var mu sync.Mutex
-	fail := func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if first == nil || errors.Is(err, ErrDisk) {
-			first = err
-		}
-		cancel()
-	}
-	saver := t.saver(work, fail)
+	saver := t.startSaver(work, cancel)
 	for range min(t.job.Parts, t.opt.Connections) {
 		group.Go(func() {
 			for start := range starts {
@@ -644,17 +758,14 @@ func (t *transfer) ranges(ctx context.Context) error {
 					})
 				})
 				if err != nil {
-					fail(err)
+					saver.fail(err)
 					return
 				}
 			}
 		})
 	}
 send:
-	for start := int64(0); start < t.rep.Total; start = blockEnd(start, t.rep.Total) {
-		if have[start] {
-			continue
-		}
+	for _, start := range missing {
 		select {
 		case <-work.Done():
 			break send
@@ -663,9 +774,13 @@ send:
 	}
 	close(starts)
 	group.Wait()
-	saver.finish()
-	if ctx.Err() != nil && !errors.Is(first, ErrDisk) {
+	err = saver.drain()
+	if err == nil && ctx.Err() == nil {
+		return nil
+	}
+	err = t.settled()
+	if ctx.Err() != nil && !errors.Is(err, ErrDisk) {
 		return ctx.Err()
 	}
-	return first
+	return err
 }
