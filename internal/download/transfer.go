@@ -357,8 +357,13 @@ func (t *transfer) save(ctx context.Context, off int64, b []byte) error {
 	if err = t.point("after-sync"); err != nil {
 		return err
 	}
-	if err = t.changeContext(ctx, "INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", t.job.ID, off, off+int64(n), fingerprint(string(b))); err != nil {
+	tx, err := t.turn(ctx)
+	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", t.job.ID, off, off+int64(n), fingerprint(string(b))); err != nil || tx.Commit() != nil {
+		return ErrDisk
 	}
 	return t.point("after-checkpoint")
 }
