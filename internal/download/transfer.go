@@ -112,7 +112,7 @@ type transfer struct {
 	received      func()       // Lets the next job start to read.
 	stage         *os.File
 	file          stage
-	sums          map[int64][sha256.Size]byte // Of the saved blocks, by their start.
+	sums          map[int64][sha256.Size]byte // Of the written blocks, by their start.
 	saver         *saver
 	raw, expected string
 	size          *int64
@@ -121,6 +121,7 @@ type transfer struct {
 	retries       int
 	resume        bool
 	fresh         bool
+	ending        bool
 }
 
 // download ends with the publishing state. finished reports that change as enlisted.
@@ -165,6 +166,9 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 	}()
 	defer func() {
 		failure = worse(failure, t.settled())
+		if t.ending {
+			e.ending.Add(-1)
+		}
 	}()
 	started := !t.resume || !strong(t.rep.ETag) || t.rep.Total < 1
 	if started {
@@ -187,10 +191,7 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 	if t.rep.Total <= quickCheck {
 		t.received()
 	}
-	// Saving a block flushes the file, but an empty one has none.
-	if t.rep.Total == 0 && t.file.Sync() != nil {
-		return 0, "", ErrDisk
-	}
+	// The last flush may still run. It neither changes what the checks read nor depends on them.
 	checked := make(chan error, 1)
 	go func() { checked <- t.checkSums(ctx) }()
 	sum, err := verify(ctx, t.stage, t.rep.Total, t.expected)
@@ -200,6 +201,13 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 	if err == nil {
 		err = ctx.Err()
 	}
+	if err == nil {
+		err = t.saver.flushed()
+	}
+	// Saving a block flushes the file, but an empty one has none.
+	if err == nil && t.rep.Total == 0 && t.file.Sync() != nil {
+		err = ErrDisk
+	}
 	if err != nil {
 		return 0, "", err
 	}
@@ -207,6 +215,14 @@ func (e *Engine) download(ctx context.Context, j Job, claimed func() error, rece
 	w := t.enlist(context.Background(), "UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, t.rep.Total, j.ID)
 	finished()
 	return t.rep.Total, sum, t.settle(w, urgent)
+}
+
+// end announces the commit that will publish the job.
+func (t *transfer) end() {
+	if !t.ending {
+		t.ending = true
+		t.Engine.ending.Add(1)
+	}
 }
 
 // open waits for the claim, because a control may still remove the files of a queued job.
@@ -345,14 +361,15 @@ func (t *transfer) invalidate() error {
 }
 
 func (t *transfer) start(ctx context.Context, probe bool) error {
-	return t.retry(ctx, func() error {
-		ctx, cancel := context.WithCancel(ctx)
+	job := ctx
+	return t.retry(job, func() error {
+		ctx, cancel := context.WithCancel(job)
 		defer cancel()
 		if probe {
 			err := t.get(ctx, 0, blockSize, "", func(r *http.Response) error {
 				switch r.StatusCode {
 				case http.StatusOK:
-					return t.whole(ctx, cancel, r)
+					return t.whole(ctx, job, cancel, r)
 				case http.StatusRequestedRangeNotSatisfiable:
 					return ErrChanged
 				case http.StatusPartialContent:
@@ -409,12 +426,13 @@ func (t *transfer) start(ctx context.Context, probe bool) error {
 			}
 			probe = false
 		}
-		return t.get(ctx, 0, 0, "", func(r *http.Response) error { return t.whole(ctx, cancel, r) })
+		return t.get(ctx, 0, 0, "", func(r *http.Response) error { return t.whole(ctx, job, cancel, r) })
 	})
 }
 
 // whole needs the cancel of the request, because a stalled origin would otherwise hide a failed save.
-func (t *transfer) whole(ctx context.Context, cancel context.CancelFunc, r *http.Response) (failure error) {
+// The last flush outlives the request, but not the job.
+func (t *transfer) whole(ctx, job context.Context, cancel context.CancelFunc, r *http.Response) (failure error) {
 	if r.StatusCode != http.StatusOK || len(r.Header.Values("Content-Range")) > 0 {
 		return ErrProtocol
 	}
@@ -425,7 +443,7 @@ func (t *transfer) whole(ctx context.Context, cancel context.CancelFunc, r *http
 	if err != nil {
 		return err
 	}
-	saver := t.startSaver(ctx, cancel)
+	saver := t.startSaver(job, cancel)
 	defer func() {
 		err := saver.drain()
 		if failure != nil {
@@ -467,6 +485,7 @@ func (t *transfer) whole(ctx context.Context, cancel context.CancelFunc, r *http
 		return &retryable{ErrTransfer, 0}
 	}
 	t.rep.Total = offset
+	t.end()
 	return nil
 }
 
@@ -543,16 +562,20 @@ type saver struct {
 	cancel context.CancelFunc
 	full   chan block
 	last   chan struct{}
+	placed chan struct{}
 	saved  chan struct{}
 	done   chan struct{}
 	mu     sync.Mutex
 	err    error
 }
 
+// startSaver takes the context of the job. A failure ends the saver and calls cancel, which ends the requests.
 func (t *transfer) startSaver(ctx context.Context, cancel context.CancelFunc) *saver {
-	s := &saver{cancel: cancel, full: make(chan block, cap(t.buffers.used)), last: make(chan struct{}), saved: make(chan struct{}), done: make(chan struct{})}
+	ctx, stop := context.WithCancel(ctx)
+	s := &saver{cancel: func() { stop(); cancel() }, full: make(chan block, cap(t.buffers.used)), last: make(chan struct{}), placed: make(chan struct{}), saved: make(chan struct{}), done: make(chan struct{})}
 	written := make(chan extent, maxUnsynced)
 	go func() {
+		defer close(s.placed)
 		defer close(written)
 		for b := range s.full {
 			x, err := t.put(ctx, b)
@@ -614,9 +637,15 @@ func (s *saver) failure() error {
 	return s.err
 }
 
-// drain waits until every block is durable. Their records may remain for the commit that finishes the job.
+// drain waits until every block is in the file, where the checks can read it.
 func (s *saver) drain() error {
 	close(s.full)
+	<-s.placed
+	return s.failure()
+}
+
+// flushed waits until every block is durable. Their records may remain for the commit that finishes the job.
+func (s *saver) flushed() error {
 	<-s.saved
 	return s.failure()
 }
@@ -624,6 +653,7 @@ func (s *saver) drain() error {
 func (s *saver) finish() error {
 	close(s.last)
 	<-s.done
+	defer s.cancel()
 	return s.failure()
 }
 
@@ -635,7 +665,9 @@ func (t *transfer) put(ctx context.Context, b block) (extent, error) {
 	if n, err := t.file.WriteAt(b.data, b.start); err != nil || n != len(b.data) {
 		return extent{}, ErrDisk
 	}
-	return extent{b.start, b.start + int64(len(b.data)), sha256.Sum256(b.data)}, t.point("after-write")
+	x := extent{b.start, b.start + int64(len(b.data)), sha256.Sum256(b.data)}
+	t.sums[x.start] = x.sum
+	return x, t.point("after-write")
 }
 
 // flush makes written blocks durable and adds them to the next commit.
@@ -654,7 +686,6 @@ func (t *transfer) flush(ctx context.Context, batch []extent) (*write, error) {
 	}
 	var rows []any
 	for _, x := range batch {
-		t.sums[x.start] = x.sum
 		rows = append(rows, t.job.ID, x.start, x.end, hex.EncodeToString(x.sum[:]))
 	}
 	query := "INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)" + strings.Repeat(",(?,?,?,?)", len(batch)-1)
@@ -670,7 +701,7 @@ func (t *transfer) record(w *write, now <-chan struct{}) error {
 
 func blockEnd(start, total int64) int64 { return start + min(blockSize, total-start) }
 
-// checkSums compares the whole stage with what the transfer has saved.
+// checkSums compares the whole stage with what the transfer has written.
 func (t *transfer) checkSums(ctx context.Context) error {
 	if err := t.point("before-check"); err != nil {
 		return err
@@ -764,7 +795,7 @@ func (t *transfer) ranges(ctx context.Context, started bool) error {
 	defer cancel()
 	starts := make(chan int64)
 	var group sync.WaitGroup
-	saver := t.startSaver(work, cancel)
+	saver := t.startSaver(ctx, cancel)
 	for range min(t.job.Parts, t.opt.Connections) {
 		group.Go(func() {
 			for start := range starts {
@@ -797,6 +828,7 @@ send:
 		}
 	}
 	close(starts)
+	t.end()
 	group.Wait()
 	err = saver.drain()
 	if err == nil && ctx.Err() == nil {

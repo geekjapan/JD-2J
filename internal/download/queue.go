@@ -68,6 +68,8 @@ type Engine struct {
 	limiter   limiter
 	buffers   buffers
 	writes    writes
+	busy      atomic.Int32 // Jobs that may still change something.
+	ending    atomic.Int32 // Jobs that will soon publish.
 	fault     func(string) error
 	wrapStage func(*os.File) stage
 }
@@ -735,6 +737,7 @@ func (e *Engine) settle(w *write, now <-chan struct{}) error {
 	}
 	timer := time.NewTimer(time.Until(q.ended.Add(commitEvery)))
 	defer timer.Stop()
+	held := false
 	for waiting := true; waiting && !q.pressing(); {
 		select {
 		case <-now:
@@ -743,11 +746,16 @@ func (e *Engine) settle(w *write, now <-chan struct{}) error {
 		case <-stop:
 			waiting = false
 		case <-timer.C:
-			waiting = false
+			// A job that ends needs a commit of its own, which would have to wait for this one. Let it take these along.
+			waiting = !held && e.ending.Load() > 0
+			held = true
+			timer.Reset(commitEvery)
 		}
 	}
 	// Jobs that work in step share their commits after a short rest.
-	time.Sleep(min(q.took, commitEvery) / 8)
+	if e.busy.Load() > 1 {
+		time.Sleep(min(q.took, commitEvery) / 8)
+	}
 	e.commit(w)
 	return <-w.done
 }
@@ -1238,6 +1246,8 @@ func (e *Engine) claim(ctx context.Context, id string) (leave func(), err error)
 }
 
 func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error), received func()) error {
+	e.busy.Add(1)
+	defer e.busy.Add(-1)
 	job, err := scan(e.db.QueryRowContext(parent, jobColumns+"WHERE id=?", id))
 	if err != nil {
 		return err
