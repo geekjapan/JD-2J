@@ -448,6 +448,14 @@ def startup(root, runner, binaries, trial):
     return dict(peak=sampler.peak['rss'], settled=sampler.rows[-1]['rss'], samples=len(sampler.rows))
 
 
+def paced(url, daemon, origin):
+    """Register twelve jobs from a session of its own. Added to the polling in move, they exceed 30 requests a second."""
+    remote, names = Remote(url, daemon), [f'paced-{i}.bin' for i in range(12)]
+    for name in names:
+        remote.add(origin, name, size=TOTAL, sha256=DIGEST, parts=2)
+    return names
+
+
 def move(remote, names):
     """Run twelve paced jobs to completion and return latencies, peak concurrency and duration.
 
@@ -471,12 +479,10 @@ def move(remote, names):
 
 def transfer(root, runner, binaries, trial):
     """Twelve paced 32 MiB files, two at a time, sampled from the last enqueue to the last completion."""
-    names = [f'paced-{i}.bin' for i in range(12)]
     with session(root, runner, binaries, f'transfer-{trial}') as (folder, url, daemon, peer):
         code = connect_native(peer, daemon)
         remote = Remote(url, daemon)
-        for name in names:
-            remote.add(runner.origin, name, size=TOTAL, sha256=DIGEST, parts=2)
+        names = paced(url, daemon, runner.origin)
         with Sampler(daemon.proc.pid, peer.proc.pid) as sampler:
             latency, running, seconds = move(remote, names)
         eventually(lambda: all(job_at(peer, name, 'complete') for name in names), 'window did not show the transfers')
@@ -509,9 +515,7 @@ def wails(root, runner, binaries, count, trial, mode):
             remote = Remote(url, daemon)
             if count > 1:
                 seed(folder, count)
-            names = [f'paced-{i}.bin' for i in range(12)] if count == 0 else []
-            for name in names:
-                remote.add(runner.origin, name, size=TOTAL, sha256=DIGEST, parts=2)
+            names = paced(url, daemon, runner.origin) if count == 0 else []
             pids = daemon.proc.pid, peer.proc.pid
             with Sampler(*pids, before) as sampler:
                 if names:
