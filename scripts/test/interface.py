@@ -39,6 +39,15 @@ class Fixture(Origin):
             self.end_headers()
             self.wfile.write(b'alias')
             return
+        if self.path.split('?')[0] == '/small':
+            self.send_response(200)
+            self.send_header('Content-Length', '5')
+            self.end_headers()
+            self.wfile.write(b'alias')
+            return
+        if self.path.split('?')[0] == '/unavailable':
+            self.send_error(503)
+            return
         if self.path not in ('/busy?signed=PRIVATE', '/pause?signed=PRIVATE'):
             self.send_error(404)
             return
@@ -308,7 +317,7 @@ def check_native(binaries, url, daemon, folder, runner):
         click(peer, 'propose', file='bad.bin', url=runner.origin + '/file/alpha', hash='0' * 64)
         click(peer, 'confirm')
         eventually(lambda: job_at(peer, 'bad.bin', 'failed'), 'native digest mismatch')
-        require('失敗' in snapshot(peer, job='bad.bin')['selected'] and not (folder / 'bad.bin').exists(),
+        require('不一致' in snapshot(peer, job='bad.bin')['selected'] and not (folder / 'bad.bin').exists(),
                 'native failure guidance')
         close_native(peer, daemon, code)
     native_outage(binary, url, daemon, folder, runner)
@@ -812,6 +821,11 @@ def trial(mode, folder, runner, binaries, profile):
                 )
                 wait_for_cleanup(folder)
                 jobs = runner.call(folder, 'list')
+                if not packaged and mode != 'cli':
+                    failed = {j['name']: j['error'] for j in jobs if j['state'] == 'failed'}
+                    require(failed == {'mismatch.bin': 'content verification failed', 'retry.bin': 'HTTP 503'},
+                            'explained failures')
+                    jobs = [j for j in jobs if j['name'] not in failed]
                 expected = ['alias.bin', 'background.bin', 'check.bin']
                 if not packaged:
                     expected.append('crawler.bin')
