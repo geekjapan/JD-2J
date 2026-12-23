@@ -770,6 +770,85 @@ func TestCommittedChangeReturnsAtOnce(t *testing.T) {
 	})
 }
 
+// No other job can share the commits of a lone one, so waiting for company would only delay it.
+func TestLoneChangeCommitsAtOnce(t *testing.T) {
+	const commit = 80 * time.Millisecond
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{})
+		e.fault = func(string) error { time.Sleep(commit); return nil }
+		for i := range 3 {
+			start := time.Now()
+			err := e.write(t.Context(), urgent, "INSERT INTO withheld(slot,item) VALUES(?,?)", "slot", i)
+			if took := time.Since(start); err != nil || took > commit {
+				t.Fatalf("change %d took %s: %v", i, took, err)
+			}
+		}
+	})
+}
+
+// The last flush and the verification both only wait for the disk or the processor, so neither waits for the other.
+// The job ends after both, and a flush that fails in the meantime still fails the job.
+func TestVerificationOverlapsLastFlush(t *testing.T) {
+	data := make([]byte, 2*blockSize)
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprint(broken), func(t *testing.T) {
+			dir := private(t)
+			synctest.Test(t, func(t *testing.T) {
+				e := openTest(t, dir, &httptest.Server{}, Options{})
+				served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, data, `"a"`) })
+				j := add(t, e, Spec{URL: "https://example.invalid/", Name: "file"})
+				checked := make(chan struct{})
+				e.fault = func(phase string) error {
+					if phase == "before-check" {
+						close(checked)
+					}
+					return nil
+				}
+				var syncs atomic.Int32
+				e.wrapStage = func(f *os.File) stage {
+					return lateSync{f, func() error {
+						if syncs.Add(1) == 1 {
+							return nil
+						}
+						select {
+						case <-checked:
+						case <-time.After(time.Minute):
+							t.Error("the verification waited for the flush")
+						}
+						time.Sleep(time.Second)
+						if now, err := e.Get(j.ID); err != nil || now.State != "running" || now.Received != blockSize {
+							t.Error("recorded before the flush", now, err)
+						}
+						if broken {
+							return errors.New("broken")
+						}
+						return nil
+					}}
+				}
+				err := e.Run(t.Context(), "")
+				if broken {
+					if !errors.Is(err, ErrDisk) {
+						t.Fatal("lost failure", err)
+					}
+					absent(t, filepath.Join(dir, j.Name))
+				} else if err != nil {
+					t.Fatal(err)
+				} else {
+					state(t, e, j.ID, "complete")
+				}
+			})
+		})
+	}
+}
+
+type lateSync struct {
+	*os.File
+	sync func() error
+}
+
+func (f lateSync) Sync() error { return f.sync() }
+
 // The blocks held for a slow disk depend on the connections, not on the number of jobs.
 func TestSlowDiskBoundsBlocks(t *testing.T) {
 	const jobs, connections, size = 12, 4, 8 * blockSize
