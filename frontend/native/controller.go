@@ -61,10 +61,14 @@ type controller struct {
 }
 
 func (c *controller) leave() bool {
-	c.view = view{message: "切断しました。転送はデーモンで続きます。"}
+	what, message := "切断", "切断しました。転送はデーモンで続きます。"
+	if c.code != "" {
+		what, message = "申請の取消し", "接続の申請を取り消しました。"
+	}
+	c.view = view{message: message}
 	ok := c.client == nil || c.client.Close() == nil
 	if !ok {
-		c.message = "切断を確認できません。デーモンで revoke " + c.revocationCode + " を実行してから再接続してください。"
+		c.message = what + "を確認できません。デーモンで revoke " + c.revocationCode + " を実行してから再接続してください。"
 	}
 	c.client, c.revocationCode = nil, ""
 	return ok

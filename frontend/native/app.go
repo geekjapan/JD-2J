@@ -20,6 +20,13 @@ func create(id, kind int, text string, x, y, w, h int) {
 		panic("native widget unavailable")
 	}
 }
+
+// The accessible name of an entry is its placeholder unless it is renamed. The placeholder then becomes the description.
+func rename(id int, name string) {
+	s := C.CString(name)
+	defer C.free(unsafe.Pointer(s))
+	C.nw_rename(C.int(id), s)
+}
 func set(id int, value string) {
 	s := C.CString(value)
 	defer C.free(unsafe.Pointer(s))
