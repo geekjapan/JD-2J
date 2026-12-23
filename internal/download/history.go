@@ -9,8 +9,8 @@ import (
 
 // A window holds at most this many rows however long the history is.
 const (
-	activeRows   = 500
-	finishedRows = 50
+	ActiveRows   = 500
+	FinishedRows = 50
 )
 
 // Counts covers every job, including those outside the window.
@@ -20,6 +20,22 @@ type Counts struct {
 	Failed    int `json:"failed"`
 	Complete  int `json:"complete"`
 	Cancelled int `json:"cancelled"`
+}
+
+func (c *Counts) Add(state string, n int) {
+	switch state {
+	case "complete":
+		c.Complete += n
+		return
+	case "cancelled":
+		c.Cancelled += n
+		return
+	case "running":
+		c.Running += n
+	case "failed":
+		c.Failed += n
+	}
+	c.Active += n
 }
 
 // Queue lists unfinished jobs in creation order, then the latest finished ones, newest first.
@@ -116,10 +132,10 @@ func (e *Engine) Queue() (Queue, error) {
 	if q.Counts, err = count(tx); err != nil {
 		return Queue{}, err
 	}
-	if q.Jobs, err = collect(tx.Query(activeQuery, activeRows)); err != nil {
+	if q.Jobs, err = collect(tx.Query(activeQuery, ActiveRows)); err != nil {
 		return Queue{}, err
 	}
-	recent, err := page(tx.Query(recentQuery, finishedRows+1))
+	recent, err := page(tx.Query(recentQuery, FinishedRows+1))
 	q.Jobs, q.Older = append(q.Jobs, recent.Jobs...), recent.Older
 	return q, err
 }
@@ -134,7 +150,7 @@ func (e *Engine) Older(id string) (Page, error) {
 	if err != nil {
 		return Page{}, storageFault("read job", err)
 	}
-	return page(e.db.Query(olderQuery, at, id, finishedRows+1))
+	return page(e.db.Query(olderQuery, at, id, FinishedRows+1))
 }
 
 func count(tx *sql.Tx) (c Counts, err error) {
@@ -149,19 +165,7 @@ func count(tx *sql.Tx) (c Counts, err error) {
 		if err = rows.Scan(&state, &n); err != nil {
 			return c, storageFault("count jobs", err)
 		}
-		switch state {
-		case "complete":
-			c.Complete = n
-			continue
-		case "cancelled":
-			c.Cancelled = n
-			continue
-		case "running":
-			c.Running = n
-		case "failed":
-			c.Failed = n
-		}
-		c.Active += n
+		c.Add(state, n)
 	}
 	if err = rows.Err(); err != nil {
 		return c, storageFault("count jobs", err)
@@ -172,9 +176,9 @@ func count(tx *sql.Tx) (c Counts, err error) {
 func page(rows *sql.Rows, err error) (Page, error) {
 	jobs, err := collect(rows, err)
 	p := Page{Jobs: jobs}
-	if len(jobs) > finishedRows {
-		p.Jobs = jobs[:finishedRows]
-		p.Older = p.Jobs[finishedRows-1].ID
+	if len(jobs) > FinishedRows {
+		p.Jobs = jobs[:FinishedRows]
+		p.Older = p.Jobs[FinishedRows-1].ID
 	}
 	return p, err
 }

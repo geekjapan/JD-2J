@@ -62,11 +62,21 @@ func safe(job download.Job) download.Job {
 
 func (s *Server) jobs() ([]download.Job, error) {
 	jobs, err := s.db.List()
+	return s.safeJobs(jobs, err), err
+}
+
+func (s *Server) safeJobs(jobs []download.Job, err error) []download.Job {
 	s.reportStorage(err)
 	for i, j := range jobs {
 		jobs[i] = safe(j)
 	}
-	return jobs, err
+	return jobs
+}
+
+func (s *Server) queue() (download.Queue, error) {
+	q, err := s.db.Queue()
+	q.Jobs = s.safeJobs(q.Jobs, err)
+	return q, err
 }
 
 func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
@@ -104,6 +114,12 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 				return 503, nil
 			}
 			return 200, jobs
+		case "/v1/queue":
+			q, err := s.queue()
+			if err != nil {
+				return 503, nil
+			}
+			return 200, q
 		case "/v1/settings":
 			return 200, s.display(role)
 		case "/v1/admin":
@@ -117,6 +133,17 @@ func (s *Server) dispatch(r *http.Request, key digest, raw []byte) (int, any) {
 				accounts[name] = user.Role
 			}
 			return 200, map[string]any{"accounts": accounts, "log": slices.Clone(s.log)}
+		}
+		if id, ok := strings.CutPrefix(path, "/v1/queue/older/"); ok {
+			page, err := s.db.Older(id)
+			if errors.Is(err, download.ErrState) {
+				return 404, nil
+			}
+			page.Jobs = s.safeJobs(page.Jobs, err)
+			if err != nil {
+				return 503, nil
+			}
+			return 200, page
 		}
 		return 404, nil
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -84,7 +85,7 @@ func TestReleasedListUnchanged(t *testing.T) {
 	if got := string(call(t, s, p.Token, "jobs", "", 200)); got != jobs+"\n" {
 		t.Fatal("list changed", got)
 	}
-	_, frame, closeStream := stream(t, ts, p.Token)
+	_, frame, closeStream := stream(t, ts, p.Token, "events")
 	defer closeStream()
 	want := `data: {"jobs":` + jobs + `,"origins":{"example-crawler":"https://files.example","example-hoster":"https://files.example"},` +
 		`"plugins":{"example-crawler":false,"example-hoster":false},"settings":{"parts":1,"priority":0,"notify":true},"sites":{}}` + "\n"
@@ -95,7 +96,7 @@ func TestReleasedListUnchanged(t *testing.T) {
 
 func TestQueueBounded(t *testing.T) {
 	const ended = 40000
-	s, _ := storedServer(t, func(row func(string, string, string, int)) {
+	s, ts := storedServer(t, func(row func(string, string, string, int)) {
 		for i := range ended {
 			row(fmt.Sprintf("OLD%05d", i), fmt.Sprintf("archive-%06d.part01.rar", i), "complete", i)
 		}
@@ -114,5 +115,28 @@ func TestQueueBounded(t *testing.T) {
 	if len(got.Jobs) != 51 || got.Jobs[0].ID != "LIVE" || got.Jobs[1].ID != "OLD39999" || got.Older != got.Jobs[50].ID ||
 		got.Counts["active"] != 1 || got.Counts["complete"] != ended {
 		t.Fatal("unexpected window", len(got.Jobs), got.Counts, got.Older)
+	}
+	var page download.Page
+	if err := json.Unmarshal(call(t, s, p.Token, "queue/older/"+got.Older, "", 200), &page); err != nil ||
+		len(page.Jobs) != 50 || page.Jobs[0].ID != "OLD39949" || page.Older != "OLD39900" {
+		t.Fatal("unexpected older page", len(page.Jobs), page.Older, err)
+	}
+	for _, id := range []string{"LIVE", "MISSING", "", "OLD39949/x"} {
+		call(t, s, p.Token, "queue/older/"+id, "", 404)
+	}
+	_, frame, closeStream := stream(t, ts, p.Token, "queue/events")
+	defer closeStream()
+	first := frame()
+	var event struct {
+		Jobs   []download.Job
+		Counts map[string]int
+		Older  string
+		Sites  map[string]string
+	}
+	if err := json.Unmarshal([]byte(first[6:]), &event); err != nil || len(first) > 64<<10 {
+		t.Fatal("event grows with the history", len(first), err)
+	}
+	if !reflect.DeepEqual(event.Jobs, got.Jobs) || !reflect.DeepEqual(event.Counts, got.Counts) || event.Older != got.Older || event.Sites == nil {
+		t.Fatal("event differs from the window")
 	}
 }

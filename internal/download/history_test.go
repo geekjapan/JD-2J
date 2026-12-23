@@ -94,7 +94,7 @@ func TestHistoryPages(t *testing.T) {
 		// A job that ends while someone reads old pages must neither repeat nor hide a row.
 		store(t, e, fmt.Sprintf("NEW%d", i), "complete", 5000+i, 5000+i)
 		p, err := e.Older(cursor)
-		if err != nil || len(p.Jobs) == 0 || len(p.Jobs) > finishedRows {
+		if err != nil || len(p.Jobs) == 0 || len(p.Jobs) > FinishedRows {
 			t.Fatal("page", len(p.Jobs), err)
 		}
 		seen, cursor = append(seen, ids(p.Jobs)...), p.Older
@@ -124,18 +124,18 @@ func TestHistoryPages(t *testing.T) {
 
 func TestWindowKeepsUrgentJobs(t *testing.T) {
 	e := openFilled(t)
-	for i := range activeRows + 20 {
+	for i := range ActiveRows + 20 {
 		store(t, e, fmt.Sprintf("WAIT%03d", i), "queued", i, nil)
 	}
 	for i, state := range []string{"running", "failed", "paused"} {
 		store(t, e, strings.ToUpper(state), state, 9000+i, nil)
 	}
 	q, err := e.Queue()
-	if err != nil || len(q.Jobs) != activeRows || q.Counts.Active != activeRows+23 || q.Older != "" {
+	if err != nil || len(q.Jobs) != ActiveRows || q.Counts.Active != ActiveRows+23 || q.Older != "" {
 		t.Fatal("window", len(q.Jobs), q.Counts, err)
 	}
-	if got := ids(q.Jobs); got[0] != "WAIT000" || !slices.Equal(got[activeRows-3:], []string{"RUNNING", "FAILED", "PAUSED"}) {
-		t.Fatal("urgent jobs left out or order changed", got[0], got[activeRows-4:])
+	if got := ids(q.Jobs); got[0] != "WAIT000" || !slices.Equal(got[ActiveRows-3:], []string{"RUNNING", "FAILED", "PAUSED"}) {
+		t.Fatal("urgent jobs left out or order changed", got[0], got[ActiveRows-4:])
 	}
 }
 
@@ -228,8 +228,8 @@ func TestHistoryPlans(t *testing.T) {
 		query string
 		args  []any
 	}{
-		"pending": {pendingQuery, []any{"", ""}}, "recover": {recoverQuery, nil}, "active": {activeQuery, []any{activeRows}},
-		"recent": {recentQuery, []any{finishedRows}}, "older": {olderQuery, []any{1, "x", finishedRows}},
+		"pending": {pendingQuery, []any{"", ""}}, "recover": {recoverQuery, nil}, "active": {activeQuery, []any{ActiveRows}},
+		"recent": {recentQuery, []any{FinishedRows}}, "older": {olderQuery, []any{1, "x", FinishedRows}},
 	} {
 		rows, err := e.db.Query("EXPLAIN QUERY PLAN "+q.query, q.args...)
 		if err != nil {

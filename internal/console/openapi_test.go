@@ -81,8 +81,8 @@ func TestOpenAPI(t *testing.T) {
 			}
 			validate(at(op, "requestBody", "content", "application/json", "schema"), []byte(body))
 		}
-		if path == "events" {
-			_, frame, closeStream := stream(t, ts, token)
+		if strings.HasSuffix(path, "events") {
+			_, frame, closeStream := stream(t, ts, token, path)
 			defer closeStream()
 			payload := []byte(strings.TrimPrefix(frame(), "data: "))
 			validate(at(op, "responses", "200", "content", "text/event-stream", "x-data-schema"), payload)
@@ -129,6 +129,12 @@ func TestOpenAPI(t *testing.T) {
 	test("control", "operator", `{"id":"`+job.ID+`","action":"pause"}`, 200)
 	test("jobs", "reader", "", 200)
 	test("events", "reader", "", 200)
+	test("queue", "reader", "", 200)
+	test("queue/events", "reader", "", 200)
+	test("control", "operator", `{"id":"`+job.ID+`","action":"cancel"}`, 200)
+	test("queue", "reader", "", 200)
+	validate(at(data, "paths", "/v1/queue/older/{id}", "get", "responses", "200", "content", "application/json", "schema"),
+		call(t, s, token, "queue/older/"+job.ID, "", 200))
 	test("leave", "pending", "{}", 200)
 	for name, methods := range data["paths"].(map[string]any) {
 		for method := range methods.(map[string]any) {

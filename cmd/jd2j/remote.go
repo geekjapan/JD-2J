@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -55,10 +57,18 @@ func remote(ctx context.Context, origin string, input io.Reader, w io.Writer) (r
 		switch action {
 		case "quit":
 			return nil
-		case "list":
-			path = "jobs"
-		case "next", "watch":
-			if err = p.Events(ctx, w, action == "next"); err != nil || action == "watch" {
+		case "list", "next", "watch":
+			if action == "list" {
+				err = p.List(ctx, w)
+			} else {
+				err = p.Events(ctx, w, action == "next")
+			}
+			if errors.Is(err, consoleclient.ErrOutdated) {
+				// Every other command still works on this connection.
+				fmt.Fprintln(os.Stderr, "jd2j:", err)
+				continue
+			}
+			if err != nil || action == "watch" {
 				return err
 			}
 			continue
