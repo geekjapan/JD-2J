@@ -773,6 +773,121 @@ func TestConcurrentOpenAndControl(t *testing.T) {
 	state(t, e, j.ID, "queued")
 }
 
+// A commit holds its connection through several flushes. Readers of a running daemon must not queue behind it.
+func TestReadsDuringCommit(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "listed"})
+	if _, err := e.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func(context.Context) error { close(ready); return nil }, nil) }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatal(err)
+	}
+	tx, err := e.beginWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec("UPDATE jobs SET priority=7 WHERE id=?", j.ID); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan string, 1)
+	go func() {
+		jobs, listErr := e.List()
+		one, getErr := e.Get(j.ID)
+		read <- fmt.Sprint(len(jobs), listErr, one.Priority, getErr)
+	}()
+	select {
+	case got := <-read:
+		if got != "1 <nil> 0 <nil>" {
+			t.Error("uncommitted or missing row", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("readers waited for the writer")
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if one, err := e.Get(j.ID); err != nil || one.Priority != 7 {
+		t.Fatal("commit not visible", one, err)
+	}
+	stop()
+	if err = <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// Released versions open the queue at rest, so it goes back to the format they use.
+	var mode string
+	if err = e.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "truncate" {
+		t.Fatal("journal mode after the daemon", mode, err)
+	}
+	absent(t, filepath.Join(dir, privateDir, "queue.db-wal"))
+	if one, err := e.Get(j.ID); err != nil || one.Priority != 7 {
+		t.Fatal("commit lost", one, err)
+	}
+}
+
+// SQLite polls for a lock at most ten times a second, so a reader can miss every gap between two commits.
+func TestReaderSignal(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	writer := openTest(t, dir, srv, Options{})
+	add(t, writer, Spec{URL: srv.URL, Name: "waiting"})
+	// Hold the lock like an endless series of commits, until a reader asks the workers to pause.
+	blocked := func(read func() error) {
+		t.Helper()
+		tx, err := writer.beginWrite()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- read() }()
+		end := time.Now().Add(3 * time.Second)
+		for asked := false; !asked; time.Sleep(time.Millisecond) {
+			f, err := writer.lock("control.lock")
+			if asked = errors.Is(err, ErrBusy); err == nil {
+				f.Close()
+			} else if !asked {
+				t.Fatal(err)
+			}
+			if time.Now().After(end) {
+				t.Error("reader did not ask the workers to pause")
+				break
+			}
+		}
+		if err = tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err = writer.yieldControl(t.Context()); err != nil {
+			t.Fatal("signal retained", err)
+		}
+	}
+	var other *Engine
+	blocked(func() (err error) {
+		other, err = Open(dir, Options{})
+		return err
+	})
+	defer other.Close()
+	blocked(func() error {
+		jobs, err := other.List()
+		if err == nil && len(jobs) != 1 {
+			err = ErrState
+		}
+		return err
+	})
+}
+
 func TestControlSignal(t *testing.T) {
 	if dir := os.Getenv("JD2J_TEST_CONTROL_DIR"); dir != "" {
 		e, err := Open(dir, Options{})
