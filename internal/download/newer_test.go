@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -48,14 +49,21 @@ func TestNewerSchemaIsNamedAndUntouched(t *testing.T) {
 	}
 }
 
-// A daemon that is killed leaves its log and the index of the log. A copy or a restore may lack the index.
+// A daemon that is killed leaves its log and the index of the log. A copy or a restore may lack the index, and the
+// storage it is copied to may not be able to hold one.
 func TestNewerSchemaInWriteAheadLog(t *testing.T) {
-	t.Run("killed", func(t *testing.T) { refuseLog(t, "", "-wal", "-shm") })
-	t.Run("restored", func(t *testing.T) { refuseLog(t, "", "-wal") })
+	t.Run("killed", func(t *testing.T) { refuseLog(t, false, "", "-wal", "-shm") })
+	t.Run("restored", func(t *testing.T) { refuseLog(t, false, "", "-wal") })
+	t.Run("sealed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs a directory that refuses new files")
+		}
+		refuseLog(t, true, "", "-wal")
+	})
 }
 
-// The version is only in the log, with the old one still in the main file.
-func refuseLog(t *testing.T, files ...string) {
+// The version is only in the log, with the old one still in the main file. A sealed directory takes no index.
+func refuseLog(t *testing.T, sealed bool, files ...string) {
 	source, dir := private(t), private(t)
 	for _, folder := range []string{source, dir} {
 		e, err := Open(folder, Options{})
@@ -74,24 +82,55 @@ func refuseLog(t *testing.T, files ...string) {
 		t.Fatal(err)
 	}
 	copied := filepath.Join(dir, privateDir, "queue.db")
-	before := map[string][]byte{}
 	for _, suffix := range files {
-		if before[suffix], err = os.ReadFile(path + suffix); err != nil {
+		data, err := os.ReadFile(path + suffix)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err = os.WriteFile(copied+suffix, before[suffix], 0600); err != nil {
+		if err = os.WriteFile(copied+suffix, data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if sealed {
+		folder := filepath.Dir(copied)
+		if err = os.Chmod(folder, 0500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(folder, 0700)
+	}
+	before := queueFiles(t, copied)
 	if e, err := Open(dir, Options{}); err == nil {
 		e.Close()
 		t.Fatal("opened a newer queue")
 	} else if !strings.Contains(err.Error(), "newer") || !strings.Contains(err.Error(), "99") {
 		t.Errorf("version mismatch reported as %q", err)
 	}
-	for suffix, want := range before {
-		if got, err := os.ReadFile(copied + suffix); err != nil || !bytes.Equal(got, want) {
-			t.Errorf("queue.db%s was changed (%v)", suffix, err)
+	after := queueFiles(t, copied)
+	for name := range after {
+		if _, ok := before[name]; !ok {
+			t.Errorf("%s was created", name)
 		}
 	}
+	for name, want := range before {
+		if got, ok := after[name]; !ok || got != want {
+			t.Errorf("%s was changed", name)
+		}
+	}
+}
+
+func queueFiles(t *testing.T, path string) map[string]string {
+	t.Helper()
+	names, err := filepath.Glob(path + "*")
+	if err != nil || len(names) == 0 {
+		t.Fatal("no queue", err)
+	}
+	files := map[string]string{}
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[filepath.Base(name)] = string(data)
+	}
+	return files
 }
