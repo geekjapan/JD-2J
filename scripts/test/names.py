@@ -159,6 +159,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         build(root)
+        faulthandler.dump_traceback_later(120, exit=True)  # A stuck accessibility call has no timeout of its own.
         folder = root / 'downloads'
         folder.mkdir(mode=0o700)
         server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
@@ -185,7 +186,6 @@ def main():
 if __name__ == '__main__':
     if INNER not in os.environ:
         sys.exit(isolate())
-    faulthandler.dump_traceback_later(150, exit=True)  # A stuck accessibility call has no timeout of its own.
     import gi
 
     gi.require_version('Atspi', '2.0')
