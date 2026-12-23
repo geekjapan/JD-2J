@@ -90,6 +90,33 @@ func TestNativePlanBoundary(t *testing.T) {
 	}
 }
 
+func TestNativeLeaveNotice(t *testing.T) {
+	for _, reply := range []int{200, 500} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/pair" {
+				io.WriteString(w, `{"code":"ABCDEFGHIJ","token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"}`)
+				return
+			}
+			w.WriteHeader(reply)
+			io.WriteString(w, "{}")
+		}))
+		for _, role := range []string{"", "reader"} {
+			var c controller
+			if err := c.act(t.Context(), command{id: connect, url: srv.URL}); err != nil {
+				t.Fatal(err)
+			}
+			if role != "" {
+				c.role, c.code = role, ""
+			}
+			c.act(t.Context(), command{id: connect, leaving: true})
+			if strings.Contains(c.message, "切断") != (role != "") || strings.Contains(c.message, "revoke ABCDEFGHIJ") != (reply != 200) {
+				t.Errorf("role %q, reply %d: %s", role, reply, c.message)
+			}
+		}
+		srv.Close()
+	}
+}
+
 func TestNativeStaleDisconnect(t *testing.T) {
 	c := new(controller)
 	if c.act(t.Context(), command{id: connect, leaving: true}) != nil || c.client != nil || c.code != "" {

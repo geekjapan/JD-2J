@@ -69,6 +69,11 @@ static int nw_add(int id,int kind,const char *s,int x,int y,int w,int h) {
     gtk_fixed_put(GTK_FIXED(layout),container,x,y);
     return 1;
 }
+static void nw_rename(int id,const char *s) {
+    AtkObject *a=gtk_widget_get_accessible(widgets[id]);
+    atk_object_set_description(a,gtk_entry_get_placeholder_text(GTK_ENTRY(widgets[id])));
+    atk_object_set_name(a,s);
+}
 static int nw_show(void) {
     gtk_widget_show_all(panel);
     return gtk_widget_get_visible(panel);
@@ -81,8 +86,10 @@ static int nw_poll(void) {
 static void nw_set(int id,const char *s) {
     GtkWidget *v=widgets[id];
     if(kinds[id]==Memo) gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v)),s,-1);
-    else if(kinds[id]==Button) gtk_button_set_label(GTK_BUTTON(v),s);
-    else if(kinds[id]==Entry || kinds[id]==Secret) gtk_entry_set_text(GTK_ENTRY(v),s);
+    else if(kinds[id]==Button) {
+        gtk_button_set_label(GTK_BUTTON(v),s);
+        atk_object_set_name(gtk_widget_get_accessible(v),s);
+    } else if(kinds[id]==Entry || kinds[id]==Secret) gtk_entry_set_text(GTK_ENTRY(v),s);
     else gtk_label_set_text(GTK_LABEL(v),s);
 }
 static char *nw_get(int id) {
@@ -114,6 +121,7 @@ static void nw_append(int id,const char *s) {
         gtk_widget_set_margin_start(row,8);
         gtk_widget_set_size_request(row,1,30);
         gtk_list_box_insert(GTK_LIST_BOX(widgets[id]),row,-1);
+        atk_object_set_name(gtk_widget_get_accessible(gtk_widget_get_parent(row)),s);
         gtk_widget_show_all(gtk_widget_get_parent(row));
     } else gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(widgets[id]),s);
 }
@@ -131,6 +139,7 @@ static int nw_selection(int id) {
 static void nw_update(int id,int at,const char *s) {
     GtkListBoxRow *row=gtk_list_box_get_row_at_index(GTK_LIST_BOX(widgets[id]),at);
     gtk_label_set_text(GTK_LABEL(gtk_bin_get_child(GTK_BIN(row))),s);
+    atk_object_set_name(gtk_widget_get_accessible(GTK_WIDGET(row)),s);
 }
 #ifdef JD2J_PROBE
 static int nw_scroll(int id,int end) {

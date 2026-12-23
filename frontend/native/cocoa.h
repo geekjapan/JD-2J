@@ -105,6 +105,13 @@ static int nw_add(int key, int kind, const char *s, int x, int y, int w, int h) 
         return v!=nil;
     }
 }
+static void nw_rename(int key,const char *s) {
+    @autoreleasepool {
+        NSTextField *e = (NSTextField *)widgets[key];
+        [e setAccessibilityHelp:e.placeholderString];
+        [e setAccessibilityLabel:[NSString stringWithUTF8String:s]];
+    }
+}
 static int nw_show(void) {
     @autoreleasepool {
         [panel center];
@@ -130,8 +137,10 @@ static int nw_poll(void) {
 static void nw_set(int key, const char *s) {
     @autoreleasepool {
         NSString *text = [NSString stringWithUTF8String:s];
-        if (kinds[key]==Button) [(NSButton *)widgets[key] setTitle:text];
-        else if (kinds[key]==Memo) [(NSTextView *)widgets[key] setString:text];
+        if (kinds[key]==Button) {
+            [(NSButton *)widgets[key] setTitle:text];
+            [widgets[key] setAccessibilityLabel:text];
+        } else if (kinds[key]==Memo) [(NSTextView *)widgets[key] setString:text];
         else [(NSTextField *)widgets[key] setStringValue:text];
     }
 }

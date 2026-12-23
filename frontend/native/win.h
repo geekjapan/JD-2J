@@ -87,6 +87,8 @@ static int nw_add(int id,int kind,const char *s,int x,int y,int w,int h) {
     if(kind==Choice) SendMessageW(v,CB_SETDROPPEDWIDTH,pixels(330),0);
     return 1;
 }
+// Windows derives the name of an edit control from the label created before it. This window shows no placeholder.
+static void nw_rename(int id,const char *s) {}
 static int nw_show(void) {
     ShowWindow(panel,SW_SHOWNORMAL);
     UpdateWindow(panel);
