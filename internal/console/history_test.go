@@ -23,6 +23,11 @@ func store(t *testing.T, dir string, insert func(func(id, name, state string, cr
 		t.Fatal(err)
 	}
 	defer db.Close()
+	// Windows keeps the journal of the open queue in use, so a second connection has to truncate it as the queue does.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA journal_mode=TRUNCATE"); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
