@@ -179,8 +179,12 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if err != nil || ae != nil || !os.SameFile(actual, named) {
 		return nil, ErrName
 	}
+	e := &Engine{storage: s, db: db, opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	if err = e.prepareHistory(); err != nil {
+		return nil, err
+	}
 	ok = true
-	return &Engine{storage: s, db: db, opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}, nil
+	return e, nil
 }
 
 func (opt Options) directClient(confirmed *url.URL) *http.Client {
@@ -290,23 +294,7 @@ func scan(row interface{ Scan(...any) error }) (Job, error) {
 
 func (e *Engine) Get(id string) (Job, error) { return scan(e.db.QueryRow(jobColumns+"WHERE id=?", id)) }
 func (e *Engine) List() ([]Job, error) {
-	rows, err := e.db.Query(jobColumns + "ORDER BY created,id")
-	if err != nil {
-		return nil, ErrDisk
-	}
-	defer rows.Close()
-	jobs := []Job{}
-	for rows.Next() {
-		j, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, j)
-	}
-	if rows.Err() != nil {
-		return nil, ErrDisk
-	}
-	return jobs, nil
+	return collect(e.db.Query(jobColumns + "ORDER BY created,id"))
 }
 
 func (e *Engine) change(query string, args ...any) error {
@@ -469,35 +457,22 @@ func (e *Engine) point(k string) error {
 	return nil
 }
 
+const recoverQuery = `UPDATE jobs INDEXED BY active_name SET state=CASE state WHEN 'pausing' THEN 'paused' WHEN 'cancelling' THEN 'cancelled' ELSE 'queued' END
+ WHERE ` + unfinished + ` AND state IN ('running','pausing','cancelling')`
+
 func (e *Engine) recover() error {
-	_, err := e.db.Exec(`UPDATE jobs SET state=CASE state WHEN 'pausing' THEN 'paused' WHEN 'cancelling' THEN 'cancelled' ELSE 'queued' END
- WHERE state IN ('running','pausing','cancelling')`)
-	if err != nil {
+	if _, err := e.db.Exec(recoverQuery); err != nil {
 		return ErrDisk
 	}
-	rows, err := e.db.Query("SELECT id FROM jobs WHERE state IN ('complete','cancelled')")
-	if err != nil {
-		return ErrDisk
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) != nil || !filename.Valid(id) {
-			return ErrState
-		}
-		if err := e.discard(id); err != nil {
-			return err
-		}
-	}
-	if rows.Err() != nil {
-		return ErrDisk
-	}
-	return nil
+	return e.sweep()
 }
 
+// The partial index keeps this check, made five times a second, independent of the finished jobs.
+const pendingQuery = `SELECT id FROM jobs INDEXED BY active_name WHERE ` + unfinished + ` AND state IN ('queued','publishing') AND (?='' OR id=?)
+ ORDER BY state='publishing' DESC,priority DESC,created,id`
+
 func (e *Engine) pending(ctx context.Context, id string) ([]string, error) {
-	rows, err := e.db.QueryContext(ctx, `SELECT id FROM jobs WHERE state IN ('queued','publishing') AND (?='' OR id=?)
- ORDER BY state='publishing' DESC,priority DESC,created,id`, id, id)
+	rows, err := e.db.QueryContext(ctx, pendingQuery, id, id)
 	if err != nil {
 		return nil, queryError(ctx, err)
 	}
