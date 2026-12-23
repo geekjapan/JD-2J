@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 )
 
@@ -25,5 +26,41 @@ func TestPrivatePermissions(t *testing.T) {
 		if _, err = Open(dir, Options{}); !errors.Is(err, ErrName) {
 			t.Fatalf("unsafe permissions allowed for %s: %v", name, err)
 		}
+	}
+}
+
+// SQLite removes its log when a daemon stops. A process that opens the queue at that moment can look a file up by
+// name and then read its status with no link left.
+func TestJournalRemovedDuringCheck(t *testing.T) {
+	s, err := openStorage(private(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.root.Close()
+	path := filepath.Join(s.dir, privateDir, "queue.db-wal")
+	var stop atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		for !stop.Load() {
+			if err := errors.Join(os.WriteFile(path, nil, 0600), os.Remove(path)); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	refused := 0
+	const checks = 50_000
+	for range checks {
+		if err = s.checkPrivate("queue.db-wal"); err != nil {
+			refused++
+		}
+	}
+	stop.Store(true)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if refused != 0 {
+		t.Errorf("refused %d of %d checks, last %v", refused, checks, err)
 	}
 }
