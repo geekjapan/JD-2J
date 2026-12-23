@@ -19,7 +19,7 @@ import (
 const blockSize = int64(1 << 20)
 
 // Time the transfers lose to disk and timers is made up by later reads, up to this long.
-const rateCredit = 20 * time.Millisecond
+const rateCredit = 30 * time.Millisecond
 
 // Beyond one block per connection, this many let the connections keep reading while the disk is busy.
 const spareBuffers = 2
