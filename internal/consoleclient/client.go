@@ -209,7 +209,7 @@ func (p *Client) Queue(ctx context.Context) (download.Queue, error) {
 // Older continues the finished jobs of a window from its Older field.
 func (p *Client) Older(ctx context.Context, id string) (download.Page, error) {
 	var page download.Page
-	if !SafeText(id) {
+	if strings.ContainsFunc(id, func(c rune) bool { return (c < '0' || c > '9') && (c < 'A' || c > 'Z') }) {
 		return page, ErrRemote
 	}
 	raw, err := p.Call(ctx, "queue/older/"+id, "")

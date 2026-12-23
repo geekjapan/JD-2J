@@ -58,7 +58,7 @@ func newProbe() func(*screen) int {
 				scroll(1)
 			}
 			id := map[string]int{"connect": connect, "refresh": refresh, "propose": propose, "confirm": confirm,
-				"discard": discard, "pause": pause, "resume": resume, "cancel": cancelJob, "save": save}[a.Action]
+				"discard": discard, "pause": pause, "resume": resume, "cancel": cancelJob, "save": save, "older": older, "newest": newest}[a.Action]
 			switch id {
 			case propose:
 				set(address, a.URL)
