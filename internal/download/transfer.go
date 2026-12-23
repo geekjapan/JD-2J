@@ -1,6 +1,7 @@
 package download
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -111,7 +112,7 @@ type transfer struct {
 	client        *http.Client
 	retries       int
 	resume        bool
-	first         *block
+	fresh         bool
 }
 
 func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum string, failure error) {
@@ -119,7 +120,8 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 		return 0, "", err
 	}
 	t := transfer{Engine: e, job: j, client: e.client, retries: e.opt.Retries, resume: true}
-	if e.db.QueryRow("SELECT url,expected,size,etag,source,total FROM jobs WHERE id=?", j.ID).Scan(&t.raw, &t.expected, &t.size, &t.rep.ETag, &t.rep.Source, &t.rep.Total) != nil {
+	if e.db.QueryRow(`SELECT url,expected,size,etag,source,total,
+ etag='' AND source='' AND total=-1 AND NOT EXISTS(SELECT 1 FROM blocks WHERE id=jobs.id) FROM jobs WHERE id=?`, j.ID).Scan(&t.raw, &t.expected, &t.size, &t.rep.ETag, &t.rep.Source, &t.rep.Total, &t.fresh) != nil {
 		return 0, "", ErrDisk
 	}
 	if j.Parts < 1 || j.Parts > 16 {
@@ -244,6 +246,30 @@ func (t *transfer) reset(rep representation) error {
 	if t.size != nil && rep.Total >= 0 && *t.size != rep.Total {
 		return ErrIntegrity
 	}
+	if !t.fresh {
+		if err := t.invalidate(); err != nil {
+			return err
+		}
+	}
+	t.fresh = false
+	if err := t.point("after-invalidate"); err != nil {
+		return err
+	}
+	if t.file.Truncate(0) != nil || t.file.Sync() != nil {
+		return ErrDisk
+	}
+	if err := t.point("after-reset"); err != nil {
+		return err
+	}
+	if err := t.change("UPDATE jobs SET etag=?,source=?,total=? WHERE id=? AND state='running'", rep.ETag, rep.Source, rep.Total, t.job.ID); err != nil {
+		return err
+	}
+	t.rep = rep
+	return nil
+}
+
+// invalidate forgets the recorded blocks before the stage loses them.
+func (t *transfer) invalidate() error {
 	tx, err := t.turn(context.Background())
 	if err != nil {
 		return err
@@ -258,19 +284,6 @@ func (t *transfer) reset(rep representation) error {
 	if tx.Commit() != nil {
 		return ErrDisk
 	}
-	if err = t.point("after-invalidate"); err != nil {
-		return err
-	}
-	if t.file.Truncate(0) != nil || t.file.Sync() != nil {
-		return ErrDisk
-	}
-	if err = t.point("after-reset"); err != nil {
-		return err
-	}
-	if err = t.change("UPDATE jobs SET etag=?,source=?,total=? WHERE id=? AND state='running'", rep.ETag, rep.Source, rep.Total, t.job.ID); err != nil {
-		return err
-	}
-	t.rep = rep
 	return nil
 }
 
@@ -304,16 +317,19 @@ func (t *transfer) start(ctx context.Context, probe bool) error {
 					ready := make(chan error, 1)
 					go func() { ready <- t.reset(rep) }()
 					b, err := t.block(ctx, r, 0, end)
-					if e := <-ready; e != nil {
-						if err == nil {
-							t.buffers.give(b.data)
-						}
+					e := <-ready
+					if err != nil {
+						return cmp.Or(e, err)
+					}
+					defer t.buffers.give(b.data)
+					if e != nil {
 						return e
 					}
-					if err == nil {
-						t.first = &b
+					w, err := t.save(ctx, []block{b})
+					if err != nil {
+						return err
 					}
-					return err
+					return t.record(w, urgent)
 				default:
 					return fmt.Errorf("HTTP %d", r.StatusCode)
 				}
@@ -335,8 +351,11 @@ func (t *transfer) whole(ctx context.Context, cancel context.CancelFunc, r *http
 	if err := t.reset(representation{Total: r.ContentLength}); err != nil {
 		return err
 	}
+	var mu sync.Mutex
 	var unsaved error
 	saver := t.saver(ctx, func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
 		if unsaved == nil {
 			unsaved = err
 		}
@@ -442,8 +461,8 @@ func (b *buffers) give(buf []byte) {
 	}
 }
 
-// saver writes behind the connections of one transfer. Blocks that finish during a write share the next one,
-// so a slow disk gets fewer flushes instead of a slower transfer.
+// saver writes behind the connections of one transfer. Blocks that finish during a write share the next flush, and
+// blocks that finish during a commit share the next commit, so a slow disk gets fewer flushes instead of a slower transfer.
 type saver struct {
 	full chan block
 	last chan struct{}
@@ -452,18 +471,30 @@ type saver struct {
 
 func (t *transfer) saver(ctx context.Context, fail func(error)) *saver {
 	s := &saver{make(chan block, cap(t.buffers.used)), make(chan struct{}), make(chan struct{})}
+	synced := make(chan *write, cap(t.buffers.used))
 	go func() {
-		defer close(s.done)
+		defer close(synced)
 		for b := range s.full {
 			batch := []block{b}
 			for range len(s.full) {
 				batch = append(batch, <-s.full)
 			}
-			if err := t.save(ctx, batch, s.last); err != nil {
-				fail(err)
-			}
+			w, err := t.save(ctx, batch)
 			for _, b := range batch {
 				t.buffers.give(b.data)
+			}
+			if err != nil {
+				fail(err)
+			} else {
+				synced <- w
+			}
+		}
+	}()
+	go func() {
+		defer close(s.done)
+		for w := range synced {
+			if err := t.record(w, s.last); err != nil {
+				fail(err)
 			}
 		}
 	}()
@@ -476,32 +507,37 @@ func (s *saver) finish() {
 	<-s.done
 }
 
-func (t *transfer) save(ctx context.Context, batch []block, last <-chan struct{}) error {
+// save makes the blocks durable and adds them to the next commit.
+func (t *transfer) save(ctx context.Context, batch []block) (*write, error) {
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	var rows []any
 	for _, b := range batch {
 		n, err := t.file.WriteAt(b.data, b.start)
 		if err != nil || n != len(b.data) {
-			return ErrDisk
+			return nil, ErrDisk
 		}
 		rows = append(rows, t.job.ID, b.start, b.start+int64(n), fmt.Sprintf("%x", sha256.Sum256(b.data)))
 	}
 	if err := t.point("after-write"); err != nil {
-		return err
+		return nil, err
 	}
 	if t.file.Sync() != nil {
-		return ErrDisk
+		return nil, ErrDisk
 	}
 	if err := t.point("after-sync"); err != nil {
-		return err
+		return nil, err
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	query := "INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)" + strings.Repeat(",(?,?,?,?)", len(batch)-1)
-	if err := t.write(context.WithoutCancel(ctx), last, query, rows...); err != nil {
+	return t.enlist(context.WithoutCancel(ctx), query, rows...), nil
+}
+
+func (t *transfer) record(w *write, now <-chan struct{}) error {
+	if err := t.settle(w, now); err != nil {
 		return err
 	}
 	return t.point("after-checkpoint")
@@ -566,35 +602,31 @@ func (t *transfer) checkBlocks(ctx context.Context, complete bool, have map[int6
 
 func (t *transfer) ranges(ctx context.Context) error {
 	have := map[int64]bool{}
-	first := t.first
-	t.first = nil
-	if first != nil {
-		have[first.start] = true
-	} else if err := t.checkBlocks(ctx, false, have); err != nil {
+	if err := t.checkBlocks(ctx, false, have); err != nil {
 		return err
-	} else if info, err := t.file.Stat(); err != nil {
+	}
+	info, err := t.file.Stat()
+	if err != nil {
 		return ErrDisk
-	} else if info.Size() > t.rep.Total {
+	}
+	if info.Size() > t.rep.Total {
 		return ErrIntegrity
 	}
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	starts := make(chan int64)
 	var group sync.WaitGroup
-	var failure error
+	var first error
 	var mu sync.Mutex
 	fail := func(err error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if failure == nil || errors.Is(err, ErrDisk) {
-			failure = err
+		if first == nil || errors.Is(err, ErrDisk) {
+			first = err
 		}
 		cancel()
 	}
 	saver := t.saver(work, fail)
-	if first != nil {
-		saver.full <- *first
-	}
 	for range min(t.job.Parts, t.opt.Connections) {
 		group.Go(func() {
 			for start := range starts {
@@ -632,8 +664,8 @@ send:
 	close(starts)
 	group.Wait()
 	saver.finish()
-	if ctx.Err() != nil && !errors.Is(failure, ErrDisk) {
+	if ctx.Err() != nil && !errors.Is(first, ErrDisk) {
 		return ctx.Err()
 	}
-	return failure
+	return first
 }

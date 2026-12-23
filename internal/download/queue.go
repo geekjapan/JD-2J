@@ -687,11 +687,20 @@ var urgent = func() chan struct{} { c := make(chan struct{}); close(c); return c
 // Closing now ends the wait, for a change that holds up its job. The short rest of it lets jobs that work in step
 // share their commits. ErrState means that the change matched no row.
 func (e *Engine) write(ctx context.Context, now <-chan struct{}, query string, args ...any) error {
-	q, w := &e.writes, &write{ctx, query, args, make(chan error, 1)}
-	q.mu.Lock()
-	q.queue = append(q.queue, w)
-	q.mu.Unlock()
-	stop := ctx.Done()
+	return e.settle(e.enlist(ctx, query, args...), now)
+}
+
+// enlist adds a change to the next commit. A change enlisted later is never durable before it.
+func (e *Engine) enlist(ctx context.Context, query string, args ...any) *write {
+	w := &write{ctx, query, args, make(chan error, 1)}
+	e.writes.mu.Lock()
+	defer e.writes.mu.Unlock()
+	e.writes.queue = append(e.writes.queue, w)
+	return w
+}
+
+func (e *Engine) settle(w *write, now <-chan struct{}) error {
+	q, stop := &e.writes, w.ctx.Done()
 	for mine := false; !mine; {
 		select {
 		case err := <-w.done:
@@ -707,7 +716,7 @@ func (e *Engine) write(ctx context.Context, now <-chan struct{}, query string, a
 		case <-stop:
 			stop = nil
 			if q.withdraw(w) {
-				return context.Cause(ctx)
+				return context.Cause(w.ctx)
 			}
 		}
 	}
@@ -1053,6 +1062,7 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		err      error
 	}
 	// A verified download only waits for its publication, so the next job starts to read meanwhile.
+	// Its running state follows the publishing state of the first one, often in the same commit.
 	active, reading := make(map[string]bool), 0
 	limit := 2 * e.opt.Jobs
 	results := make(chan result, 2*limit)
@@ -1219,7 +1229,9 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 		err = ctx.Err()
 	}
 	if err == nil {
-		err = e.change("UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, size, id)
+		w := e.enlist(context.Background(), "UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, size, id)
+		received()
+		err = e.settle(w, urgent)
 	}
 	// A control request may affect the job state, but must not suppress a storage failure.
 	stopOnDisk(err)
@@ -1231,7 +1243,6 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 		err = monitor
 	}
 	if err == nil {
-		received()
 		job.Total = size
 		job.SHA256 = sum
 		return e.finish(parent, job)
