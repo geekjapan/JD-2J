@@ -140,6 +140,9 @@ func publicError(err error) error {
 	if errors.Is(err, download.ErrState) {
 		return api.Conflict
 	}
+	if errors.Is(err, download.ErrVersion) {
+		return err
+	}
 	switch err {
 	case broker.Mismatch("cookie"), broker.Mismatch("requests"):
 		return err

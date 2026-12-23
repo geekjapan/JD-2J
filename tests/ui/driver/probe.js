@@ -22,7 +22,7 @@ async function until(label, condition) {
     };
     const observer = new MutationObserver(() => {
       if (condition()) finish(true);
-      else if (!["busy","leave"].includes(label) && id("error").textContent) finish(false);
+      else if (!["busy","leave","taken"].includes(label) && id("error").textContent) finish(false);
     });
     const timer = setTimeout(()=>finish(false),25000);
     observer.observe(document.body,{subtree:true,childList:true,attributes:true});
@@ -40,7 +40,7 @@ async function page(name) {
   click(find('[data-page="'+name+'"]'));
   await until("navigate-"+name,()=>document.activeElement===id("main") && find('[aria-current="page"]').dataset.page===name);
 }
-async function review(name, approve, plugin=false) {
+async function review(name, approve, plugin=false, outcome="decision") {
   await until("proposal",()=>id("proposal").open);
   check(document.activeElement===id("discard") && !id("composer").elements.url.value);
   const text=id("plan-details").textContent;
@@ -48,10 +48,10 @@ async function review(name, approve, plugin=false) {
   check(plugin ? text.includes("example-hoster") && text.includes("library") : text.includes(config.digest));
   check(id("proposal").scrollWidth<=id("proposal").clientWidth+1);
   click(id(approve ? "confirm" : "discard"));
-  await until("decision",()=>!id("proposal").open && !id("add").hasAttribute("aria-busy"));
+  await until(outcome,()=>!id("proposal").open && !id("add").hasAttribute("aria-busy"));
 }
 
-async function add(path,name,approve=true) {
+async function add(path,name,approve=true,outcome="decision") {
   click(id("add"));
   const form = id("composer");
   check(document.activeElement===form.elements.url && form.elements.url.type==="password");
@@ -59,7 +59,7 @@ async function add(path,name,approve=true) {
   form.elements.name.value=name;
   form.elements.sha256.value=config.digest;
   click(form.querySelector(".primary"));
-  await review(name, approve);
+  await review(name, approve, false, outcome);
 }
 async function browse() {
   if (id("pages").hidden) return;
@@ -229,6 +229,7 @@ async function run() {
   click(id("composer").querySelector(".primary"));
   await review("alias.bin",true,true);
   await until("alias",()=>id("composer").hidden && id("finished").textContent==="2");
+  await signal("aliased");
   if (config.origin.startsWith("https://")) {
     for (const answer of ["discard","confirm"]) {
       click(id("add"));
@@ -246,6 +247,23 @@ async function run() {
       await until("crawler-answer",()=>!id("proposal").open && !id("add").hasAttribute("aria-busy"));
     }
     await until("crawler-complete",()=>id("finished").textContent==="3");
+    for (const [path,name,words] of [["/small","mismatch.bin",["SHA-256","変更","登録し直"]],["/unavailable","retry.bin",["再試行 2 回","再開"]]]) {
+      await add(path,name);
+      const failed=()=>[...document.querySelectorAll('#jobs li[data-state="failed"]')].find(li=>li.textContent.includes(name));
+      await until("failed-row",failed);
+      stage="explain-"+name.split(".")[0];
+      check(words.every(word=>failed().textContent.includes(word)));
+      // Cancelling discards the partial file, which a failed job keeps.
+      const ask=window.confirm;
+      window.confirm=()=>true;
+      click(failed().querySelector(".cancel"));
+      window.confirm=ask;
+      await until("cancel-failed",()=>!failed());
+    }
+    await add("/pause","check.bin",true,"taken");
+    stage="explain-name";
+    check(id("error").textContent.includes("別の保存名"));
+    id("error").textContent="";
   }
   await page("settings");
   const confirm=window.confirm;
@@ -265,7 +283,8 @@ async function run() {
   }
   await page("queue");
   await add("/busy","background.bin");
-  await until("background",()=>id("composer").hidden && row()?.dataset.state==="running" && row().querySelector("progress").value>0);
+  const latest=()=>find("#jobs li:last-child");
+  await until("background",()=>id("composer").hidden && latest()?.dataset.state==="running" && latest().querySelector("progress").value>0);
   await signal("transferring");
   await page("history");
   await until("logs",()=>id("log").textContent.includes("転送操作"));

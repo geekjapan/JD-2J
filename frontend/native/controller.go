@@ -333,6 +333,8 @@ func (c *controller) run(ctx context.Context, requests <-chan command, results c
 				switch {
 				case errors.Is(err, consoleclient.HTTPError(400)):
 					c.message = "入力を見直してください。URL、保存名、サイズ、SHA-256、設定の範囲を確認します。"
+				case errors.Is(err, consoleclient.ErrCollision):
+					c.message = "同じ保存名のファイルか転送があります。別の保存名を指定して、取得条件をもう一度確認してください。"
 				case errors.Is(err, consoleclient.HTTPError(409)):
 					c.message = "状態または保存名が競合しました。更新してやり直してください。"
 				case errors.Is(err, consoleclient.HTTPError(403)) && a.id != idle:

@@ -8,7 +8,15 @@
     publishing:"保存中", complete:"完了", failed:"失敗", cancelling:"中止処理中", cancelled:"中止済み"
   };
   const errors = {400:"入力内容を確認してください。",401:"接続が失効しました。再接続してください。",403:"この操作は許可されていません。",
-    404:"対象がありません。",409:"同名のファイル、または最新の転送状態を確認してください。",429:"リクエストが多すぎます。少し待ってください。"};
+    404:"対象がありません。",409:"同名のファイル、または最新の転送状態を確認してください。",429:"リクエストが多すぎます。少し待ってください。",
+    collision:"同じ保存名のファイルか転送があります。別の保存名を指定してください。"};
+  const causes = {
+    __proto__:null,
+    transfer:() => "配信元・空き容量・ハッシュを確認してください。",
+    collision:() => "保存先に同じ名前のファイルがあります。中止し、別の保存名で登録し直してください。",
+    integrity:() => "サイズか SHA-256 が指定値と違うか、転送中のファイルが保存先で変更されました。指定値、配信元、保存先を確認し、中止して登録し直してください。",
+    unavailable:job => "配信元が応答しないか、エラーを返しました。再試行 " + job.retries + " 回で打ち切りました。時間をおいて再開してください。"
+  };
   // The daemon sends a bounded window. "past" holds one page of older finished jobs while someone reads them.
   let token = "", approval = "", role = "", page = "queue", snapshot, past, timer;
   const activeRows = 500, finishedRows = 50;
@@ -41,7 +49,11 @@
       redirect:"error",credentials:"omit",cache:"no-store",mode:"same-origin",keepalive:path==="leave"
     });
     if (active !== token) throw "ended";
-    if (!res.ok) throw res.status;
+    if (!res.ok) {
+      const reason = res.status===409 && (await res.json().catch(() => null))?.reason;
+      if (active !== token) throw "ended";
+      throw reason==="collision" ? reason : res.status;
+    }
     const data = streaming ? res : await res.json();
     if (active !== token) throw "ended";
     return data;
@@ -433,6 +445,7 @@
         (pct === null ? "" : " · " + pct + "%");
       const expired = job.error==="expired";
       if (expired) li.querySelector("small").textContent += " · 計画の期限切れ。中止してリンクを再登録してください。";
+      else if (job.state==="failed") li.querySelector("small").textContent += " · " + (causes[job.error] || causes.transfer)(job);
       const running = ["queued","running"].includes(job.state);
       const paused = ["paused","failed"].includes(job.state);
       const change = li.querySelector(".change");

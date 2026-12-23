@@ -29,6 +29,9 @@ const (
 	jobLimit   = 1 << 20
 )
 
+// ErrCollision is the one conflict a user resolves by renaming. Older daemons report only the status.
+var ErrCollision = fmt.Errorf("%w, a file or an active job already uses this name, choose another name", HTTPError(http.StatusConflict))
+
 type Client struct {
 	client        *http.Client
 	origin, token string
@@ -69,6 +72,12 @@ func (p *Client) Call(ctx context.Context, path, body string) ([]byte, error) {
 	defer res.Body.Close()
 	if path == "leave" && res.StatusCode == http.StatusUnauthorized {
 		return nil, nil
+	}
+	if res.StatusCode == http.StatusConflict {
+		var reply struct{ Reason string }
+		if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&reply) == nil && reply.Reason == "collision" {
+			return nil, ErrCollision
+		}
 	}
 	if res.StatusCode/100 != 2 {
 		return nil, HTTPError(res.StatusCode)

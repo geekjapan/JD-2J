@@ -1,13 +1,17 @@
 package download
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -91,6 +95,99 @@ CREATE TABLE IF NOT EXISTS withheld(
 );
 PRAGMA user_version=3;`
 
+const schemaVersion = 3
+
+// refuseNewer looks at the version without locks or side files. Opening a WAL database to write folds the log into it,
+// even if nothing is written, and storage without shared memory leaves no way to read the log through SQLite.
+func (s *storage) refuseNewer() error {
+	// A running daemon moves its log into the main file, so look at the log first.
+	if log, err := s.root.Open(filepath.Join(privateDir, "queue.db-wal")); err == nil {
+		v := loggedVersion(bufio.NewReader(log))
+		log.Close()
+		if err = supported(v); err != nil {
+			return err
+		}
+	}
+	// Leave the main file to SQLite. Closing another descriptor for it can release the locks of this process.
+	c, err := s.connect("queue.db", "?immutable=1")
+	if err != nil {
+		return nil
+	}
+	db := sql.OpenDB(c)
+	defer db.Close()
+	if _, err = userVersion(db); errors.Is(err, ErrVersion) {
+		return err
+	}
+	return nil
+}
+
+// loggedVersion returns the schema version in the last commit of a write-ahead log, or 0 if the log has none.
+// See https://www.sqlite.org/fileformat2.html#the_write_ahead_log
+func loggedVersion(log io.Reader) int {
+	var head [32]byte
+	if _, err := io.ReadFull(log, head[:]); err != nil {
+		return 0
+	}
+	var order binary.ByteOrder
+	switch binary.BigEndian.Uint32(head[:]) {
+	case 0x377f0682:
+		order = binary.LittleEndian
+	case 0x377f0683:
+		order = binary.BigEndian
+	default:
+		return 0
+	}
+	size := binary.BigEndian.Uint32(head[8:])
+	if size < 512 || size > 65536 || size&(size-1) != 0 {
+		return 0
+	}
+	var x, y uint32
+	matches := func(sum []byte, parts ...[]byte) bool {
+		for _, p := range parts {
+			for ; len(p) > 0; p = p[8:] {
+				x += order.Uint32(p) + y
+				y += order.Uint32(p[4:]) + x
+			}
+		}
+		return x == binary.BigEndian.Uint32(sum) && y == binary.BigEndian.Uint32(sum[4:])
+	}
+	if !matches(head[24:], head[:24]) {
+		return 0
+	}
+	var written, committed int32
+	frame := make([]byte, 24+size)
+	for {
+		if _, err := io.ReadFull(log, frame); err != nil {
+			break
+		}
+		// Frames that an earlier use of the file left behind have another salt.
+		if !bytes.Equal(frame[8:16], head[16:24]) || !matches(frame[16:], frame[:8], frame[24:]) {
+			break
+		}
+		if binary.BigEndian.Uint32(frame) == 1 {
+			written = int32(binary.BigEndian.Uint32(frame[24+60:]))
+		}
+		if binary.BigEndian.Uint32(frame[4:]) != 0 {
+			committed = written
+		}
+	}
+	return int(committed)
+}
+
+func userVersion(db *sql.DB) (v int, err error) {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&v); err == nil {
+		err = supported(v)
+	}
+	return v, err
+}
+
+func supported(v int) error {
+	if v > schemaVersion {
+		return fmt.Errorf("queue schema %d, supported up to %d: %w", v, schemaVersion, ErrVersion)
+	}
+	return nil
+}
+
 func (s *storage) checkPrivate(file string) error {
 	name := filepath.Join(privateDir, file)
 	for attempt := 0; ; attempt++ {
@@ -149,6 +246,10 @@ func Open(dir string, opt Options) (*Engine, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
+	// The writable connection below reads the version again.
+	if err = s.refuseNewer(); err != nil {
+		return nil, err
+	}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
 	const options = "?_txlock=exclusive&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_pragma="
 	base, err := s.connect("queue.db", options+"busy_timeout(5000)")
@@ -168,13 +269,20 @@ func Open(dir string, opt Options) (*Engine, error) {
 	db.SetMaxOpenConns(1)
 	e.reads.SetMaxOpenConns(2)
 	var v int
-	if e.patient(func() error { return db.QueryRow("PRAGMA user_version").Scan(&v) }) != nil {
+	err = e.patient(func() (err error) {
+		v, err = userVersion(db)
+		return err
+	})
+	if errors.Is(err, ErrVersion) {
+		return nil, err
+	}
+	if err != nil {
 		return nil, ErrDisk
 	}
-	if v < 0 || v > 3 {
+	if v < 0 {
 		return nil, ErrState
 	}
-	if v < 3 {
+	if v < schemaVersion {
 		if _, err = db.Exec("BEGIN IMMEDIATE;" + schema + "COMMIT;"); err != nil {
 			return nil, ErrDisk
 		}

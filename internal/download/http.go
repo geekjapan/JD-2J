@@ -62,6 +62,7 @@ func retryAfter(h string) time.Duration {
 	}
 	return 0
 }
+func retryStatus(code int) bool { return code == 429 || code >= 500 && code < 600 }
 func strong(tag string) bool {
 	if len(tag) < 2 || len(tag) > 1024 || tag[0] != '"' || tag[len(tag)-1] != '"' {
 		return false
@@ -112,9 +113,10 @@ func request(ctx context.Context, client *http.Client, raw string, start, end in
 			errors.As(err, &netErr) && netErr.Timeout() || errors.As(err, &op) && (op.Op == "read" || op.Op == "write" || op.Op == "dial") {
 			return nil, &retryable{ErrTransfer, 0}
 		}
-		return nil, ErrTransfer
+		// An untrusted certificate or a reply that is not HTTP. Waiting does not repair it.
+		return nil, ErrConnect
 	}
-	if resp.StatusCode == 429 || resp.StatusCode >= 500 && resp.StatusCode < 600 {
+	if retryStatus(resp.StatusCode) {
 		resp.Body.Close()
 		return nil, &retryable{fmt.Errorf("HTTP %d", resp.StatusCode), retryAfter(resp.Header.Get("Retry-After"))}
 	}

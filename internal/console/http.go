@@ -53,10 +53,17 @@ func Endpoint(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// A rejection explains a status that has several causes. Clients that predate it read only the status.
+type rejection string
+
 func send(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	if status >= 400 {
-		data = map[string]int{"error": status}
+		reply := map[string]any{"error": status}
+		if reason, ok := data.(rejection); ok {
+			reply["reason"] = reason
+		}
+		data = reply
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)

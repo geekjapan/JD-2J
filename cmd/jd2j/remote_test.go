@@ -123,6 +123,34 @@ func TestRemoteLongList(t *testing.T) {
 	}
 }
 
+func TestRemoteConflict(t *testing.T) {
+	for reply, want := range map[string]string{
+		`{"error":409,"reason":"collision"}`: "another name",
+		`{"error":409}`:                      "HTTP 409",
+		`{"error":409,"reason":"later"}`:     "HTTP 409",
+		"not json":                           "HTTP 409",
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/pair":
+				io.WriteString(w, `{"token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","code":"ABCDEFGHIJ"}`)
+			case "/v1/session":
+				io.WriteString(w, `{"role":"operator"}`)
+			case "/v1/leave":
+				io.WriteString(w, "{}")
+			default:
+				w.WriteHeader(409)
+				io.WriteString(w, reply)
+			}
+		}))
+		err := remote(t.Context(), s.URL, strings.NewReader("add {}\n"), io.Discard)
+		s.Close()
+		if err == nil || !strings.Contains(err.Error(), want) || want == "HTTP 409" && strings.Contains(err.Error(), "name") {
+			t.Errorf("%s explained as %v", reply, err)
+		}
+	}
+}
+
 func TestIdleInputCancellation(t *testing.T) {
 	var left atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

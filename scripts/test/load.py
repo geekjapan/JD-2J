@@ -35,20 +35,13 @@ SUFFIX = '.exe' if sys.platform == 'win32' else ''
 
 class Fixture(Files):
     def do_GET(self):
-        if self.path == '/file/alpha':
+        if self.path in ('/file/alpha', '/small', '/unavailable'):
             super().do_GET()
-        elif self.path == '/small':
-            self.send_response(200)
-            self.send_header('Content-Length', '5')
-            self.end_headers()
-            self.wfile.write(b'alias')
         elif self.path == '/other':
             self.send_response(200)
             self.send_header('Content-Length', '5')
             self.end_headers()
             self.wfile.write(b'other')
-        elif self.path == '/unavailable':
-            self.send_error(503)
         elif self.path.startswith('/held-'):
             self.path = '/busy'
             Origin.do_GET(self)
@@ -158,9 +151,9 @@ class Remote:
         finally:
             conn.close()
 
-    def call(self, path, body=None):
+    def call(self, path, body=None, expected=None):
         status, elapsed, data = self.request(path, body)
-        require(status // 100 == 2, f'{path} returned {status}')
+        require(status == expected if expected else status // 100 == 2, f'{path} returned {status}')
         return elapsed, json.loads(data)
 
     def add(self, origin, name, path=None, **extra):
@@ -580,32 +573,99 @@ def saturated(root, runner, binaries, trial):
                     completed=ended.count('complete'), cancelled=ended.count('cancelled'))
 
 
+def distinct(rows, field, words):
+    """Each failure must name its own cause. Shared text would leave the user guessing."""
+    texts = {label: row[field] for label, row in rows.items()}
+    require(all(isinstance(t, str) and t for t in texts.values()) and len(set(texts.values())) == len(texts),
+            f'{field} does not separate the failures {texts}')
+    for label, word in words.items():
+        require(word in texts[label], f'{field} does not explain {label}: {texts[label]}')
+
+
+def refuse(args, folder, env):
+    done = subprocess.run(args, cwd=folder, env=env, capture_output=True, text=True, encoding='utf-8', timeout=60)
+    require(done.returncode == 1, f'expected a failure, exit {done.returncode}')
+    return done.stderr.strip()
+
+
 def guidance(root, runner, binaries):
-    """Record what the window tells the user after each recoverable failure."""
-    result = {}
+    """Record what the window, the API and the CLI say after each recoverable failure, then judge it."""
+    collision, mismatch, exhausted = 'name-collision', 'hash-mismatch', 'retries-exhausted'
+    changed = 'changed-on-disk'
+    cases = [(mismatch, 'mismatch.bin', '/small', '0' * 64), (exhausted, 'retry.bin', '/unavailable', '')]
+    result = {label: {} for label in (collision, mismatch, exhausted)}
     with session(root, runner, binaries, 'guidance') as (folder, url, daemon, peer):
         code = connect_native(peer, daemon)
         first_job(peer, runner)
         taken = click(peer, 'propose', file='sample.bin', url=runner.origin + '/other')
         if taken['review'].startswith('http'):
             taken = click(peer, 'confirm')
-        result['name-collision'] = dict(notice=taken['notice'], jobs=[j['state'] for j in taken['jobs']])
         if snapshot(peer)['review'].startswith('http'):
             click(peer, 'discard')
-        require('競合' in taken['notice'] and len(snapshot(peer)['jobs']) == 1, 'collision was accepted')
+        require(len(snapshot(peer)['jobs']) == 1, 'collision was accepted')
         require((folder / 'sample.bin').read_bytes() == b'alias', 'existing file changed')
         remote = Remote(url, daemon)
-        for label, name, path, digest in [
-            ('hash-mismatch', 'mismatch.bin', '/small', '0' * 64), ('retries-exhausted', 'retry.bin', '/unavailable', ''),
-        ]:
+        rejected = remote.call('jobs', dict(url=runner.origin + '/other', name='sample.bin'), expected=409)[1]
+        result[collision].update(window=taken['notice'], api=rejected.get('reason'))
+        for label, name, path, digest in cases:
             click(peer, 'propose', file=name, url=runner.origin + path, hash=digest)
             click(peer, 'confirm')
             eventually(lambda: job_at(peer, name, 'failed'), label, 90)
             state = snapshot(peer, job=name)
             job = remote.jobs()[name]
             require(not (folder / name).exists(), 'failed output published')
-            result[label] = dict(selected=state['selected'], api_error=job.get('error'), retries=job['retries'])
+            result[label].update(window=state['selected'], api=job.get('error'), retries=job['retries'])
+        # Nothing to compare with was given here, so only the change on disk can explain the failure.
+        click(peer, 'propose', file='changed.bin', url=runner.origin + '/held-changed', hash='')
+        click(peer, 'confirm')
+        eventually(lambda: remote.jobs()['changed.bin']['received'] >= 10 << 20, changed)
+        with open(folder / '.jd2j' / (remote.jobs()['changed.bin']['id'] + '.part'), 'r+b') as part:
+            part.write(b'changed')
+        runner.server.cancelled.set()
+        eventually(lambda: job_at(peer, 'changed.bin', 'failed'), changed, 90)
+        require(not (folder / 'changed.bin').exists(), 'changed output published')
+        result[changed] = dict(window=snapshot(peer, job='changed.bin')['selected'], api=remote.jobs()['changed.bin'].get('error'))
+        with channel([binaries['cli'], 'remote', url], folder, runner.env, stderr=subprocess.PIPE) as terminal:
+            daemon.grant(json.loads(terminal.line())['code'])
+            require(json.loads(terminal.line())['role'] == 'admin', 'remote role')
+            jobs = {j['name']: j for j in terminal.command('list')}
+            for label, name, *_ in cases:
+                result[label]['remote'] = jobs[name].get('error')
+            terminal.send('add ' + json.dumps(dict(url=runner.origin + '/other', name='sample.bin')))
+            require(terminal.proc.wait(timeout=20) == 1, 'remote accepted a collision')
+            result[collision]['remote'] = terminal.proc.stderr.read().strip()
+            terminal.proc.stderr.close()
         close_native(peer, daemon, code)
+    direct = root / 'guidance-cli'
+    direct.mkdir(mode=0o700)
+    runner.call(direct, 'get', '-name', 'sample.bin', runner.origin + '/small')
+    for label, name, path, digest in [(collision, 'sample.bin', '/other', ''), *cases]:
+        result[label]['cli'] = refuse(runner.cmd(direct, 'get', '-name', name, '-sha256', digest, runner.origin + path), direct, runner.env)
+    # A database written by a later release, in both journal modes it might choose.
+    file = direct / '.jd2j/queue.db'
+    for mode in ('delete', 'wal'):
+        db = sqlite3.connect(file)
+        db.execute('PRAGMA user_version=99')
+        db.execute('PRAGMA journal_mode=' + mode)
+        db.commit()
+        db.close()
+        before = file.read_bytes()
+        newer = dict(cli=refuse(runner.cmd(direct, 'list'), direct, runner.env),
+                     daemon=refuse([str(binaries['daemon']), '-dir', str(direct)], direct, runner.env),
+                     unchanged=file.read_bytes() == before)
+        result['newer-database-' + mode] = newer
+    print('load-guidance', json.dumps(result, ensure_ascii=False), flush=True)
+    failures = {label: result[label] for label in (collision, mismatch, exhausted)}
+    distinct(failures, 'window', {collision: '別の保存名', mismatch: 'ハッシュ', exhausted: '再試行'})
+    distinct(failures, 'api', {})
+    require(result[changed]['api'] == 'integrity' and '変更' in result[changed]['window'],
+            f'changed file not explained {result[changed]}')
+    distinct(failures, 'remote', {collision: 'another name'})
+    distinct(failures, 'cli', {collision: 'another -name', mismatch: '-sha256', exhausted: 'retries'})
+    for mode in ('delete', 'wal'):
+        newer = result['newer-database-' + mode]
+        require(newer['unchanged'] and all('newer' in newer[k] and 'backup' in newer[k] for k in ('cli', 'daemon')),
+                f'newer database not explained or changed {newer}')
     return result
 
 
@@ -636,7 +696,6 @@ def main():
                     print('load-compatible', json.dumps(result['compatible'], ensure_ascii=False), flush=True)
                 if 'guidance' in chosen:
                     result['guidance'] = guidance(root, runner, binaries)
-                    print('load-guidance', json.dumps(result['guidance'], ensure_ascii=False), flush=True)
                 for trial in range(options.trials):
                     for name, stage in (('startup', startup), ('transfer', transfer), ('saturated', saturated)):
                         if name in chosen:
