@@ -63,6 +63,7 @@ type Engine struct {
 	client      *http.Client
 	slots       chan struct{}
 	next        chan struct{}
+	added       chan struct{}
 	limiter     limiter
 	checkpoints checkpoints
 	fault       func(string) error
@@ -259,7 +260,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrDisk
 	}
 	queue := connector{base, alone}
-	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond}}
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), added: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond}}
 	db := e.db
 	defer func() {
 		if !ok {
@@ -573,7 +574,16 @@ func (e *Engine) add(spec Spec, approveBy int64) (Job, error) {
 	} else if err := enqueue(e.db, id, spec); err != nil {
 		return Job{}, err
 	}
+	e.wake()
 	return e.Get(id)
+}
+
+// wake starts a new job without waiting for the next poll, which still finds jobs added by other processes.
+func (e *Engine) wake() {
+	select {
+	case e.added <- struct{}{}:
+	default:
+	}
 }
 
 func enqueue(db interface {
@@ -962,6 +972,15 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		return err
 	}
 	var first error
+	// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
+	refill := func() error {
+		if poll == nil || len(ids) > 0 || len(active) >= e.opt.Jobs {
+			return nil
+		}
+		ids, err = e.pending(ctx, "")
+		ids = slices.DeleteFunc(ids, func(key string) bool { return active[key] })
+		return err
+	}
 	for ctx.Err() == nil {
 		for len(ids) > 0 && len(active) < e.opt.Jobs && ctx.Err() == nil {
 			key := ids[0]
@@ -980,17 +999,19 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-poll:
-			// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
-			if len(ids) == 0 && len(active) < e.opt.Jobs {
-				ids, err = e.pending(ctx, "")
-				if err != nil {
-					return err
-				}
-				ids = slices.DeleteFunc(ids, func(key string) bool { return active[key] })
+			if err := refill(); err != nil {
+				return err
+			}
+		case <-e.added:
+			if err := refill(); err != nil {
+				return err
 			}
 		case done := <-results:
 			delete(active, done.id)
 			if done.err == nil {
+				if err := refill(); err != nil {
+					return err
+				}
 				continue
 			}
 			if poll == nil {
