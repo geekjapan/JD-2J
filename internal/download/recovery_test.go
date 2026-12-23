@@ -783,6 +783,10 @@ func TestReadsDuringCommit(t *testing.T) {
 	if _, err := e.Control(j.ID, "pause"); err != nil {
 		t.Fatal(err)
 	}
+	ended := add(t, e, Spec{URL: srv.URL, Name: "ended"})
+	if _, err := e.Control(ended.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	ready, done := make(chan struct{}), make(chan error, 1)
@@ -803,11 +807,13 @@ func TestReadsDuringCommit(t *testing.T) {
 	go func() {
 		jobs, listErr := e.List()
 		one, getErr := e.Get(j.ID)
-		read <- fmt.Sprint(len(jobs), listErr, one.Priority, getErr)
+		window, windowErr := e.Queue()
+		page, pageErr := e.Older(ended.ID)
+		read <- fmt.Sprint(len(jobs), listErr, one.Priority, getErr, len(window.Jobs), window.Counts, windowErr, len(page.Jobs), pageErr)
 	}()
 	select {
 	case got := <-read:
-		if got != "1 <nil> 0 <nil>" {
+		if got != "2 <nil> 0 <nil> 2 {1 0 0 0 1} <nil> 0 <nil>" {
 			t.Error("uncommitted or missing row", got)
 		}
 	case <-time.After(2 * time.Second):
@@ -886,6 +892,22 @@ func TestReaderSignal(t *testing.T) {
 		}
 		return err
 	})
+	blocked(func() error {
+		q, err := other.Queue()
+		if err == nil && len(q.Jobs) != 1 {
+			err = ErrState
+		}
+		return err
+	})
+	blocked(func() error {
+		if _, err := other.Older("missing"); !errors.Is(err, ErrState) {
+			return fmt.Errorf("older page: %w", err)
+		}
+		return nil
+	})
+	dropHistory(t, writer)
+	blocked(other.prepareHistory)
+	checkCounts(t, other)
 }
 
 // Requests that follow each other closely leave gaps far shorter than any polling interval.
