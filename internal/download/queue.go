@@ -63,7 +63,13 @@ type Engine struct {
 	client    *http.Client
 	slots     chan struct{}
 	next      chan struct{}
+	running   chan struct{}
+	added     chan struct{}
 	limiter   limiter
+	buffers   buffers
+	writes    writes
+	busy      atomic.Int32 // Jobs that may still change something.
+	ending    atomic.Int32 // Jobs that will soon publish.
 	fault     func(string) error
 	wrapStage func(*os.File) stage
 }
@@ -258,7 +264,10 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrDisk
 	}
 	queue := connector{base, alone}
-	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), running: make(chan struct{}, opt.Jobs), added: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond},
+		buffers: buffers{used: make(chan struct{}, opt.Connections+spareBuffers)},
+		writes:  writes{turn: make(chan struct{}, 1), hurry: make(chan struct{}, 1)},
+	}
 	db := e.db
 	defer func() {
 		if !ok {
@@ -572,7 +581,16 @@ func (e *Engine) add(spec Spec, approveBy int64) (Job, error) {
 	} else if err := enqueue(e.db, id, spec); err != nil {
 		return Job{}, err
 	}
+	e.wake()
 	return e.Get(id)
+}
+
+// wake starts a new job without waiting for the next poll, which still finds jobs added by other processes.
+func (e *Engine) wake() {
+	select {
+	case e.added <- struct{}{}:
+	default:
+	}
 }
 
 func enqueue(db interface {
@@ -642,23 +660,175 @@ func (e *Engine) change(query string, args ...any) error {
 }
 
 func (e *Engine) changeContext(ctx context.Context, query string, args ...any) error {
-	tx, err := e.turn(ctx)
-	if err != nil {
-		return err
+	return e.write(ctx, urgent, query, args...)
+}
+
+// writes gathers the changes of all jobs for one commit.
+type writes struct {
+	mu    sync.Mutex
+	queue []*write
+	turn  chan struct{}
+	hurry chan struct{}
+	ended time.Time
+	took  time.Duration
+}
+
+type write struct {
+	ctx    context.Context
+	query  string
+	args   []any
+	urgent bool
+	done   chan error
+}
+
+// A commit costs several flushes whatever its size, so changes that hold up nothing wait this long for others.
+const commitEvery = 200 * time.Millisecond
+
+var urgent = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// write returns once the change is durable. ErrState means that it matched no row.
+func (e *Engine) write(ctx context.Context, now <-chan struct{}, query string, args ...any) error {
+	return e.settle(e.enlist(ctx, query, args...), now)
+}
+
+// enlist adds a change to the next commit. A change enlisted later is never durable before it.
+func (e *Engine) enlist(ctx context.Context, query string, args ...any) *write {
+	w := &write{ctx: ctx, query: query, args: args, done: make(chan error, 1)}
+	e.writes.mu.Lock()
+	defer e.writes.mu.Unlock()
+	e.writes.queue = append(e.writes.queue, w)
+	return w
+}
+
+// settle waits for the commit of w, and makes it if no other caller does. Closing now makes w urgent, because
+// something waits for it.
+func (e *Engine) settle(w *write, now <-chan struct{}) error {
+	q, stop := &e.writes, w.ctx.Done()
+	hasten := func() {
+		now = nil
+		q.hasten(w)
 	}
+	for mine := false; !mine; {
+		select {
+		case err := <-w.done:
+			return err
+		case q.turn <- struct{}{}:
+			mine = true
+		case <-now:
+			hasten()
+		case <-stop:
+			stop = nil
+			if q.withdraw(w) {
+				return context.Cause(w.ctx)
+			}
+		}
+	}
+	defer func() { <-q.turn }()
+	select {
+	case err := <-w.done:
+		return err // The commit before this turn included the change.
+	default:
+	}
+	timer := time.NewTimer(time.Until(q.ended.Add(commitEvery)))
+	defer timer.Stop()
+	held := false
+	for waiting := true; waiting && !q.pressing(); {
+		select {
+		case <-now:
+			hasten()
+		case <-q.hurry: // It may be left from a change that is already durable.
+		case <-stop:
+			waiting = false
+		case <-timer.C:
+			// A job that ends needs a commit of its own, which would have to wait for this one. Let it take these along.
+			waiting = !held && e.ending.Load() > 0
+			held = true
+			timer.Reset(commitEvery)
+		}
+	}
+	// Jobs that work in step share their commits after a short rest.
+	if e.busy.Load() > 1 {
+		time.Sleep(min(q.took, commitEvery) / 8)
+	}
+	e.commit(w)
+	return <-w.done
+}
+
+// hasten makes w urgent, because something waits for it.
+func (q *writes) hasten(w *write) {
+	q.mu.Lock()
+	w.urgent = true
+	q.mu.Unlock()
+	select {
+	case q.hurry <- struct{}{}:
+	default:
+	}
+}
+
+func (q *writes) pressing() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return slices.ContainsFunc(q.queue, func(w *write) bool { return w.urgent })
+}
+
+// withdraw reports whether no commit had taken the change yet.
+func (q *writes) withdraw(w *write) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := slices.Index(q.queue, w)
+	if i >= 0 {
+		q.queue = slices.Delete(q.queue, i, i+1)
+	}
+	return i >= 0
+}
+
+// commit records what has gathered by the time that the control requests let it begin. The caller holds the turn of
+// the writes. If its change w is cancelled before that, the others stay for the next caller.
+func (e *Engine) commit(w *write) {
+	q := &e.writes
+	tx, err := e.turn(w.ctx)
+	if err != nil && w.ctx.Err() != nil && errors.Is(err, w.ctx.Err()) {
+		q.withdraw(w)
+		w.done <- context.Cause(w.ctx)
+		return
+	}
+	q.mu.Lock()
+	queue := q.queue
+	q.queue = nil
+	q.mu.Unlock()
+	results := make([]error, len(queue))
+	if err == nil {
+		start := time.Now()
+		err = e.apply(tx, queue, results)
+		q.ended = time.Now()
+		q.took = q.ended.Sub(start)
+	}
+	for i, w := range queue {
+		if err != nil {
+			results[i] = err
+		}
+		w.done <- results[i]
+	}
+}
+
+func (e *Engine) apply(tx *sql.Tx, queue []*write, results []error) error {
 	defer tx.Rollback()
-	r, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
-		return queryError(ctx, err)
+	for i, w := range queue {
+		if w.ctx.Err() != nil {
+			results[i] = context.Cause(w.ctx)
+			continue
+		}
+		r, err := tx.Exec(w.query, w.args...)
+		if err != nil {
+			return ErrDisk
+		}
+		if n, err := r.RowsAffected(); err != nil {
+			return ErrDisk
+		} else if n == 0 {
+			results[i] = ErrState
+		}
 	}
-	n, err := r.RowsAffected()
-	if err != nil {
-		return ErrDisk
-	}
-	if n != 1 {
-		return ErrState
-	}
-	if tx.Commit() != nil {
+	if e.point("before-commit") != nil || tx.Commit() != nil {
 		return ErrDisk
 	}
 	return nil
@@ -919,11 +1089,15 @@ func (e *Engine) Watch(ctx context.Context, ready func(context.Context) error, s
 
 func (e *Engine) drain(ctx context.Context, id string, ready func(context.Context) error, shutdown func()) (failure error) {
 	type result struct {
-		id  string
-		err error
+		id       string
+		received bool
+		err      error
 	}
-	active := make(map[string]bool)
-	results := make(chan result, e.opt.Jobs)
+	// A job that has read everything only waits for the disk, so the next one starts to read meanwhile.
+	// Its running state follows the publishing state of the first one, often in the same commit.
+	active, reading := make(map[string]bool), 0
+	limit := 2 * e.opt.Jobs
+	results := make(chan result, 2*limit)
 	ctx, cancel := context.WithCancelCause(ctx)
 	var poll <-chan time.Time
 	if ready != nil {
@@ -945,8 +1119,12 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		if shutdown != nil {
 			shutdown()
 		}
-		for range len(active) {
-			if r := <-results; errors.Is(r.err, ErrDisk) {
+		for left := len(active); left > 0; {
+			r := <-results
+			if !r.received {
+				left--
+			}
+			if errors.Is(r.err, ErrDisk) {
 				failure = r.err
 			}
 		}
@@ -961,16 +1139,29 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		return err
 	}
 	var first error
+	// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
+	refill := func() error {
+		if poll == nil || len(ids) > 0 || reading >= e.opt.Jobs {
+			return nil
+		}
+		ids, err = e.pending(ctx, "")
+		ids = slices.DeleteFunc(ids, func(key string) bool { _, live := active[key]; return live })
+		return err
+	}
 	for ctx.Err() == nil {
-		for len(ids) > 0 && len(active) < e.opt.Jobs && ctx.Err() == nil {
-			key := ids[0]
-			ids = ids[1:]
-			active[key] = true
-			go func() {
-				err := e.runJob(ctx, key, stopOnDisk)
-				stopOnDisk(err)
-				results <- result{key, err}
-			}()
+		if n := min(len(ids), e.opt.Jobs-reading, limit-len(active)); n > 0 && ctx.Err() == nil {
+			var batch sync.WaitGroup
+			batch.Add(n)
+			for _, key := range ids[:n] {
+				active[key] = true
+				reading++
+				go func() {
+					err := e.runJob(ctx, key, stopOnDisk, func() { results <- result{id: key, received: true} }, &batch)
+					stopOnDisk(err)
+					results <- result{id: key, err: err}
+				}()
+			}
+			ids = ids[n:]
 		}
 		if poll == nil && len(active) == 0 {
 			return first
@@ -979,17 +1170,24 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-poll:
-			// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
-			if len(ids) == 0 && len(active) < e.opt.Jobs {
-				ids, err = e.pending(ctx, "")
-				if err != nil {
-					return err
-				}
-				ids = slices.DeleteFunc(ids, func(key string) bool { return active[key] })
+			if err := refill(); err != nil {
+				return err
+			}
+		case <-e.added:
+			if err := refill(); err != nil {
+				return err
 			}
 		case done := <-results:
-			delete(active, done.id)
+			if active[done.id] {
+				reading--
+			}
+			if active[done.id] = false; !done.received {
+				delete(active, done.id)
+			}
 			if done.err == nil {
+				if err := refill(); err != nil {
+					return err
+				}
 				continue
 			}
 			if poll == nil {
@@ -1041,7 +1239,27 @@ func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc
 	}
 }
 
-func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error)) error {
+// claim records the job as running once fewer than the allowed number are. The caller ends that with leave.
+func (e *Engine) claim(ctx context.Context, id string) (leave func(), err error) {
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case e.running <- struct{}{}:
+	}
+	leave = sync.OnceFunc(func() { <-e.running })
+	if err = e.changeContext(ctx, "UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
+		leave()
+	}
+	return leave, err
+}
+
+// runJob reads what the first request needs and leaves the batch. The claims wait for the whole batch, because a commit
+// keeps every other job from the database.
+func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error), received func(), batch *sync.WaitGroup) error {
+	e.busy.Add(1)
+	defer e.busy.Add(-1)
+	loaded := sync.OnceFunc(batch.Done)
+	defer loaded()
 	job, err := scan(e.db.QueryRowContext(parent, jobColumns+"WHERE id=?", id))
 	if err != nil {
 		return err
@@ -1050,24 +1268,46 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 		return context.Cause(parent)
 	}
 	if job.State == "publishing" {
+		loaded()
 		return e.finish(parent, job)
 	}
 	if job.State != "queued" {
 		return nil
 	}
-	if err = e.changeContext(parent, "UPDATE jobs SET state='running' WHERE id=? AND state='queued'", id); err != nil {
+	t, err := e.load(job)
+	if err != nil {
 		return err
 	}
+	loaded()
 	ctx, cancel := context.WithTimeout(parent, e.opt.Timeout)
-	done := make(chan error)
-	go e.watch(ctx, id, cancel, stopOnDisk, done)
-	size, sum, err := e.download(ctx, job)
-	if err == nil {
-		err = ctx.Err()
+	received = sync.OnceFunc(received)
+	// The first request does not wait for the commit that claims the job. Its response does, before it touches a file.
+	var leave func()
+	var refused error
+	claimed, done := make(chan struct{}), make(chan error)
+	go func() {
+		batch.Wait()
+		leave, refused = e.claim(parent, id)
+		close(claimed)
+		if refused != nil {
+			cancel()
+			close(done)
+			return
+		}
+		e.watch(ctx, id, cancel, stopOnDisk, done)
+	}()
+	t.claimed = func() error { <-claimed; return refused }
+	t.received = received
+	size, sum, err := t.download(ctx, func() { received(); leave() })
+	<-claimed
+	if refused != nil {
+		cancel()
+		if refused == ErrState {
+			return nil // A control came first.
+		}
+		return refused
 	}
-	if err == nil {
-		err = e.change("UPDATE jobs SET state='publishing',sha=?,total=? WHERE id=? AND state='running'", sum, size, id)
-	}
+	defer leave()
 	// A control request may affect the job state, but must not suppress a storage failure.
 	stopOnDisk(err)
 	cancel()

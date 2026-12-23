@@ -212,6 +212,7 @@ func (e *Engine) accept(principal, key string, x Intent, priority int, reserveNo
 	if tx.Commit() != nil {
 		return Receipt{}, ErrDisk
 	}
+	e.wake()
 	return receipt, nil
 }
 
