@@ -840,6 +840,154 @@ func TestReadsDuringCommit(t *testing.T) {
 	}
 }
 
+// holdJournal keeps SQLite from removing the journal until release. On Windows the peer's open handle does, as
+// after any write by another process. Elsewhere the directory refuses the removal.
+func holdJournal(t *testing.T, dir string) (release func()) {
+	t.Helper()
+	release = func() {}
+	if runtime.GOOS != "windows" {
+		if os.Geteuid() == 0 {
+			t.Skip("root removes files from any directory")
+		}
+		private := filepath.Join(dir, privateDir)
+		if err := os.Chmod(private, 0500); err != nil {
+			t.Fatal(err)
+		}
+		release = func() {
+			if err := os.Chmod(private, 0700); err != nil {
+				t.Error(err)
+			}
+		}
+		t.Cleanup(release)
+	}
+	err := os.Remove(filepath.Join(dir, privateDir, "queue.db-journal"))
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal("journal is not held", err)
+	}
+	t.Log("held:", err)
+	return release
+}
+
+// checkFormat compares the file with what the engine relies on, and opens the queue like another process.
+func checkFormat(t *testing.T, e *Engine, dir string, wal bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, privateDir, "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, want := data[18], byte(1)
+	if wal {
+		want = 2
+	}
+	if version != want || e.snapshots.Load() != wal {
+		t.Error("format in the file, snapshot reads, want log", version, e.snapshots.Load(), wal)
+	}
+	other, err := Open(dir, Options{})
+	if err != nil {
+		t.Fatal("another process cannot open the queue", err)
+	}
+	if err = other.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A daemon starts while another process that has written to the queue still has it open.
+func TestDaemonBesidePeer(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	peer := openTest(t, dir, srv, Options{})
+	j := add(t, peer, Spec{URL: srv.URL, Name: "shared"})
+	if _, err := peer.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	daemon := func(wal bool, started func()) {
+		t.Helper()
+		e := openTest(t, dir, srv, Options{})
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		ready, done := make(chan struct{}), make(chan error, 1)
+		go func() { done <- e.Watch(ctx, func(context.Context) error { close(ready); return nil }, nil) }()
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatal("daemon did not start", err)
+		}
+		started()
+		checkFormat(t, e, dir, wal)
+		before := state(t, e, j.ID, "paused").Priority
+		if err := e.change("UPDATE jobs SET priority=priority+1 WHERE id=?", j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := state(t, e, j.ID, "paused").Priority; got != before+1 {
+			t.Error("commit not visible", got)
+		}
+		stop()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal("daemon failed", err)
+		}
+		checkFormat(t, e, dir, false)
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	daemon(false, holdJournal(t, dir))
+	if got := state(t, peer, j.ID, "paused").Priority; got != 1 {
+		t.Error("peer does not see the commit", got)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	daemon(true, func() {})
+}
+
+// The change of format commits by removing the journal. If that fails, the file, its journal and the
+// connection disagree, and every later access fails until the change is undone.
+func TestUnfinishedJournalChange(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	peer := openTest(t, dir, srv, Options{})
+	j := add(t, peer, Spec{URL: srv.URL, Name: "shared"})
+	e := openTest(t, dir, srv, Options{})
+	release := holdJournal(t, dir)
+	var mode string
+	err := e.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
+	if err == nil {
+		t.Fatal("change succeeded with a held journal")
+	}
+	t.Log("change:", mode, err)
+	e.shareReads()
+	release()
+	checkFormat(t, e, dir, false)
+	state(t, e, j.ID, "queued")
+	state(t, peer, j.ID, "queued")
+}
+
+// SQLite does not wait for another writer when it changes the format.
+func TestJournalChangeWaits(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	peer := openTest(t, dir, srv, Options{})
+	if _, err := peer.db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() {
+		_, err := peer.db.Exec("ROLLBACK")
+		done <- err
+	})
+	e.shareReads()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkFormat(t, e, dir, true)
+	e.restoreJournal()
+	checkFormat(t, e, dir, false)
+}
+
 // SQLite polls for a lock at most ten times a second, so a reader can miss every gap between two commits.
 func TestReaderSignal(t *testing.T) {
 	dir := private(t)
