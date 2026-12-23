@@ -1,7 +1,8 @@
 """Compare aggregate byte and job limits with an unpaced loopback origin, through the CLI and the daemon.
 
 Throughput covers the whole command or request, including startup, durable writes and final verification.
-A limited run must use at least nine tenths of its limit. Every condition is reported before a shortfall fails the test.
+A limited run must use at least nine tenths of its limit, and no second may exceed it by more than one block per job.
+Every condition is reported before one of these fails the test.
 """
 
 import argparse
@@ -74,7 +75,7 @@ def main():
         server.events, server.lock, server.active, server.most = [], threading.Lock(), 0, 0
         server.release, server.blocked, server.cancelled = (threading.Event() for _ in range(3))
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        runner, short = Runner(files['jd2j'], root, server), []
+        runner, failed = Runner(files['jd2j'], root, server), []
         try:
             for trial in range(options.trials):
                 for client, rate, jobs, count in (
@@ -98,17 +99,18 @@ def main():
                         runner.check(folder, name)
                     average = count * TOTAL / MIB / seconds
                     require(server.most <= jobs and (rate == 0 or average <= rate), 'limit exceeded')
-                    require(rate == 0 or window is None or window <= (rate + jobs) * MIB, 'one second limit exceeded')
                     print('rate-sample', trial + 1, json.dumps(dict(
                         client=client, limit=rate, jobs=jobs, files=count, seconds=round(seconds, 2), average=round(average, 1),
                         used=round(average / rate, 2) if rate else None, fastest_second=round(window / MIB, 1) if window else None,
                         requests=server.most,
                     )), flush=True)
                     if average < 0.9 * rate:
-                        short.append(f'{client}-{rate}-{jobs} trial {trial + 1}: {average:.1f}')
+                        failed.append(f'{client}-{rate}-{jobs} trial {trial + 1} used only {average:.1f}')
+                    if rate and window and window > (rate + jobs) * MIB:
+                        failed.append(f'{client}-{rate}-{jobs} trial {trial + 1} reached {window / MIB:.1f} in one second')
         finally:
             server.shutdown()
-        require(not short, 'limit underused: ' + ', '.join(short))
+        require(not failed, 'rate limit: ' + ', '.join(failed))
 
 
 if __name__ == '__main__':
