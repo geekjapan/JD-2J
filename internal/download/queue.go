@@ -58,6 +58,7 @@ type Engine struct {
 	opt       Options
 	client    *http.Client
 	slots     chan struct{}
+	next      chan struct{}
 	limiter   limiter
 	fault     func(string) error
 	wrapStage func(*os.File) stage
@@ -158,7 +159,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if err != nil {
 		return nil, ErrDisk
 	}
-	e := &Engine{storage: s, db: sql.OpenDB(connector{base}), reads: sql.OpenDB(connector{base}), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	e := &Engine{storage: s, db: sql.OpenDB(connector{base}), reads: sql.OpenDB(connector{base}), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
 	db := e.db
 	defer func() {
 		if !ok {
@@ -430,7 +431,15 @@ func (e *Engine) changeContext(ctx context.Context, query string, args ...any) e
 
 // turn starts a worker's write behind the control requests that came first. It keeps their signal while SQLite
 // polls for the end of the commit before it, and releases it before the flushes of its own.
+// Only the next worker of this process waits for the signal. The others wait here without a time limit, since
+// their number times one slow commit can exceed the limit for control requests.
 func (e *Engine) turn(ctx context.Context) (*sql.Tx, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case e.next <- struct{}{}:
+	}
+	defer func() { <-e.next }()
 	f, err := e.controlLock(ctx)
 	if err != nil {
 		return nil, err
