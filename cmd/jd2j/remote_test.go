@@ -86,6 +86,43 @@ func TestRemoteIsolation(t *testing.T) {
 	}
 }
 
+// The whole list outgrows the 8 MiB limit on a single reply. It must still arrive complete and unchanged.
+func TestRemoteLongList(t *testing.T) {
+	var list strings.Builder
+	list.WriteByte('[')
+	for i := range 45000 {
+		if i > 0 {
+			list.WriteByte(',')
+		}
+		fmt.Fprintf(&list, `{"id":"JOB%05d","name":"archive-%06d.part01.rar","state":"complete","priority":0,"parts":1,"total":5,"received":5,"sha256":"%064d","retries":0}`, i, i, 0)
+	}
+	list.WriteString("]\n")
+	body := list.String()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/pair":
+			io.WriteString(w, `{"token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","code":"ABCDEFGHIJ"}`)
+		case "/v1/session":
+			io.WriteString(w, `{"role":"operator"}`)
+		case "/v1/jobs":
+			io.WriteString(w, body)
+		case "/v1/leave", "/v1/settings":
+			io.WriteString(w, "{}")
+		default:
+			w.WriteHeader(404)
+			io.WriteString(w, `{"error":404}`)
+		}
+	}))
+	defer s.Close()
+	var output strings.Builder
+	if err := remote(t.Context(), s.URL, strings.NewReader("list\nsettings\nquit\n"), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(output.String(), "\n"+body+"{}") {
+		t.Fatal("list changed on its way", output.Len(), len(body))
+	}
+}
+
 func TestIdleInputCancellation(t *testing.T) {
 	var left atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

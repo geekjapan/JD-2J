@@ -87,6 +87,13 @@ async function run() {
     check(id("jobs").children.length===1 && find("#jobs li").dataset.state==="complete");
     check(id("jobs").textContent.includes("sample.bin"));
     await signal("populated");
+    // Reading only the two ends keeps this cheap while memory is sampled with a long list.
+    const ends=setInterval(()=>{
+      const list=id("jobs");
+      if (![list.firstElementChild,list.lastElementChild].some(li=>li?.querySelector("strong").textContent==="last.bin")) return;
+      clearInterval(ends);
+      signal("drawn-last");
+    },500);
     return;
   }
   // Exercise the window past the point where a hidden macOS WebView can suspend its driver.

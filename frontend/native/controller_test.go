@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -114,6 +115,44 @@ func TestNativeLeaveNotice(t *testing.T) {
 			}
 		}
 		srv.Close()
+	}
+}
+
+// A daemon without the bounded list sends every job. 37,500 of them pass the 8 MiB reply limit.
+func TestNativeLongHistoryFromOldDaemon(t *testing.T) {
+	const count = 45000
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/pair":
+			io.WriteString(w, `{"code":"ABCDEFGHIJ","token":"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"}`)
+		case "/v1/leave":
+			io.WriteString(w, "{}")
+		case "/v1/session":
+			io.WriteString(w, `{"role":"operator"}`)
+		case "/v1/settings":
+			io.WriteString(w, `{"settings":{"parts":4,"priority":0,"notify":true},"plugins":{}}`)
+		case "/v1/jobs":
+			fmt.Fprintf(w, `[{"id":"LIVE","name":"live.bin","state":"paused","priority":0,"parts":1,"total":-1,"received":0,"retries":0}`)
+			for i := range count {
+				fmt.Fprintf(w, `,{"id":"JOB%05d","name":"archive-%06d.part01.rar","state":"complete","priority":0,"parts":1,"total":5,"received":5,"sha256":"%064d","retries":0}`, i, i, 0)
+			}
+			io.WriteString(w, "]\n")
+		default:
+			w.WriteHeader(404)
+			io.WriteString(w, `{"error":404}`)
+		}
+	}))
+	defer srv.Close()
+	var c controller
+	if err := c.act(t.Context(), command{id: connect, url: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.leave()
+	if err := c.act(t.Context(), command{id: idle}); err != nil || c.role != "operator" {
+		t.Fatal("window gave up on a long history", err)
+	}
+	if len(c.jobs) != 51 || c.jobs[0].ID != "LIVE" || c.jobs[1].ID != "JOB44999" || !strings.Contains(c.message, "デーモンを更新") {
+		t.Fatal("unexpected window", len(c.jobs), c.message)
 	}
 }
 
