@@ -604,7 +604,12 @@ func (t *transfer) startSaver(ctx context.Context, cancel context.CancelFunc) *s
 			if w, err := t.flush(ctx, batch); err != nil {
 				s.fail(err)
 			} else {
-				synced <- w
+				select {
+				case synced <- w:
+				default:
+					t.writes.hasten(w) // The transfer is about to wait for these records.
+					synced <- w
+				}
 			}
 		}
 	}()

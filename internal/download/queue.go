@@ -706,13 +706,7 @@ func (e *Engine) settle(w *write, now <-chan struct{}) error {
 	q, stop := &e.writes, w.ctx.Done()
 	hasten := func() {
 		now = nil
-		q.mu.Lock()
-		w.urgent = true
-		q.mu.Unlock()
-		select {
-		case q.hurry <- struct{}{}:
-		default:
-		}
+		q.hasten(w)
 	}
 	for mine := false; !mine; {
 		select {
@@ -758,6 +752,17 @@ func (e *Engine) settle(w *write, now <-chan struct{}) error {
 	}
 	e.commit(w)
 	return <-w.done
+}
+
+// hasten makes w urgent, because something waits for it.
+func (q *writes) hasten(w *write) {
+	q.mu.Lock()
+	w.urgent = true
+	q.mu.Unlock()
+	select {
+	case q.hurry <- struct{}{}:
+	default:
+	}
 }
 
 func (q *writes) pressing() bool {
