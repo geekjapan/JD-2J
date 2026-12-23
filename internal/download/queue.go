@@ -149,17 +149,15 @@ func Open(dir string, opt Options) (*Engine, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	path := filepath.ToSlash(filepath.Join(s.dir, privateDir, "queue.db"))
-	if runtime.GOOS == "windows" {
-		path = "/" + path
-	}
-	u := url.URL{Scheme: "file", Path: path}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
-	base, err := sqlite.NewConnector(u.String() + "?_txlock=exclusive&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
-	if err != nil {
+	const options = "?_txlock=exclusive&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_pragma="
+	base, err := s.connect("queue.db", options+"busy_timeout(5000)")
+	alone, ae := s.connect("queue.db", options+"locking_mode(EXCLUSIVE)")
+	if err != nil || ae != nil {
 		return nil, ErrDisk
 	}
-	e := &Engine{storage: s, db: sql.OpenDB(connector{base}), reads: sql.OpenDB(connector{base}), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	queue := connector{base, alone}
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
 	db := e.db
 	defer func() {
 		if !ok {
@@ -196,17 +194,62 @@ func Open(dir string, opt Options) (*Engine, error) {
 	return e, nil
 }
 
-type connector struct{ driver.Connector }
+func (s *storage) connect(file, options string) (driver.Connector, error) {
+	path := filepath.ToSlash(filepath.Join(s.dir, privateDir, file))
+	if runtime.GOOS == "windows" {
+		path = "/" + path
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	return sqlite.NewConnector(u.String() + options)
+}
 
-// Connect applies the rollback journal, which belongs to a connection. A write-ahead log belongs to the file
-// and is left to the daemon that chose it.
+type connector struct {
+	driver.Connector
+	alone driver.Connector // Keeps every other process out.
+}
+
+// Connect leaves a write-ahead log to the daemon that chose it. If the storage has no shared memory for one, as
+// after a move of a killed daemon's queue, it returns the queue to the rollback journal. SQLite reads a log
+// without shared memory only while no other process has the queue open.
 func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
-	conn, err := c.Connector.Connect(ctx)
+	conn, err := journaled(ctx, c.Connector, false)
+	if !memoryFault(err) {
+		return conn, err
+	}
+	// Two such connections would block each other for as long as they wait, so close each one before a retry.
+	undo := whileBusy(func() error {
+		conn, err := journaled(ctx, c.alone, true)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	})
+	if undo != nil {
+		return nil, err
+	}
+	return journaled(ctx, c.Connector, false)
+}
+
+func memoryFault(err error) bool {
+	var cause *sqlite.Error
+	if !errors.As(err, &cause) {
+		return false
+	}
+	switch cause.Code() {
+	case sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_IOERR_SHMSIZE, sqlite3.SQLITE_IOERR_SHMLOCK, sqlite3.SQLITE_IOERR_SHMMAP:
+		return true
+	}
+	return false
+}
+
+// journaled applies the rollback journal, which belongs to a connection, and replaces a log only if asked to.
+func journaled(ctx context.Context, c driver.Connector, replace bool) (driver.Conn, error) {
+	conn, err := c.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
 	mode, err := pragma(ctx, conn, "journal_mode")
-	if err == nil && mode != "wal" {
+	if err == nil && (mode != "wal" || replace) {
 		mode, err = pragma(ctx, conn, "journal_mode=TRUNCATE")
 		if err == nil && mode != "truncate" {
 			err = ErrDisk
@@ -240,12 +283,51 @@ func (e *Engine) shareReads() error {
 		e.snapshots.Store(true)
 		return nil
 	}
-	return e.setJournal("truncate")
+	err := e.setJournal("truncate")
+	if err != nil {
+		// A connection that has begun to use a log keeps asking for shared memory. Connect does without it.
+		e.db.SetMaxIdleConns(-1)
+		e.db.SetMaxIdleConns(1)
+		err = e.setJournal("truncate")
+	}
+	return err
 }
 
-// dropJournal reports whether the change to a write-ahead log can commit, which SQLite does by removing the
-// journal. Windows refuses that while another process that has written to the queue has it open. After a failed
-// change, processes that open the queue fail until the journal is rolled back, so try while it is empty.
+// sharesMemory writes to a log beside the queue. SQLite first asks for shared memory after the change of format has
+// committed, and from then on no process can open the queue on storage that refuses it.
+func (e *Engine) sharesMemory() bool {
+	const file = "probe.db"
+	path := filepath.Join(privateDir, file)
+	remove := func() {
+		for _, suffix := range []string{"-shm", "-wal", "-journal", ""} {
+			_ = e.root.Remove(path + suffix)
+		}
+	}
+	remove()
+	defer remove()
+	f, err := e.root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil || f.Close() != nil {
+		return false
+	}
+	base, err := e.connect(file, "?_pragma=synchronous(OFF)")
+	if err != nil {
+		return false
+	}
+	db := sql.OpenDB(base)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var mode string
+	if db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode) != nil || mode != "wal" {
+		return false
+	}
+	_, err = db.Exec("CREATE TABLE probe(id)")
+	return err == nil
+}
+
+// dropJournal reports whether the storage can hold a write-ahead log and the change to it can commit, which SQLite
+// does by removing the journal. Windows refuses that while another process that has written to the queue has it
+// open. After a failed change, processes that open the queue fail until the journal is rolled back, so try while
+// it is empty.
 func (e *Engine) dropJournal() bool {
 	tx, err := e.beginWrite()
 	if err != nil {
@@ -255,6 +337,9 @@ func (e *Engine) dropJournal() bool {
 	var mode string
 	if err = tx.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode == "wal" {
 		return err == nil
+	}
+	if !e.sharesMemory() {
+		return false
 	}
 	// SQLite removes the journal of the old mode here, and ignores a failure.
 	if tx.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode) != nil {

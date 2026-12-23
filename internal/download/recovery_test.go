@@ -1021,6 +1021,32 @@ func TestDaemonWithoutSharedMemory(t *testing.T) {
 	checkFormat(t, e, dir, false)
 }
 
+func TestSharedMemoryProbe(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	// A daemon killed during the check leaves its files.
+	for _, file := range []string{"probe.db", "probe.db-wal"} {
+		if err := os.WriteFile(filepath.Join(dir, privateDir, file), []byte("left"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !e.sharesMemory() {
+		t.Error("shared memory not found")
+	}
+	left, err := filepath.Glob(filepath.Join(dir, privateDir, "probe*"))
+	if err != nil || len(left) != 0 {
+		t.Error("files left", left, err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, privateDir, "probe.db-shm", "held"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if e.sharesMemory() {
+		t.Error("shared memory found")
+	}
+}
+
 // The queue of a killed daemon keeps its log. It has to open after a move to storage without shared memory.
 func TestLogWithoutSharedMemory(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
