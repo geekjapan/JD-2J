@@ -140,3 +140,11 @@ func TestEventsFromBothDaemons(t *testing.T) {
 		}
 	}
 }
+
+// The native window tells an empty queue from one it has not read yet, to notice the first job that ends.
+func TestQueueEmptyFromOldDaemon(t *testing.T) {
+	p, _ := daemon(t, map[string]string{"jobs": "[]\n"})
+	if q, err := p.Queue(t.Context()); err != nil || q.Jobs == nil || len(q.Jobs) != 0 {
+		t.Fatal("empty queue", q, err)
+	}
+}

@@ -175,6 +175,7 @@ func (p *Client) Queue(ctx context.Context) (download.Queue, error) {
 		}
 		p.released = true
 	}
+	q.Jobs = []download.Job{}
 	var ended []download.Job
 	size, err := p.each(ctx, func(raw json.RawMessage) error {
 		var j download.Job
