@@ -391,7 +391,11 @@ func (t *transfer) start(ctx context.Context, probe bool) error {
 					if e != nil {
 						return e
 					}
-					w, err := t.save(ctx, []block{b})
+					x, err := t.put(ctx, b)
+					var w *write
+					if err == nil {
+						w, err = t.flush(ctx, []extent{x})
+					}
 					if err == nil {
 						err = t.record(w, urgent)
 					}
@@ -491,6 +495,11 @@ type block struct {
 	data  []byte
 }
 
+type extent struct {
+	start, end int64
+	sum        [sha256.Size]byte
+}
+
 // buffers bounds the blocks that all transfers hold together, whatever the number of jobs and parts.
 // Taking one while holding a connection cannot deadlock, because saving a block needs no connection.
 type buffers struct {
@@ -525,7 +534,10 @@ func (b *buffers) give(buf []byte) {
 	}
 }
 
-// saver writes behind the connections of one transfer. Blocks that finish during a write share the next flush, and
+// A slow flush holds up a transfer once this many of its blocks wait for one. They no longer occupy buffers then.
+const maxUnsynced = 16
+
+// saver writes behind the connections of one transfer. Blocks that finish during a flush share the next one, and
 // blocks that finish during a commit share the next commit, so a slow disk gets fewer flushes instead of a slower transfer.
 type saver struct {
 	cancel context.CancelFunc
@@ -539,20 +551,29 @@ type saver struct {
 
 func (t *transfer) startSaver(ctx context.Context, cancel context.CancelFunc) *saver {
 	s := &saver{cancel: cancel, full: make(chan block, cap(t.buffers.used)), last: make(chan struct{}), saved: make(chan struct{}), done: make(chan struct{})}
-	synced := make(chan *write, cap(t.buffers.used))
+	written := make(chan extent, maxUnsynced)
+	go func() {
+		defer close(written)
+		for b := range s.full {
+			x, err := t.put(ctx, b)
+			t.buffers.give(b.data)
+			if err != nil {
+				s.fail(err)
+			} else {
+				written <- x
+			}
+		}
+	}()
+	synced := make(chan *write, maxUnsynced)
 	go func() {
 		defer close(s.saved)
 		defer close(synced)
-		for b := range s.full {
-			batch := []block{b}
-			for range len(s.full) {
-				batch = append(batch, <-s.full)
+		for x := range written {
+			batch := []extent{x}
+			for range len(written) {
+				batch = append(batch, <-written)
 			}
-			w, err := t.save(ctx, batch)
-			for _, b := range batch {
-				t.buffers.give(b.data)
-			}
-			if err != nil {
+			if w, err := t.flush(ctx, batch); err != nil {
 				s.fail(err)
 			} else {
 				synced <- w
@@ -606,23 +627,21 @@ func (s *saver) finish() error {
 	return s.failure()
 }
 
-// save makes the blocks durable and adds them to the next commit.
-func (t *transfer) save(ctx context.Context, batch []block) (*write, error) {
+// put leaves the block to the file system. Only its flush makes it count.
+func (t *transfer) put(ctx context.Context, b block) (extent, error) {
+	if ctx.Err() != nil {
+		return extent{}, ctx.Err()
+	}
+	if n, err := t.file.WriteAt(b.data, b.start); err != nil || n != len(b.data) {
+		return extent{}, ErrDisk
+	}
+	return extent{b.start, b.start + int64(len(b.data)), sha256.Sum256(b.data)}, t.point("after-write")
+}
+
+// flush makes written blocks durable and adds them to the next commit.
+func (t *transfer) flush(ctx context.Context, batch []extent) (*write, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
-	}
-	var rows []any
-	for _, b := range batch {
-		n, err := t.file.WriteAt(b.data, b.start)
-		if err != nil || n != len(b.data) {
-			return nil, ErrDisk
-		}
-		sum := sha256.Sum256(b.data)
-		t.sums[b.start] = sum
-		rows = append(rows, t.job.ID, b.start, b.start+int64(n), hex.EncodeToString(sum[:]))
-	}
-	if err := t.point("after-write"); err != nil {
-		return nil, err
 	}
 	if t.file.Sync() != nil {
 		return nil, ErrDisk
@@ -632,6 +651,11 @@ func (t *transfer) save(ctx context.Context, batch []block) (*write, error) {
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	var rows []any
+	for _, x := range batch {
+		t.sums[x.start] = x.sum
+		rows = append(rows, t.job.ID, x.start, x.end, hex.EncodeToString(x.sum[:]))
 	}
 	query := "INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)" + strings.Repeat(",(?,?,?,?)", len(batch)-1)
 	return t.enlist(context.WithoutCancel(ctx), query, rows...), nil
