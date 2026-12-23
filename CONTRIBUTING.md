@@ -38,6 +38,8 @@ go test -run '^TestJSONLoadBoundaries$' -bench '^BenchmarkLoad$' -benchmem -cpu=
 
 [負荷試験](scripts/test/load.py)、[帯域試験](scripts/test/rate.py)、[旧版への復旧試験](scripts/test/recovery.py)は CI に含めず、画面試験と同じ環境で単独に実行する。復旧試験には、checkout の外に取り出した旧版のパスを渡す。[測定結果と手順](docs/verification/POST-M21.md)を参照。
 
+[名前の試験](scripts/test/names.py)は、通常版のネイティブ画面を AT-SPI で読み、ボタン、入力欄、キューの行が支援技術へ伝える名前と説明を判定する。Linux 専用で、CI には含めない。GTK のビルド環境に加え、Ubuntu では `python3-gi`、`gir1.2-atspi-2.0`、`at-spi2-core`、`dbus-daemon` を導入する。`gi` は OS の Python に入るため、`xvfb-run -a /usr/bin/python3 scripts/test/names.py` と絶対パスで実行する。専用の D-Bus を自分で起動し、利用者のデスクトップには接続しない。読み上げの音声と、macOS・Windows の画面は対象外。
+
 [M0 の回帰検査](scripts/test/check.py) は Python のコンパイル、合成データの単体・統合テスト、Java の警告をエラー扱いにした解析ツールのコンパイル、候補抽出・変換の成功と拒否、文書のリンクと依存関係を検査する。続いて CGO と Go workspace を無効にし、gofmt、モジュール照合、go vet、go test、依存ファイルの差分を検査する。POSIX 以外では非公開台帳の作成を拒否することを試す。
 
 追加の静的解析はリポジトリ直下から実行する。GitHub の認証、実サイト、リリース用の鍵は不要。govulncheck は公開の脆弱性データベースを参照する。
