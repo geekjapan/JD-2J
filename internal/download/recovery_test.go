@@ -888,6 +888,61 @@ func TestReaderSignal(t *testing.T) {
 	})
 }
 
+// Requests that follow each other closely leave gaps far shorter than any polling interval.
+func TestWorkerTurn(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	worker := openTest(t, dir, srv, Options{})
+	control := openTest(t, dir, srv, Options{})
+	j := add(t, worker, Spec{URL: srv.URL, Name: "crowded"})
+	busy := func() error {
+		f, err := control.controlLock(t.Context())
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		tx, err := control.beginWrite()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		time.Sleep(150 * time.Millisecond)
+		return nil
+	}
+	stop, started, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		err := busy()
+		close(started)
+		for err == nil {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+				err = busy()
+			}
+		}
+		done <- err
+	}()
+	<-started
+	for range 5 {
+		start := time.Now()
+		if err := worker.change("UPDATE jobs SET priority=1-priority WHERE id=?", j.ID); err != nil {
+			t.Error("worker failed behind control requests", err)
+			break
+		}
+		if wait := time.Since(start); wait > 2*time.Second {
+			t.Error("worker waited for", wait)
+			break
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestControlSignal(t *testing.T) {
 	if dir := os.Getenv("JD2J_TEST_CONTROL_DIR"); dir != "" {
 		e, err := Open(dir, Options{})
