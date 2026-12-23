@@ -724,6 +724,32 @@ func TestSlowFlushesFitTheLimit(t *testing.T) {
 	}
 }
 
+// A disk that stops for most of a second in the middle of a file must not stop the network.
+func TestStalledFlushKeepsReading(t *testing.T) {
+	const rate = 16 << 20
+	data := make([]byte, 32*blockSize)
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{BytesPerSecond: rate})
+		served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, data, `"a"`) })
+		var syncs atomic.Int32
+		e.fault = func(phase string) error {
+			if phase == "after-sync" && syncs.Add(1) == 8 {
+				time.Sleep(900 * time.Millisecond)
+			}
+			return nil
+		}
+		add(t, e, Spec{URL: "https://example.invalid/", Name: "file"})
+		start := time.Now()
+		if err := e.Run(t.Context(), ""); err != nil {
+			t.Fatal(err)
+		}
+		if used := float64(len(data)) / time.Since(start).Seconds() / rate; syncs.Load() < 8 || used < 0.9 || used > 1.0001 {
+			t.Fatalf("used %.3f of the limit", used)
+		}
+	})
+}
+
 // A change that another commit included must not wait for a commit of its own.
 func TestCommittedChangeReturnsAtOnce(t *testing.T) {
 	dir := private(t)
