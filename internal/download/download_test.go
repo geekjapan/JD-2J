@@ -256,63 +256,68 @@ func TestRestartAtCommitBoundaries(t *testing.T) {
 			}
 			return nil
 		}
+		if os.Getenv("JD2J_TEST_WORKER") == "daemon" {
+			t.Fatalf("crash point not reached: %v", e.Watch(t.Context(), func(context.Context) error { return nil }, nil))
+		}
 		t.Fatalf("crash point not reached: %v", e.Run(t.Context(), ""))
 	}
-	for _, point := range []string{"after-invalidate", "after-reset", "after-write", "after-sync", "after-checkpoint", "before-link", "after-pin", "after-link", "after-complete"} {
-		t.Run(point, func(t *testing.T) {
-			var count atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); serveRange(w, r, payload, `"a"`) }))
-			defer srv.Close()
-			dir := private(t)
-			e := openTest(t, dir, srv, Options{})
-			j := add(t, e, Spec{URL: srv.URL, Name: "out", SHA256: hash(payload)})
-			if err := os.WriteFile(filepath.Join(dir, stageName(j.ID)), bytes.Repeat([]byte{0xff}, len(payload)+17), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := e.Close(); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRestartAtCommitBoundaries$")
-			cmd.Env = append(os.Environ(), "JD2J_TEST_DIR="+dir, "JD2J_TEST_ORIGIN="+srv.URL, "JD2J_TEST_CRASH_POINT="+point)
-			out, err := cmd.CombinedOutput()
-			var ex *exec.ExitError
-			if !errors.As(err, &ex) || ex.ExitCode() != 75 {
-				t.Fatalf("%s: %s %v", point, out, err)
-			}
-			e = openTest(t, dir, srv, Options{})
-			before := count.Load()
-			broken := point == "after-write" || point == "after-sync" || point == "after-invalidate" || point == "after-reset"
-			if broken && state(t, e, j.ID, "running").Received != 0 {
-				t.Fatal("checkpoint ahead of bytes")
-			}
-			if point == "after-checkpoint" {
-				if state(t, e, j.ID, "running").Received != blockSize {
-					t.Fatal("missing durable block")
-				}
-				f, err := os.OpenFile(filepath.Join(dir, stageName(j.ID)), os.O_WRONLY, 0600)
-				if err != nil {
+	for _, worker := range []string{"run", "daemon"} {
+		for _, point := range []string{"after-invalidate", "after-reset", "after-write", "after-sync", "after-checkpoint", "before-link", "after-pin", "after-link", "after-complete"} {
+			t.Run(worker+"/"+point, func(t *testing.T) {
+				var count atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); serveRange(w, r, payload, `"a"`) }))
+				defer srv.Close()
+				dir := private(t)
+				e := openTest(t, dir, srv, Options{})
+				j := add(t, e, Spec{URL: srv.URL, Name: "out", SHA256: hash(payload)})
+				if err := os.WriteFile(filepath.Join(dir, stageName(j.ID)), bytes.Repeat([]byte{0xff}, len(payload)+17), 0600); err != nil {
 					t.Fatal(err)
 				}
-				_, err = f.Write([]byte("bad"))
-				if err != nil {
+				if err := e.Close(); err != nil {
 					t.Fatal(err)
 				}
-				f.Close()
-			}
-			for range 2 {
-				if err := e.Run(t.Context(), ""); err != nil {
-					t.Fatal(err)
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRestartAtCommitBoundaries$")
+				cmd.Env = append(os.Environ(), "JD2J_TEST_DIR="+dir, "JD2J_TEST_ORIGIN="+srv.URL, "JD2J_TEST_CRASH_POINT="+point, "JD2J_TEST_WORKER="+worker)
+				out, err := cmd.CombinedOutput()
+				var ex *exec.ExitError
+				if !errors.As(err, &ex) || ex.ExitCode() != 75 {
+					t.Fatalf("%s: %s %v", point, out, err)
 				}
-			}
-			if !broken && point != "after-checkpoint" && count.Load() != before {
-				t.Fatal("unnecessary download after crash")
-			}
-			assertFile(t, dir, j.Name, payload)
-			if state(t, e, j.ID, "complete").SHA256 != hash(payload) {
-				t.Fatal("wrong hash")
-			}
-			absent(t, filepath.Join(dir, stageName(j.ID)))
-		})
+				e = openTest(t, dir, srv, Options{})
+				before := count.Load()
+				broken := point == "after-write" || point == "after-sync" || point == "after-invalidate" || point == "after-reset"
+				if broken && state(t, e, j.ID, "running").Received != 0 {
+					t.Fatal("checkpoint ahead of bytes")
+				}
+				if point == "after-checkpoint" {
+					if state(t, e, j.ID, "running").Received != blockSize {
+						t.Fatal("missing durable block")
+					}
+					f, err := os.OpenFile(filepath.Join(dir, stageName(j.ID)), os.O_WRONLY, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = f.Write([]byte("bad"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.Close()
+				}
+				for range 2 {
+					if err := e.Run(t.Context(), ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !broken && point != "after-checkpoint" && count.Load() != before {
+					t.Fatal("unnecessary download after crash")
+				}
+				assertFile(t, dir, j.Name, payload)
+				if state(t, e, j.ID, "complete").SHA256 != hash(payload) {
+					t.Fatal("wrong hash")
+				}
+				absent(t, filepath.Join(dir, stageName(j.ID)))
+			})
+		}
 	}
 }
 

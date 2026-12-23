@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/filename"
@@ -51,6 +53,8 @@ type Job struct {
 type Engine struct {
 	*storage
 	db        *sql.DB
+	reads     *sql.DB
+	snapshots atomic.Bool
 	opt       Options
 	client    *http.Client
 	slots     chan struct{}
@@ -149,18 +153,22 @@ func Open(dir string, opt Options) (*Engine, error) {
 	}
 	u := url.URL{Scheme: "file", Path: path}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
-	db, err := sql.Open("sqlite", u.String()+"?_txlock=exclusive&_pragma=busy_timeout(5000)&_pragma=journal_mode(TRUNCATE)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
+	base, err := sqlite.NewConnector(u.String() + "?_txlock=exclusive&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, ErrDisk
 	}
+	e := &Engine{storage: s, db: sql.OpenDB(connector{base}), reads: sql.OpenDB(connector{base}), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	db := e.db
 	defer func() {
 		if !ok {
 			db.Close()
+			e.reads.Close()
 		}
 	}()
 	db.SetMaxOpenConns(1)
+	e.reads.SetMaxOpenConns(2)
 	var v int
-	if db.QueryRow("PRAGMA user_version").Scan(&v) != nil {
+	if e.patient(func() error { return db.QueryRow("PRAGMA user_version").Scan(&v) }) != nil {
 		return nil, ErrDisk
 	}
 	if v < 0 || v > 3 {
@@ -179,12 +187,96 @@ func Open(dir string, opt Options) (*Engine, error) {
 	if err != nil || ae != nil || !os.SameFile(actual, named) {
 		return nil, ErrName
 	}
-	e := &Engine{storage: s, db: db, opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
 	if err = e.prepareHistory(); err != nil {
 		return nil, err
 	}
 	ok = true
 	return e, nil
+}
+
+type connector struct{ driver.Connector }
+
+// Connect applies the rollback journal, which belongs to a connection. A write-ahead log belongs to the file
+// and is left to the daemon that chose it.
+func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := pragma(ctx, conn, "journal_mode")
+	if err == nil && mode != "wal" {
+		mode, err = pragma(ctx, conn, "journal_mode=TRUNCATE")
+		if err == nil && mode != "truncate" {
+			err = ErrDisk
+		}
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func pragma(ctx context.Context, conn driver.Conn, text string) (string, error) {
+	rows, err := conn.(driver.QueryerContext).QueryContext(ctx, "PRAGMA "+text, nil)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	value := make([]driver.Value, 1)
+	if err = rows.Next(value); err != nil {
+		return "", err
+	}
+	return fmt.Sprint(value[0]), nil
+}
+
+// shareReads gives readers the last commit while the next one is written. Under a rollback journal each commit
+// locks them out for five flushes. If the change fails, as on storage without shared memory, readers wait as before.
+func (e *Engine) shareReads() {
+	var mode string
+	err := e.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
+	e.reads.SetMaxIdleConns(2)
+	e.snapshots.Store(err == nil && mode == "wal")
+}
+
+// restoreJournal puts the queue back into the format that released versions use. If another process still
+// reads it, the log stays and the next daemon to stop removes it. Commits are durable in both formats.
+func (e *Engine) restoreJournal() {
+	if !e.snapshots.Swap(false) {
+		return
+	}
+	e.reads.SetMaxIdleConns(-1)
+	var mode string
+	_ = e.db.QueryRow("PRAGMA journal_mode=TRUNCATE").Scan(&mode)
+}
+
+// read runs a query on the snapshot connections of a running daemon, or on the writer's connection.
+func (e *Engine) read(query func(*sql.DB) error) error {
+	if e.snapshots.Load() {
+		return query(e.reads)
+	}
+	return e.patient(func() error { return query(e.db) })
+}
+
+// patient asks the workers of every process to pause if a read has to wait. SQLite only polls for the lock,
+// at most ten times a second, while workers release it for about a millisecond between commits.
+func (e *Engine) patient(read func() error) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	timer := time.AfterFunc(50*time.Millisecond, func() {
+		defer close(done)
+		if f, err := e.controlLock(ctx); err == nil {
+			<-ctx.Done()
+			f.Close()
+		}
+	})
+	defer func() {
+		cancel()
+		if !timer.Stop() {
+			<-done
+		}
+	}()
+	return read()
 }
 
 func (opt Options) directClient(confirmed *url.URL) *http.Client {
@@ -196,7 +288,7 @@ func (opt Options) directClient(confirmed *url.URL) *http.Client {
 
 func (e *Engine) Close() error {
 	e.client.CloseIdleConnections()
-	return errors.Join(e.db.Close(), e.root.Close())
+	return errors.Join(e.reads.Close(), e.db.Close(), e.root.Close())
 }
 
 // A confirmed direct transfer remains origin-bound across process restarts.
@@ -292,9 +384,20 @@ func scan(row interface{ Scan(...any) error }) (Job, error) {
 	return j, nil
 }
 
-func (e *Engine) Get(id string) (Job, error) { return scan(e.db.QueryRow(jobColumns+"WHERE id=?", id)) }
-func (e *Engine) List() ([]Job, error) {
-	return collect(e.db.Query(jobColumns + "ORDER BY created,id"))
+func (e *Engine) Get(id string) (j Job, err error) {
+	err = e.read(func(db *sql.DB) error {
+		j, err = scan(db.QueryRow(jobColumns+"WHERE id=?", id))
+		return err
+	})
+	return j, err
+}
+
+func (e *Engine) List() (jobs []Job, err error) {
+	err = e.read(func(db *sql.DB) error {
+		jobs, err = collect(db.Query(jobColumns + "ORDER BY created,id"))
+		return err
+	})
+	return jobs, err
 }
 
 func (e *Engine) change(query string, args ...any) error {
@@ -529,6 +632,8 @@ func (e *Engine) Watch(ctx context.Context, ready func(context.Context) error, s
 	if ready == nil {
 		return ErrState
 	}
+	e.shareReads()
+	defer e.restoreJournal()
 	return e.drain(ctx, "", ready, shutdown)
 }
 
