@@ -236,10 +236,11 @@ func memoryFault(err error) bool {
 		return false
 	}
 	switch cause.Code() {
-	case sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_IOERR_SHMSIZE, sqlite3.SQLITE_IOERR_SHMLOCK, sqlite3.SQLITE_IOERR_SHMMAP:
+	case sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_IOERR_SHMSIZE, sqlite3.SQLITE_IOERR_SHMLOCK, sqlite3.SQLITE_IOERR_SHMMAP:
 		return true
 	}
-	return false
+	// The reason, where SQLite knows one, is in the higher bits.
+	return cause.Code()&255 == sqlite3.SQLITE_CANTOPEN
 }
 
 // journaled applies the rollback journal, which belongs to a connection, and replaces a log only if asked to.
