@@ -966,6 +966,89 @@ func TestUnfinishedJournalChange(t *testing.T) {
 	state(t, peer, j.ID, "queued")
 }
 
+// refuseMemory stops SQLite from opening the shared memory of a database until release, as some network shares do.
+func refuseMemory(t *testing.T, dir, file string) (release func()) {
+	t.Helper()
+	path := filepath.Join(dir, privateDir, file+"-shm")
+	var err error
+	if runtime.GOOS == "windows" {
+		err = os.Mkdir(path, 0700)
+	} else {
+		err = os.Symlink("held", path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// A write-ahead log needs shared memory, which SQLite first asks for after the change of format has committed.
+func TestDaemonWithoutSharedMemory(t *testing.T) {
+	dir := private(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "shared"})
+	if _, err := e.Control(j.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	release := refuseMemory(t, dir, "queue.db")
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ready, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- e.Watch(ctx, func(context.Context) error { close(ready); return nil }, nil) }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatal("daemon did not start", err)
+	}
+	if err := e.change("UPDATE jobs SET priority=7 WHERE id=?", j.ID); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	checkFormat(t, e, dir, false)
+	if got := state(t, e, j.ID, "paused").Priority; got != 7 {
+		t.Error("commit not visible", got)
+	}
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal("daemon failed", err)
+	}
+	checkFormat(t, e, dir, false)
+}
+
+// The queue of a killed daemon keeps its log. It has to open after a move to storage without shared memory.
+func TestLogWithoutSharedMemory(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	from, to := private(t), private(t)
+	killed := openTest(t, from, srv, Options{})
+	if err := killed.shareReads(); err != nil {
+		t.Fatal(err)
+	}
+	defer killed.restoreJournal()
+	j := add(t, killed, Spec{URL: srv.URL, Name: "logged"})
+	e := openTest(t, to, srv, Options{})
+	e.db.SetMaxIdleConns(-1)
+	for _, file := range []string{"queue.db", "queue.db-wal"} {
+		data, err := os.ReadFile(filepath.Join(from, privateDir, file))
+		if err != nil || len(data) == 0 {
+			t.Fatal("no log to move", file, err)
+		}
+		if err = os.WriteFile(filepath.Join(to, privateDir, file), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := refuseMemory(t, to, "queue.db")
+	state(t, e, j.ID, "queued")
+	release()
+	checkFormat(t, e, to, false)
+}
+
 // SQLite does not wait for another writer when it changes the format.
 func TestJournalChangeWaits(t *testing.T) {
 	dir := private(t)
