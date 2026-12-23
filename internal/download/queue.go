@@ -170,15 +170,22 @@ func Open(dir string, opt Options) (*Engine, error) {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	// Selecting the journal mode below rewrites a WAL database. Look at the file first without locks or side
-	// files, and refuse a newer one untouched. The writable connection reads the authoritative version again.
-	look := "?immutable=1"
-	// That mode ignores a log left by a crash, which may hold the version. A read-only connection includes the log.
+	// Opening a WAL database to write folds the log into it, even if nothing is written. Look at the version first
+	// without locks or side files, and refuse a newer queue untouched. The writable connection reads it again.
+	looks := []string{"immutable=1"}
+	// That mode ignores the log of a running or killed daemon, which may hold the version. Read the log too, and
+	// keep its index in memory if no process is using it. Without an index file, SQLite has to create one.
 	if log, err := s.root.Lstat(dbPath + "-wal"); err == nil && log.Size() > 0 {
-		look = "?mode=ro"
+		looks = []string{"mode=ro&readonly_shm=1", "mode=ro"}
 	}
-	if err := s.checkVersion(look); errors.Is(err, ErrVersion) {
-		return nil, err
+	for _, look := range looks {
+		err := s.checkVersion("?" + look)
+		if errors.Is(err, ErrVersion) {
+			return nil, err
+		}
+		if err == nil {
+			break
+		}
 	}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.
 	const options = "?_txlock=exclusive&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_pragma="
