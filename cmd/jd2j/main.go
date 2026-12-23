@@ -229,7 +229,7 @@ func explain(err error) string {
 	case "collision":
 		return err.Error() + ". Choose another -name. The existing file or job is unchanged."
 	case "integrity":
-		return err.Error() + ". Check -size, -sha256 and the source, then cancel the failed job and add it again."
+		return err.Error() + ". Check -size, -sha256 and the source. If a failed job holds the name, cancel it before adding it again."
 	case "unavailable":
 		return err.Error() + ". The source did not answer properly and no retries remain. Resume the job and run it later."
 	}

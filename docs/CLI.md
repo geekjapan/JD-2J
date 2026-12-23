@@ -30,7 +30,7 @@ jd2j cancel -dir downloads JOB_ID
 - `get` は登録とそのジョブの実行、`run [ID]` は指定したジョブか開始時のキューを処理して終了する。`-watch` はキューを繰り返し取得する。`-batch` は標準入力の `run` 行ごとに処理し、処理開始からワーカーが待機に戻るまでのナノ秒を出力する。入力終了で停止する。
 - 1つの保存先に同時に起動できるワーカーは1つ。優先度は −10〜10。1回の取得分を優先度の高い順に、同順位は古い順に実行する。実行中の追加は次回分に回る。
 - `pausing` と `cancelling` は停止要求の受付。`paused` と `cancelled` が停止後の状態。`resume` は一時停止または失敗したジョブを再登録する。常駐していなければ `run` を再度起動する。`publishing` は検証済みファイルの確定中で制御を受け付けない。強制終了後は次の `run` で照合する。名前の衝突で `failed` になった場合は保存先を確認し、既存ファイルを保持したまま別名で登録できる。
-- 失敗すると、標準エラー出力に原因と次の操作を示し、終了コード1で終わる。`destination already exists` は保存名の衝突、`content verification failed` はサイズか SHA-256 の不一致、`HTTP 503` などの 429・5xx と `transfer interrupted` は再試行を打ち切った状態。JSON の `error` には原因の文だけを入れる。
+- 失敗すると、標準エラー出力に原因と次の操作を示し、終了コード1で終わる。`destination already exists` は保存名の衝突、`content verification failed` はサイズか SHA-256 の不一致、`HTTP 503` などの 429・5xx と `transfer interrupted` は再試行を打ち切った状態。`source connection rejected` は証明書を検証できない場合など、再試行しない接続の失敗。JSON の `error` には原因の文だけを入れる。
 - `queue schema N, supported up to M` は、より新しい版が保存した DB を開いたことを示す。DB は変更しない。[復旧手順](BETA.md#異常時の復旧)に従う。
 - `-size` はバイト数、`-sha256` は期待値の16進表記。未指定の場合もサイズ・区間を検査し SHA-256 を記録する。信頼できる期待値を別経路で確認しない場合、提供者の真正性や内容の安全性は判定できない。自動実行はしない。
 

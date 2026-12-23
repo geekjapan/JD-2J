@@ -113,7 +113,8 @@ func request(ctx context.Context, client *http.Client, raw string, start, end in
 			errors.As(err, &netErr) && netErr.Timeout() || errors.As(err, &op) && (op.Op == "read" || op.Op == "write" || op.Op == "dial") {
 			return nil, &retryable{ErrTransfer, 0}
 		}
-		return nil, ErrTransfer
+		// An untrusted certificate or a reply that is not HTTP. Waiting does not repair it.
+		return nil, ErrConnect
 	}
 	if retryStatus(resp.StatusCode) {
 		resp.Body.Close()

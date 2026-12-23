@@ -150,7 +150,7 @@ func failureText(j download.Job) string {
 	case "collision":
 		return "保存名が重複。中止し、別の名前で登録し直してください。"
 	case "integrity":
-		return "ハッシュ・サイズ不一致。値を確認し、登録し直してください。"
+		return "ハッシュ・サイズ不一致。中止し、値を確認して再登録を。"
 	case "unavailable":
 		return fmt.Sprintf("配信元エラー、再試行 %d 回で打切り。後で再開してください。", j.Retries)
 	}

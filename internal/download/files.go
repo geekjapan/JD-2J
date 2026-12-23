@@ -21,6 +21,7 @@ var (
 	ErrCollision = errors.New("destination already exists")
 	ErrIntegrity = errors.New("content verification failed")
 	ErrTransfer  = errors.New("transfer interrupted")
+	ErrConnect   = errors.New("source connection rejected")
 	ErrProtocol  = errors.New("unexpected response")
 	ErrChanged   = errors.New("representation changed")
 	ErrDisk      = errors.New("local storage failed")
@@ -29,7 +30,7 @@ var (
 	ErrVersion   = errors.New("this queue was saved by a newer JD-2J, use that version or restore the backup made before the update")
 )
 
-// Reason classifies a stored failure for clients. The stored text is the same in every release,
+// Reason classifies a stored failure for clients. Every release has stored these texts,
 // so queues written by older ones need no migration. Anything unknown is a plain transfer failure.
 func Reason(failure string) string {
 	switch failure {

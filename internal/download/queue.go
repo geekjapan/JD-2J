@@ -172,7 +172,12 @@ func Open(dir string, opt Options) (*Engine, error) {
 	}
 	// Selecting the journal mode below rewrites a WAL database. Look at the file first without locks or side
 	// files, and refuse a newer one untouched. The writable connection reads the authoritative version again.
-	if err := s.checkVersion("?immutable=1"); errors.Is(err, ErrVersion) {
+	look := "?immutable=1"
+	// That mode ignores a log left by a crash, which may hold the version. A read-only connection includes the log.
+	if log, err := s.root.Lstat(dbPath + "-wal"); err == nil && log.Size() > 0 {
+		look = "?mode=ro"
+	}
+	if err := s.checkVersion(look); errors.Is(err, ErrVersion) {
 		return nil, err
 	}
 	// All Begin calls are writers. Acquire the reader barrier before validating deadlines.

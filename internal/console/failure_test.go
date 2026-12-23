@@ -15,7 +15,7 @@ func TestStoredFailureReasons(t *testing.T) {
 		"destination already exists": "collision", "content verification failed": "integrity",
 		"HTTP 503": "unavailable", "HTTP 429": "unavailable", "transfer interrupted": "unavailable",
 		"HTTP 404": "transfer", "HTTP 5030": "transfer", "HTTP 503 https://download.invalid/PRIVATE": "transfer",
-		"unexpected response": "transfer", "context deadline exceeded": "transfer", "written by a later release": "transfer",
+		"unexpected response": "transfer", "source connection rejected": "transfer", "context deadline exceeded": "transfer", "written by a later release": "transfer",
 	}
 	for _, setup := range []string{"", "DROP TABLE withheld; PRAGMA user_version=2"} {
 		dir := privateDir(t)
