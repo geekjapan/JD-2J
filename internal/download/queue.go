@@ -56,18 +56,19 @@ type Job struct {
 
 type Engine struct {
 	*storage
-	db          *sql.DB
-	reads       *sql.DB
-	snapshots   atomic.Bool
-	opt         Options
-	client      *http.Client
-	slots       chan struct{}
-	next        chan struct{}
-	added       chan struct{}
-	limiter     limiter
-	checkpoints checkpoints
-	fault       func(string) error
-	wrapStage   func(*os.File) stage
+	db        *sql.DB
+	reads     *sql.DB
+	snapshots atomic.Bool
+	opt       Options
+	client    *http.Client
+	slots     chan struct{}
+	next      chan struct{}
+	added     chan struct{}
+	limiter   limiter
+	buffers   buffers
+	writes    writes
+	fault     func(string) error
+	wrapStage func(*os.File) stage
 }
 
 const schema = `
@@ -260,7 +261,10 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrDisk
 	}
 	queue := connector{base, alone}
-	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), added: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond}}
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), added: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond},
+		buffers: buffers{used: make(chan struct{}, opt.Connections+spareBuffers)},
+		writes:  writes{turn: make(chan struct{}, 1), hurry: make(chan struct{}, 1)},
+	}
 	db := e.db
 	defer func() {
 		if !ok {
@@ -653,21 +657,135 @@ func (e *Engine) change(query string, args ...any) error {
 }
 
 func (e *Engine) changeContext(ctx context.Context, query string, args ...any) error {
-	tx, err := e.turn(ctx)
-	if err != nil {
-		return err
+	return e.write(ctx, urgent, query, args...)
+}
+
+// writes gathers the changes of all jobs for one commit.
+type writes struct {
+	mu    sync.Mutex
+	queue []*write
+	turn  chan struct{}
+	hurry chan struct{}
+	ended time.Time
+	took  time.Duration
+}
+
+type write struct {
+	ctx   context.Context
+	query string
+	args  []any
+	done  chan error
+}
+
+// A commit waits no longer than this for others to share it.
+const maxShare = 50 * time.Millisecond
+
+var urgent = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// write returns once the change is durable. A commit costs several flushes whatever its size, so each one waits as
+// long as the previous one took. Commits then share a slow disk with the data, and a fast one hardly waits.
+// Closing now ends the wait, for a change that holds up its job. The short rest of it lets jobs that work in step
+// share their commits. ErrState means that the change matched no row.
+func (e *Engine) write(ctx context.Context, now <-chan struct{}, query string, args ...any) error {
+	q, w := &e.writes, &write{ctx, query, args, make(chan error, 1)}
+	q.mu.Lock()
+	q.queue = append(q.queue, w)
+	q.mu.Unlock()
+	stop := ctx.Done()
+	for mine := false; !mine; {
+		select {
+		case err := <-w.done:
+			return err
+		case q.turn <- struct{}{}:
+			mine = true
+		case <-now:
+			now = nil
+			select {
+			case q.hurry <- struct{}{}:
+			default:
+			}
+		case <-stop:
+			stop = nil
+			if q.withdraw(w) {
+				return context.Cause(ctx)
+			}
+		}
 	}
+	defer func() { <-q.turn }()
+	select {
+	case <-now:
+		time.Sleep(q.took / 8)
+	case <-q.hurry:
+		time.Sleep(q.took / 8)
+	case <-stop:
+	case <-time.After(time.Until(q.ended.Add(q.took))):
+	}
+	e.commit(w)
+	return <-w.done
+}
+
+// withdraw reports whether no commit had taken the change yet.
+func (q *writes) withdraw(w *write) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := slices.Index(q.queue, w)
+	if i >= 0 {
+		q.queue = slices.Delete(q.queue, i, i+1)
+	}
+	return i >= 0
+}
+
+// commit records what has gathered by the time that the control requests let it begin. The caller holds the turn of
+// the writes. If its change w is cancelled before that, the others stay for the next caller.
+func (e *Engine) commit(w *write) {
+	q := &e.writes
+	q.mu.Lock()
+	queued := slices.Contains(q.queue, w)
+	q.mu.Unlock()
+	if !queued {
+		return // The commit before this turn included the change.
+	}
+	tx, err := e.turn(w.ctx)
+	if err != nil && w.ctx.Err() != nil && errors.Is(err, w.ctx.Err()) {
+		q.withdraw(w)
+		w.done <- context.Cause(w.ctx)
+		return
+	}
+	q.mu.Lock()
+	queue := q.queue
+	q.queue = nil
+	q.mu.Unlock()
+	results := make([]error, len(queue))
+	if err == nil {
+		start := time.Now()
+		err = apply(tx, queue, results)
+		q.ended = time.Now()
+		q.took = min(q.ended.Sub(start), maxShare)
+	}
+	for i, w := range queue {
+		if err != nil {
+			results[i] = err
+		}
+		w.done <- results[i]
+	}
+}
+
+func apply(tx *sql.Tx, queue []*write, results []error) error {
 	defer tx.Rollback()
-	r, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
-		return queryError(ctx, err)
-	}
-	n, err := r.RowsAffected()
-	if err != nil {
-		return ErrDisk
-	}
-	if n != 1 {
-		return ErrState
+	for i, w := range queue {
+		if w.ctx.Err() != nil {
+			results[i] = context.Cause(w.ctx)
+			continue
+		}
+		r, err := tx.Exec(w.query, w.args...)
+		if err != nil {
+			return ErrDisk
+		}
+		if n, err := r.RowsAffected(); err != nil {
+			return ErrDisk
+		} else if n == 0 {
+			results[i] = ErrState
+		}
 	}
 	if tx.Commit() != nil {
 		return ErrDisk
@@ -930,11 +1048,14 @@ func (e *Engine) Watch(ctx context.Context, ready func(context.Context) error, s
 
 func (e *Engine) drain(ctx context.Context, id string, ready func(context.Context) error, shutdown func()) (failure error) {
 	type result struct {
-		id  string
-		err error
+		id       string
+		received bool
+		err      error
 	}
-	active := make(map[string]bool)
-	results := make(chan result, e.opt.Jobs)
+	// A verified download only waits for its publication, so the next job starts to read meanwhile.
+	active, reading := make(map[string]bool), 0
+	limit := 2 * e.opt.Jobs
+	results := make(chan result, 2*limit)
 	ctx, cancel := context.WithCancelCause(ctx)
 	var poll <-chan time.Time
 	if ready != nil {
@@ -956,8 +1077,12 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 		if shutdown != nil {
 			shutdown()
 		}
-		for range len(active) {
-			if r := <-results; errors.Is(r.err, ErrDisk) {
+		for left := len(active); left > 0; {
+			r := <-results
+			if !r.received {
+				left--
+			}
+			if errors.Is(r.err, ErrDisk) {
 				failure = r.err
 			}
 		}
@@ -974,22 +1099,23 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 	var first error
 	// Preserve the current priority snapshot, then fill free slots without reissuing a live publish.
 	refill := func() error {
-		if poll == nil || len(ids) > 0 || len(active) >= e.opt.Jobs {
+		if poll == nil || len(ids) > 0 || reading >= e.opt.Jobs {
 			return nil
 		}
 		ids, err = e.pending(ctx, "")
-		ids = slices.DeleteFunc(ids, func(key string) bool { return active[key] })
+		ids = slices.DeleteFunc(ids, func(key string) bool { _, live := active[key]; return live })
 		return err
 	}
 	for ctx.Err() == nil {
-		for len(ids) > 0 && len(active) < e.opt.Jobs && ctx.Err() == nil {
+		for len(ids) > 0 && reading < e.opt.Jobs && len(active) < limit && ctx.Err() == nil {
 			key := ids[0]
 			ids = ids[1:]
 			active[key] = true
+			reading++
 			go func() {
-				err := e.runJob(ctx, key, stopOnDisk)
+				err := e.runJob(ctx, key, stopOnDisk, func() { results <- result{id: key, received: true} })
 				stopOnDisk(err)
-				results <- result{key, err}
+				results <- result{id: key, err: err}
 			}()
 		}
 		if poll == nil && len(active) == 0 {
@@ -1007,7 +1133,12 @@ func (e *Engine) drain(ctx context.Context, id string, ready func(context.Contex
 				return err
 			}
 		case done := <-results:
-			delete(active, done.id)
+			if active[done.id] {
+				reading--
+			}
+			if active[done.id] = false; !done.received {
+				delete(active, done.id)
+			}
 			if done.err == nil {
 				if err := refill(); err != nil {
 					return err
@@ -1063,7 +1194,7 @@ func (e *Engine) watch(ctx context.Context, id string, cancel context.CancelFunc
 	}
 }
 
-func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error)) error {
+func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error), received func()) error {
 	job, err := scan(e.db.QueryRowContext(parent, jobColumns+"WHERE id=?", id))
 	if err != nil {
 		return err
@@ -1100,6 +1231,7 @@ func (e *Engine) runJob(parent context.Context, id string, stopOnDisk func(error
 		err = monitor
 	}
 	if err == nil {
+		received()
 		job.Total = size
 		job.SHA256 = sum
 		return e.finish(parent, job)

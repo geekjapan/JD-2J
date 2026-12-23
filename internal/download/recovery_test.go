@@ -527,7 +527,7 @@ func TestUnclaimedAtShutdown(t *testing.T) {
 	defer conn.Close()
 	wait := e.db.Stats().WaitCount
 	done := make(chan error, 1)
-	go func() { done <- e.runJob(ctx, j.ID, func(error) {}) }()
+	go func() { done <- e.runJob(ctx, j.ID, func(error) {}, func() {}) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for e.db.Stats().WaitCount == wait {
 		if time.Now().After(deadline) {

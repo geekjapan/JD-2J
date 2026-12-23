@@ -845,7 +845,7 @@ func TestSharedCheckpoints(t *testing.T) {
 		for i := range failures {
 			group.Go(func() {
 				start := int64(i/len(jobs)) * blockSize
-				failures[i] = e.checkpoint([]any{jobs[i%len(jobs)], start, start + blockSize, "sum"})
+				failures[i] = e.write(t.Context(), nil, "INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", jobs[i%len(jobs)], start, start+blockSize, "sum")
 			})
 		}
 		group.Wait()
