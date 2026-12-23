@@ -770,6 +770,38 @@ func TestCommittedChangeReturnsAtOnce(t *testing.T) {
 	})
 }
 
+// The end of a job needs one flush and two commits. A commit of block records that starts shortly before must not add
+// a third, whatever the time since the last one.
+func TestEndWaitsForTwoCommits(t *testing.T) {
+	const flush, commit = 10 * time.Millisecond, 50 * time.Millisecond
+	for blocks := 9; blocks <= 12; blocks++ {
+		t.Run(strconv.Itoa(blocks), func(t *testing.T) {
+			data := make([]byte, int64(blocks)*blockSize)
+			dir := private(t)
+			synctest.Test(t, func(t *testing.T) {
+				e := openTest(t, dir, &httptest.Server{}, Options{BytesPerSecond: 16 << 20})
+				var last time.Time
+				served(e, func(int) { last = time.Now() }, func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, data, `"a"`) })
+				e.wrapStage = func(f *os.File) stage { return slowDisk{File: f, sync: flush} }
+				e.fault = func(phase string) error {
+					if phase == "before-commit" {
+						time.Sleep(commit)
+					}
+					return nil
+				}
+				add(t, e, Spec{URL: "https://example.invalid/", Name: "file"})
+				if err := e.Run(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+				// The limiter delays the last bytes after their read.
+				if took := time.Since(last); took > flush+2*commit+3*time.Millisecond {
+					t.Fatalf("ended %s after the last byte", took)
+				}
+			})
+		})
+	}
+}
+
 // No other job can share the commits of a lone one, so waiting for company would only delay it.
 func TestLoneChangeCommitsAtOnce(t *testing.T) {
 	const commit = 80 * time.Millisecond
