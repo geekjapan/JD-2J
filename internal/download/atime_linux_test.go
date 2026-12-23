@@ -70,3 +70,34 @@ func TestReadsKeepAccessTime(t *testing.T) {
 	stop()
 	<-done
 }
+
+// The attribute is for the queue. A published file keeps the inode of its working file.
+func TestPublishedFileAttribute(t *testing.T) {
+	payload := []byte("published")
+	dir := private(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, payload, `"a"`) }))
+	defer srv.Close()
+	e := openTest(t, dir, srv, Options{})
+	add(t, e, Spec{URL: srv.URL, Name: "out"})
+	marked := func(name string) bool {
+		f, err := e.root.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		flags, err := unix.IoctlGetInt(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+		if err != nil {
+			t.Skip("no file attributes here", err)
+		}
+		return flags&noAtime != 0
+	}
+	if marked(".") || !marked(privateDir) {
+		t.Skip("the attribute does not tell the queue from the destination here")
+	}
+	if err := e.Run(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if marked("out") {
+		t.Error("published file keeps the attribute of the queue")
+	}
+}
