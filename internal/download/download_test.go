@@ -632,6 +632,7 @@ func TestRateCreditsSlowWork(t *testing.T) {
 			dir := private(t)
 			synctest.Test(t, func(t *testing.T) {
 				e := openTest(t, dir, &httptest.Server{}, Options{BytesPerSecond: rate})
+				e.limiter.start()
 				start := time.Now()
 				var group sync.WaitGroup
 				for range test.readers {
@@ -647,10 +648,90 @@ func TestRateCreditsSlowWork(t *testing.T) {
 				}
 				group.Wait()
 				used := float64(test.readers) * 16 * float64(blockSize) / time.Since(start).Seconds() / rate
-				if used < 0.9 || used > 1 {
+				if used < 0.9 || used > 1.0001 {
 					t.Fatalf("used %.2f of the limit", used)
 				}
 			})
 		})
+	}
+}
+
+func TestRateAfterIdle(t *testing.T) {
+	const rate = 16 << 20
+	synctest.Test(t, func(t *testing.T) {
+		var l limiter
+		l.rate = rate
+		read := func(n int) time.Duration {
+			start := time.Now()
+			for range n {
+				if err := l.wait(t.Context(), 32<<10); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return time.Since(start).Round(time.Millisecond)
+		}
+		l.start()
+		if took := read(512); took != time.Second {
+			t.Fatalf("first second took %s", took)
+		}
+		time.Sleep(time.Minute)
+		l.start()
+		if took := read(512); took != time.Second {
+			t.Fatalf("idle time became a burst: %s", took)
+		}
+		time.Sleep(500 * time.Millisecond)
+		if took := read(512); took != time.Second-rateCredit {
+			t.Fatalf("a stall was made up by %s", time.Second-took)
+		}
+	})
+}
+
+func TestSharedCheckpoints(t *testing.T) {
+	e := openTest(t, private(t), &httptest.Server{}, Options{})
+	var jobs []string
+	for i := range 3 {
+		jobs = append(jobs, add(t, e, Spec{URL: "https://example.invalid/", Name: "file" + strconv.Itoa(i)}).ID)
+	}
+	record := func() []error {
+		var group sync.WaitGroup
+		failures := make([]error, 24)
+		for i := range failures {
+			group.Go(func() {
+				start := int64(i/len(jobs)) * blockSize
+				failures[i] = e.checkpoint([]any{jobs[i%len(jobs)], start, start + blockSize, "sum"})
+			})
+		}
+		group.Wait()
+		return failures
+	}
+	if err := errors.Join(record()...); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range jobs {
+		if j, err := e.Get(id); err != nil || j.Received != 8*blockSize {
+			t.Fatal(j, err)
+		}
+	}
+	for _, err := range record() {
+		if !errors.Is(err, ErrDisk) {
+			t.Fatal("a failed commit was reported as durable", err)
+		}
+	}
+}
+
+func TestShutdownPausesWholeTransfer(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, 2*blockSize))
+		w.(http.Flusher).Flush()
+		cancel(ErrDisk)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	j := add(t, e, Spec{URL: srv.URL, Name: "output"})
+	_ = e.Run(ctx, "")
+	if j = state(t, e, j.ID, "paused"); j.Failure != "" {
+		t.Fatal(j.Failure)
 	}
 }

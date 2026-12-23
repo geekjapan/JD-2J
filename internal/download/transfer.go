@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +18,16 @@ import (
 
 const blockSize = int64(1 << 20)
 
+// Time the transfers lose to disk and timers is made up by later reads, up to this long.
+const rateCredit = 50 * time.Millisecond
+
+// One connection needs this many blocks to keep reading while two others wait for the disk.
+const minBuffers = 3
+
 type limiter struct {
-	gate chan struct{}
+	mu   sync.Mutex
 	rate int64
+	next time.Time
 }
 
 func delay(ctx context.Context, d time.Duration) error {
@@ -35,17 +43,30 @@ func delay(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
+
+// start keeps an idle engine from beginning with a burst.
+func (l *limiter) start() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now := time.Now(); l.next.Before(now.Add(-rateCredit)) {
+		l.next = now
+	}
+}
+
+// wait keeps one schedule for all transfers. Waiting per read would add every late timer and slow write to the total.
 func (l *limiter) wait(ctx context.Context, n int) error {
 	if l.rate == 0 || n == 0 {
 		return ctx.Err()
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case l.gate <- struct{}{}:
+	l.mu.Lock()
+	now := time.Now()
+	if earliest := now.Add(-rateCredit); l.next.Before(earliest) {
+		l.next = earliest
 	}
-	defer func() { <-l.gate }()
-	return delay(ctx, time.Duration(n)*time.Second/time.Duration(l.rate))
+	l.next = l.next.Add(time.Duration(n) * time.Second / time.Duration(l.rate))
+	pause := l.next.Sub(now)
+	l.mu.Unlock()
+	return delay(ctx, pause)
 }
 
 type pacedReader struct {
@@ -121,6 +142,7 @@ func (e *Engine) download(ctx context.Context, j Job) (length int64, checksum st
 		t.client = e.opt.directClient(u)
 		defer t.client.CloseIdleConnections()
 	}
+	t.limiter.start()
 	f, err := e.openStage(j.ID, true)
 	if err != nil {
 		return 0, "", err
@@ -276,7 +298,11 @@ func (t *transfer) start(ctx context.Context, probe bool) error {
 					if err = t.reset(rep); err != nil {
 						return err
 					}
-					return t.block(ctx, r, 0, end)
+					data, err := t.block(ctx, r, 0, end, make([]byte, end+1))
+					if err != nil {
+						return err
+					}
+					return t.save(ctx, []block{{0, data}})
 				default:
 					return fmt.Errorf("HTTP %d", r.StatusCode)
 				}
@@ -290,18 +316,36 @@ func (t *transfer) start(ctx context.Context, probe bool) error {
 	})
 }
 
-func (t *transfer) whole(ctx context.Context, r *http.Response) error {
+func (t *transfer) whole(ctx context.Context, r *http.Response) (failure error) {
 	if r.StatusCode != http.StatusOK || len(r.Header.Values("Content-Range")) > 0 {
 		return ErrProtocol
 	}
 	if err := t.reset(representation{Total: r.ContentLength}); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var unsaved error
+	saver := t.saver(ctx, 1, func(err error) {
+		if unsaved == nil {
+			unsaved = err
+		}
+		cancel()
+	})
+	defer func() {
+		saver.finish()
+		if unsaved != nil {
+			failure = unsaved
+		}
+	}()
 	reader := pacedReader{ctx, r.Body, &t.limiter}
-	buf := make([]byte, blockSize)
 	var offset int64
 	for {
-		n, err := io.ReadFull(reader, buf)
+		buf, err := saver.buffer(ctx)
+		if err != nil {
+			return err
+		}
+		n, err := io.ReadFull(reader, buf[:blockSize])
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			return err
 		}
@@ -309,9 +353,7 @@ func (t *transfer) whole(ctx context.Context, r *http.Response) error {
 			if t.size != nil && offset+int64(n) > *t.size {
 				return ErrIntegrity
 			}
-			if e := t.save(ctx, offset, buf[:n]); e != nil {
-				return e
-			}
+			saver.full <- block{offset, buf[:n]}
 			offset += int64(n)
 		}
 		if err != nil {
@@ -325,47 +367,148 @@ func (t *transfer) whole(ctx context.Context, r *http.Response) error {
 	return nil
 }
 
-func (t *transfer) block(ctx context.Context, r *http.Response, start, end int64) error {
-	reader := pacedReader{ctx, r.Body, &t.limiter}
-	data, err := io.ReadAll(io.LimitReader(reader, end-start+1))
-	if err != nil {
-		return err
+// block reads exactly one range into buf, whose spare byte exposes a body that is too long.
+func (t *transfer) block(ctx context.Context, r *http.Response, start, end int64, buf []byte) ([]byte, error) {
+	n, err := io.ReadFull(pacedReader{ctx, r.Body, &t.limiter}, buf[:end-start+1])
+	if err == nil {
+		return nil, ErrProtocol
 	}
-	if int64(len(data)) < end-start {
-		return &retryable{ErrTransfer, 0}
+	if err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
 	}
-	if int64(len(data)) != end-start {
-		return ErrProtocol
+	if int64(n) < end-start {
+		return nil, &retryable{ErrTransfer, 0}
 	}
-	return t.save(ctx, start, data)
+	return buf[:n], nil
 }
 
-func (t *transfer) save(ctx context.Context, off int64, b []byte) error {
+type block struct {
+	start int64
+	data  []byte
+}
+
+// saver writes behind the connections of one transfer. Blocks that finish during a write share the next one,
+// so a slow disk gets fewer flushes instead of a slower transfer.
+type saver struct {
+	free chan []byte
+	full chan block
+	done chan struct{}
+}
+
+func (t *transfer) saver(ctx context.Context, readers int, fail func(error)) *saver {
+	n := max(readers+1, minBuffers)
+	s := &saver{make(chan []byte, n), make(chan block, n), make(chan struct{})}
+	for range cap(s.free) {
+		s.free <- nil
+	}
+	go func() {
+		defer close(s.done)
+		for b := range s.full {
+			batch := []block{b}
+			for range len(s.full) {
+				batch = append(batch, <-s.full)
+			}
+			if err := t.save(ctx, batch); err != nil {
+				fail(err)
+			}
+			for _, b := range batch {
+				s.free <- b.data[:cap(b.data)]
+			}
+		}
+	}()
+	return s
+}
+
+func (s *saver) buffer(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case buf := <-s.free:
+		if buf == nil {
+			buf = make([]byte, blockSize+1)
+		}
+		return buf, nil
+	}
+}
+
+func (s *saver) finish() {
+	close(s.full)
+	<-s.done
+}
+
+func (t *transfer) save(ctx context.Context, batch []block) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	n, err := t.file.WriteAt(b, off)
-	if err != nil || n != len(b) {
-		return ErrDisk
+	var rows []any
+	for _, b := range batch {
+		n, err := t.file.WriteAt(b.data, b.start)
+		if err != nil || n != len(b.data) {
+			return ErrDisk
+		}
+		rows = append(rows, t.job.ID, b.start, b.start+int64(n), fmt.Sprintf("%x", sha256.Sum256(b.data)))
 	}
-	if err = t.point("after-write"); err != nil {
+	if err := t.point("after-write"); err != nil {
 		return err
 	}
 	if t.file.Sync() != nil {
 		return ErrDisk
 	}
-	if err = t.point("after-sync"); err != nil {
+	if err := t.point("after-sync"); err != nil {
 		return err
 	}
-	tx, err := t.turn(ctx)
-	if err != nil {
+	if err := t.checkpoint(rows); err != nil {
 		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec("INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)", t.job.ID, off, off+int64(n), fingerprint(string(b))); err != nil || tx.Commit() != nil {
-		return ErrDisk
 	}
 	return t.point("after-checkpoint")
+}
+
+// checkpoints gathers the synced blocks of all transfers for one commit.
+type checkpoints struct {
+	mu     sync.Mutex
+	rows   []any
+	waits  []chan error
+	commit sync.Mutex
+	next   time.Time
+}
+
+// checkpoint returns once the blocks are recorded. A commit costs several flushes whatever its size, so each one
+// waits as long as the previous one took. Commits then share a slow disk with the data, and a fast one hardly waits.
+func (e *Engine) checkpoint(rows []any) error {
+	c, done := &e.checkpoints, make(chan error, 1)
+	c.mu.Lock()
+	c.rows, c.waits = append(c.rows, rows...), append(c.waits, done)
+	c.mu.Unlock()
+	c.commit.Lock()
+	defer c.commit.Unlock()
+	select {
+	case err := <-done:
+		return err
+	default:
+	}
+	time.Sleep(time.Until(c.next))
+	c.mu.Lock()
+	rows, waits := c.rows, c.waits
+	c.rows, c.waits = nil, nil
+	c.mu.Unlock()
+	err := func() error {
+		tx, err := e.turn(context.Background())
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		start := time.Now()
+		_, err = tx.Exec("INSERT INTO blocks(id,start,end,digest) VALUES(?,?,?,?)"+strings.Repeat(",(?,?,?,?)", len(rows)/4-1), rows...)
+		if err != nil || tx.Commit() != nil {
+			return ErrDisk
+		}
+		c.next = time.Now().Add(min(time.Since(start), rateCredit))
+		return nil
+	}()
+	for _, wait := range waits {
+		wait <- err
+	}
+	return err
 }
 
 func blockEnd(start, total int64) int64 { return start + min(blockSize, total-start) }
@@ -443,25 +586,37 @@ func (t *transfer) ranges(ctx context.Context) error {
 	var group sync.WaitGroup
 	var first error
 	var mu sync.Mutex
-	for range min(t.job.Parts, t.opt.Connections) {
+	fail := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if first == nil || errors.Is(err, ErrDisk) {
+			first = err
+		}
+		cancel()
+	}
+	readers := min(t.job.Parts, t.opt.Connections)
+	saver := t.saver(work, readers, fail)
+	for range readers {
 		group.Go(func() {
 			for start := range starts {
 				end := blockEnd(start, t.rep.Total)
-				err := t.retry(work, func() error {
-					return t.get(work, start, end, t.rep.ETag, func(r *http.Response) error {
-						if e := validateRange(r, t.rep, start, end); e != nil {
+				buf, err := saver.buffer(work)
+				if err == nil {
+					err = t.retry(work, func() error {
+						return t.get(work, start, end, t.rep.ETag, func(r *http.Response) error {
+							if e := validateRange(r, t.rep, start, end); e != nil {
+								return e
+							}
+							data, e := t.block(work, r, start, end, buf)
+							if e == nil {
+								saver.full <- block{start, data}
+							}
 							return e
-						}
-						return t.block(work, r, start, end)
+						})
 					})
-				})
+				}
 				if err != nil {
-					mu.Lock()
-					if first == nil || errors.Is(err, ErrDisk) {
-						first = err
-					}
-					mu.Unlock()
-					cancel()
+					fail(err)
 					return
 				}
 			}
@@ -480,6 +635,7 @@ send:
 	}
 	close(starts)
 	group.Wait()
+	saver.finish()
 	if ctx.Err() != nil && !errors.Is(first, ErrDisk) {
 		return ctx.Err()
 	}

@@ -56,16 +56,17 @@ type Job struct {
 
 type Engine struct {
 	*storage
-	db        *sql.DB
-	reads     *sql.DB
-	snapshots atomic.Bool
-	opt       Options
-	client    *http.Client
-	slots     chan struct{}
-	next      chan struct{}
-	limiter   limiter
-	fault     func(string) error
-	wrapStage func(*os.File) stage
+	db          *sql.DB
+	reads       *sql.DB
+	snapshots   atomic.Bool
+	opt         Options
+	client      *http.Client
+	slots       chan struct{}
+	next        chan struct{}
+	limiter     limiter
+	checkpoints checkpoints
+	fault       func(string) error
+	wrapStage   func(*os.File) stage
 }
 
 const schema = `
@@ -258,7 +259,7 @@ func Open(dir string, opt Options) (*Engine, error) {
 		return nil, ErrDisk
 	}
 	queue := connector{base, alone}
-	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond, gate: make(chan struct{}, 1)}}
+	e := &Engine{storage: s, db: sql.OpenDB(queue), reads: sql.OpenDB(queue), opt: opt, client: opt.directClient(nil), slots: make(chan struct{}, opt.Connections), next: make(chan struct{}, 1), limiter: limiter{rate: opt.BytesPerSecond}}
 	db := e.db
 	defer func() {
 		if !ok {
