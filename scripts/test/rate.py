@@ -3,13 +3,19 @@
 Throughput covers the whole command or request, including startup, durable writes and final verification.
 A limited run must use at least nine tenths of its limit, and no second may exceed it by more than one block per job.
 Every condition is reported before one of these fails the test.
+
+The origin measures that second, as the bytes that left its small send buffer. The recorded progress of the daemon is
+reported beside it but not judged: a block counts when it is durable, so a write that is late at the start of the second
+and prompt at its end moves bytes into it that were read before.
 """
 
 import argparse
+from bisect import bisect_left
 from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,24 +26,77 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from interface import channel, wait_for_cleanup
 from load import Remote, revision
-from native import DIGEST, MIB, Origin, Runner, TOTAL, require
+from native import BLOCK, DIGEST, MIB, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT
 
 SUFFIX = '.exe' if os.name == 'nt' else ''
 
 
+class Body:
+    """Log the bytes of each finished write, and end the request before the last one.
+
+    The client may ask for its next block as soon as it has the last bytes, before this thread runs again.
+    """
+
+    def __init__(self, target, server, length):
+        self.target, self.server, self.left = target, server, length
+
+    def write(self, data):
+        self.left -= len(data)
+        if self.left == 0:
+            self.finish()
+        size = self.target.write(data)
+        with self.server.lock:
+            self.server.sent.append((time.perf_counter(), len(data)))
+        return size
+
+    def finish(self):
+        self.left = -1
+        with self.server.lock:
+            self.server.active -= 1
+
+    def __getattr__(self, name):
+        return getattr(self.target, name)
+
+
 class Bulk(Origin):
+    def setup(self):
+        # Whatever waits in a buffer has not been read by the client.
+        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, len(BLOCK))
+        super().setup()
+
     def do_GET(self):
         server = self.server
         with server.lock:
             server.active += 1
             server.most = max(server.most, server.active)
-        self.path = '/bulk'
+        self.path, self.body = '/bulk', None
         try:
             super().do_GET()
         finally:
-            with server.lock:
-                server.active -= 1
+            if self.body is None:
+                with server.lock:
+                    server.active -= 1
+            elif self.body.left >= 0:
+                self.body.finish()
+
+    def send_header(self, keyword, value):
+        if keyword == 'Content-Length':
+            self.length = int(value)
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        super().end_headers()
+        self.wfile = self.body = Body(self.wfile, self.server, self.length)
+
+
+def fastest(points):
+    """Highest rate over at least one second between samples of a growing total."""
+    times, best = [t for t, _ in points], 0
+    for i, (start, before) in enumerate(points):
+        for j in range(bisect_left(times, start + 1), min(bisect_left(times, start + 1.1), len(points))):
+            best = max(best, (points[j][1] - before) / (times[j] - start))
+    return best / MIB
 
 
 def through_daemon(daemon_path, runner, folder, names, options):
@@ -56,9 +115,30 @@ def through_daemon(daemon_path, runner, folder, names, options):
             time.sleep(0.05)
         daemon.send('stop')
         require(daemon.proc.wait(timeout=30) == 0, 'daemon exit')
-    # Progress advances in 1 MiB blocks, so a one second window can overstate the rate by one block per job.
-    window = max((b - a) / (t - s) for i, (s, a) in enumerate(seen) for t, b in seen[i + 1:] if t - s >= 1) if seen[-1][0] - seen[0][0] >= 1 else None
-    return now, window
+    return now, fastest(seen)
+
+
+def through_cli(command, folder, env):
+    """A wait with a timeout polls every 50 ms on POSIX, so a timer enforces the limit instead."""
+    start = time.perf_counter()
+    with subprocess.Popen(command, env=env, cwd=folder, stdout=subprocess.DEVNULL) as proc:
+        timer = threading.Timer(120, proc.kill)
+        timer.start()
+        try:
+            code = proc.wait()
+            seconds = time.perf_counter() - start
+        finally:
+            timer.cancel()
+    require(code == 0, 'CLI transfer')
+    return seconds
+
+
+def cumulative(sent):
+    total, points = 0, []
+    for at, size in sorted(sent):
+        points.append((at, total))
+        total += size
+    return points
 
 
 def main():
@@ -72,7 +152,7 @@ def main():
         for name, path in files.items():
             subprocess.run(['go', 'build', '-trimpath', '-mod=readonly', '-buildvcs=false', '-o', path, './cmd/' + name],
                            check=True, cwd=ROOT, env=dict(os.environ, GOWORK='off', CGO_ENABLED='0'))
-        server.events, server.lock, server.active, server.most = [], threading.Lock(), 0, 0
+        server.events, server.lock, server.active, server.most, server.sent = [], threading.Lock(), 0, 0, []
         server.release, server.blocked, server.cancelled = (threading.Event() for _ in range(3))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         runner, failed = Runner(files['jd2j'], root, server), []
@@ -85,29 +165,32 @@ def main():
                     folder.mkdir(mode=0o700)
                     names = [f'bulk-{i}.bin' for i in range(count)]
                     limits = ['-rate', str(rate * MIB), '-jobs', str(jobs), '-connections', '4']
-                    server.most, window = 0, None
+                    server.most, server.sent, recorded = 0, [], None
                     if client == 'cli':
                         for name in names:
                             runner.add(folder, name)
-                        start = time.perf_counter()
-                        subprocess.run(runner.cmd(folder, 'run', *limits), check=True, timeout=120, env=runner.env, cwd=folder, stdout=subprocess.DEVNULL)
-                        seconds = time.perf_counter() - start
+                        seconds = through_cli(runner.cmd(folder, 'run', *limits), folder, runner.env)
                     else:
-                        seconds, window = through_daemon(files['daemon'], runner, folder, names, limits)
+                        seconds, recorded = through_daemon(files['daemon'], runner, folder, names, limits)
                     wait_for_cleanup(folder)
                     for name in names:
                         runner.check(folder, name)
                     average = count * TOTAL / MIB / seconds
-                    require(server.most <= jobs and (rate == 0 or average <= rate), 'limit exceeded')
+                    window = fastest(cumulative(server.sent))
                     print('rate-sample', trial + 1, json.dumps(dict(
                         client=client, limit=rate, jobs=jobs, files=count, seconds=round(seconds, 2), average=round(average, 1),
-                        used=round(average / rate, 2) if rate else None, fastest_second=round(window / MIB, 1) if window else None,
-                        requests=server.most,
+                        used=round(average / rate, 2) if rate else None, fastest_second=round(window, 1),
+                        fastest_recorded=round(recorded, 1) if recorded else None, requests=server.most,
                     )), flush=True)
+                    case = f'{client}-{rate}-{jobs} trial {trial + 1}'
+                    if server.most > jobs:
+                        failed.append(f'{case} sent {server.most} requests at once')
+                    if rate and average > rate:
+                        failed.append(f'{case} averaged {average:.1f}')
                     if average < 0.9 * rate:
-                        failed.append(f'{client}-{rate}-{jobs} trial {trial + 1} used only {average:.1f}')
-                    if rate and window and window > (rate + jobs) * MIB:
-                        failed.append(f'{client}-{rate}-{jobs} trial {trial + 1} reached {window / MIB:.1f} in one second')
+                        failed.append(f'{case} used only {average:.1f}')
+                    if rate and window > rate + jobs:
+                        failed.append(f'{case} reached {window:.1f} in one second')
         finally:
             server.shutdown()
         require(not failed, 'rate limit: ' + ', '.join(failed))
