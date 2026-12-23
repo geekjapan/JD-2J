@@ -406,10 +406,12 @@ func (e *Engine) change(query string, args ...any) error {
 }
 
 func (e *Engine) changeContext(ctx context.Context, query string, args ...any) error {
-	if err := e.yieldControl(ctx); err != nil {
+	tx, err := e.turn(ctx)
+	if err != nil {
 		return err
 	}
-	r, err := e.db.ExecContext(ctx, query, args...)
+	defer tx.Rollback()
+	r, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return queryError(ctx, err)
 	}
@@ -420,7 +422,21 @@ func (e *Engine) changeContext(ctx context.Context, query string, args ...any) e
 	if n != 1 {
 		return ErrState
 	}
+	if tx.Commit() != nil {
+		return ErrDisk
+	}
 	return nil
+}
+
+// turn starts a worker's write behind the control requests that came first. It keeps their signal while SQLite
+// polls for the end of the commit before it, and releases it before the flushes of its own.
+func (e *Engine) turn(ctx context.Context) (*sql.Tx, error) {
+	f, err := e.controlLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return e.beginWrite()
 }
 
 func queryError(ctx context.Context, err error) error {
@@ -499,39 +515,55 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	return j, err
 }
 
-// A pending control holds this signal while waiting for SQLite. Workers pass
-// through it before the next write, never holding it during an I/O operation.
+// A pending control holds this signal while waiting for SQLite and until its commit. Workers take it to start a
+// write and never hold it during their flushes. The system queues the waiters, so none is passed over for long.
 func (e *Engine) controlLock(ctx context.Context) (*os.File, error) {
-	end := time.Now().Add(6 * time.Second)
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		f, err := e.lock("control.lock")
-		if !errors.Is(err, ErrBusy) {
-			return f, err
-		}
-		if time.Now().After(end) {
-			return nil, storageFault("control wait", err)
-		}
-		if err = delay(ctx, 10*time.Millisecond); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-}
-
-func (e *Engine) yieldControl(ctx context.Context) error {
-	f, err := e.controlLock(ctx)
+	f, err := e.openLock("control.lock")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if f.Close() != nil {
-		return ErrDisk
+	locked := make(chan error, 1)
+	go func() { locked <- lockFile(f, true) }()
+	limit := time.NewTimer(6 * time.Second)
+	defer limit.Stop()
+	select {
+	case err = <-locked:
+		if err != nil {
+			f.Close()
+			return nil, ErrDisk
+		}
+		return f, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-limit.C:
+		err = storageFault("control wait", ErrBusy)
 	}
-	return ctx.Err()
+	go func() {
+		<-locked
+		f.Close()
+	}()
+	return nil, err
 }
 
 func (e *Engine) lock(name string) (*os.File, error) {
+	f, err := e.openLock(name)
+	if err != nil {
+		return nil, err
+	}
+	if err = lockFile(f, false); err != nil {
+		f.Close()
+		if err != ErrBusy {
+			return nil, ErrDisk
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func (e *Engine) openLock(name string) (*os.File, error) {
 	if err := e.checkPrivate(name); err != nil {
 		return nil, err
 	}
@@ -542,13 +574,6 @@ func (e *Engine) lock(name string) (*os.File, error) {
 	}
 	if err = e.checkFile(f, path); err != nil {
 		f.Close()
-		return nil, err
-	}
-	if err = lockFile(f); err != nil {
-		f.Close()
-		if err != ErrBusy {
-			return nil, ErrDisk
-		}
 		return nil, err
 	}
 	return f, nil

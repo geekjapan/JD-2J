@@ -869,7 +869,7 @@ func TestReaderSignal(t *testing.T) {
 		if err = <-done; err != nil {
 			t.Fatal(err)
 		}
-		if err = writer.yieldControl(t.Context()); err != nil {
+		if err = takeTurn(writer, t.Context()); err != nil {
 			t.Fatal("signal retained", err)
 		}
 	}
@@ -943,6 +943,14 @@ func TestWorkerTurn(t *testing.T) {
 	}
 }
 
+func takeTurn(e *Engine, ctx context.Context) error {
+	tx, err := e.turn(ctx)
+	if err != nil {
+		return err
+	}
+	return tx.Rollback()
+}
+
 func TestControlSignal(t *testing.T) {
 	if dir := os.Getenv("JD2J_TEST_CONTROL_DIR"); dir != "" {
 		e, err := Open(dir, Options{})
@@ -952,7 +960,7 @@ func TestControlSignal(t *testing.T) {
 		defer e.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
-		if err = e.yieldControl(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		if err = takeTurn(e, ctx); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("worker ignored another process", err)
 		}
 		return
@@ -975,7 +983,7 @@ func TestControlSignal(t *testing.T) {
 	if release := lock.Close(); release != nil || err != nil {
 		t.Fatal(release, err, string(out))
 	}
-	if err = e.yieldControl(ctx); err != nil {
+	if err = takeTurn(e, ctx); err != nil {
 		t.Fatal("signal retained", err)
 	}
 }
@@ -1002,7 +1010,7 @@ func TestControlBusy(t *testing.T) {
 			f, err := first.lock("control.lock")
 			if errors.Is(err, ErrBusy) {
 				ctx, end := context.WithTimeout(wait, 100*time.Millisecond)
-				observed = first.yieldControl(ctx)
+				observed = takeTurn(first, ctx)
 				end()
 				break
 			}
