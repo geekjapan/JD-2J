@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/geekjapan/JD-2J/internal/download"
@@ -28,6 +29,11 @@ func TestStoredFailureReasons(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Windows keeps the journal of the open queue in use, so this connection has to truncate it as the queue does.
+		file.SetMaxOpenConns(1)
+		if _, err = file.Exec("PRAGMA journal_mode=TRUNCATE"); err != nil {
+			t.Fatal(err)
+		}
 		for text, reason := range stored {
 			job, err := db.Add(download.Spec{URL: "https://download.invalid/x", Name: "file-" + reason + "-" + text[len(text)-3:]})
 			if err != nil {
@@ -50,15 +56,40 @@ func TestStoredFailureReasons(t *testing.T) {
 		}
 		token := pair(t, s, "operator").Token
 		var jobs []download.Job
-		if err = json.Unmarshal(call(t, s, token, "jobs", "", 200), &jobs); err != nil || len(jobs) != len(stored) {
-			t.Fatal("stored jobs unreadable", err)
+		if err = json.Unmarshal(call(t, s, token, "jobs", "", 200), &jobs); err != nil {
+			t.Fatal(err)
 		}
-		for _, j := range jobs {
-			if j.Failure != want[j.ID] {
-				t.Errorf("%s reported %q, want %q", j.Name, j.Failure, want[j.ID])
+		// The windows read the bounded list, scripts the whole one. Both must give the same reasons.
+		same := func(path string, jobs []download.Job, count int) {
+			t.Helper()
+			if len(jobs) != count {
+				t.Fatalf("%s returned %d jobs, want %d", path, len(jobs), count)
 			}
-			call(t, s, token, "control", `{"id":"`+j.ID+`","action":"resume"}`, 200)
+			for _, j := range jobs {
+				if j.Failure != want[j.ID] {
+					t.Errorf("%s: %s reported %q, want %q", path, j.Name, j.Failure, want[j.ID])
+				}
+			}
 		}
+		same("jobs", jobs, len(stored))
+		var queue download.Queue
+		if err = json.Unmarshal(call(t, s, token, "queue", "", 200), &queue); err != nil || queue.Counts.Failed != len(stored) {
+			t.Fatal("unexpected queue", queue.Counts, err)
+		}
+		same("queue", queue.Jobs, len(stored))
+		for i, j := range jobs {
+			call(t, s, token, "control", `{"id":"`+j.ID+`","action":"`+[]string{"resume", "cancel"}[i%2]+`"}`, 200)
+		}
+		// A cancelled job keeps its reason on the pages of finished ones.
+		if err = json.Unmarshal(call(t, s, token, "queue", "", 200), &queue); err != nil {
+			t.Fatal(err)
+		}
+		newest := queue.Jobs[slices.IndexFunc(queue.Jobs, download.Job.Finished)]
+		var page download.Page
+		if err = json.Unmarshal(call(t, s, token, "queue/older/"+newest.ID, "", 200), &page); err != nil {
+			t.Fatal(err)
+		}
+		same("queue/older", append(page.Jobs, newest), len(stored)/2)
 		if err = db.Close(); err != nil {
 			t.Fatal(err)
 		}
