@@ -233,12 +233,53 @@ func pragma(ctx context.Context, conn driver.Conn, text string) (string, error) 
 }
 
 // shareReads gives readers the last commit while the next one is written. Under a rollback journal each commit
-// locks them out for five flushes. If the change fails, as on storage without shared memory, readers wait as before.
-func (e *Engine) shareReads() {
+// locks them out for five flushes. If the format cannot change, readers wait as before.
+func (e *Engine) shareReads() error {
+	if e.dropJournal() && e.setJournal("wal") == nil {
+		e.reads.SetMaxIdleConns(2)
+		e.snapshots.Store(true)
+		return nil
+	}
+	return e.setJournal("truncate")
+}
+
+// dropJournal reports whether the change to a write-ahead log can commit, which SQLite does by removing the
+// journal. Windows refuses that while another process that has written to the queue has it open. After a failed
+// change, processes that open the queue fail until the journal is rolled back, so try while it is empty.
+func (e *Engine) dropJournal() bool {
+	tx, err := e.beginWrite()
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
 	var mode string
-	err := e.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
-	e.reads.SetMaxIdleConns(2)
-	e.snapshots.Store(err == nil && mode == "wal")
+	if err = tx.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode == "wal" {
+		return err == nil
+	}
+	// SQLite removes the journal of the old mode here, and ignores a failure.
+	if tx.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode) != nil {
+		return false
+	}
+	_, err = e.root.Lstat(filepath.Join(privateDir, "queue.db-journal"))
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// setJournal changes the format and checks it. After a failure the connection can report the format it was
+// asked for, so only the answer after an access to the file counts. Setting "truncate" undoes a failed change.
+func (e *Engine) setJournal(want string) error {
+	var mode string
+	err := whileBusy(func() error { return e.db.QueryRow("PRAGMA journal_mode=" + want).Scan(&mode) })
+	if err != nil {
+		return storageFault("journal", err)
+	}
+	var v int
+	if err = e.db.QueryRow("PRAGMA user_version").Scan(&v); err == nil {
+		err = e.db.QueryRow("PRAGMA journal_mode").Scan(&mode)
+	}
+	if err != nil || mode != want {
+		return storageFault("journal", err)
+	}
+	return nil
 }
 
 // restoreJournal puts the queue back into the format that released versions use. If another process still
@@ -464,16 +505,24 @@ func storageFault(stage string, err error) error {
 }
 
 // Retry only acquiring the writer lock. Never replay a statement or a commit.
-func (e *Engine) beginWrite() (*sql.Tx, error) {
+func (e *Engine) beginWrite() (tx *sql.Tx, err error) {
+	err = whileBusy(func() error {
+		tx, err = e.db.Begin()
+		return err
+	})
+	if err != nil {
+		return nil, storageFault("begin", err)
+	}
+	return tx, nil
+}
+
+func whileBusy(try func() error) error {
 	end := time.Now().Add(6 * time.Second)
 	for delay := 8 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
-		tx, err := e.db.Begin()
-		if err == nil {
-			return tx, nil
-		}
+		err := try()
 		var cause *sqlite.Error
-		if !errors.As(err, &cause) || cause.Code()&255 != sqlite3.SQLITE_BUSY || time.Now().After(end) {
-			return nil, storageFault("begin", err)
+		if err == nil || !errors.As(err, &cause) || cause.Code()&255 != sqlite3.SQLITE_BUSY || time.Now().After(end) {
+			return err
 		}
 		time.Sleep(delay)
 	}
@@ -667,7 +716,9 @@ func (e *Engine) Watch(ctx context.Context, ready func(context.Context) error, s
 	if ready == nil {
 		return ErrState
 	}
-	e.shareReads()
+	if err = e.shareReads(); err != nil {
+		return err
+	}
 	defer e.restoreJournal()
 	return e.drain(ctx, "", ready, shutdown)
 }

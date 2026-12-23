@@ -957,7 +957,9 @@ func TestUnfinishedJournalChange(t *testing.T) {
 		t.Fatal("change succeeded with a held journal")
 	}
 	t.Log("change:", mode, err)
-	e.shareReads()
+	if err := e.shareReads(); err != nil {
+		t.Fatal(err)
+	}
 	release()
 	checkFormat(t, e, dir, false)
 	state(t, e, j.ID, "queued")
@@ -979,7 +981,9 @@ func TestJournalChangeWaits(t *testing.T) {
 		_, err := peer.db.Exec("ROLLBACK")
 		done <- err
 	})
-	e.shareReads()
+	if err := e.shareReads(); err != nil {
+		t.Fatal(err)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
