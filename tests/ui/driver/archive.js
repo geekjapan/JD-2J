@@ -38,7 +38,7 @@ child.stdio[4].on("data",chunk=>{
     }
     if (r.sessionId !== sessionId || r.method!=="Runtime.bindingCalled" || r.params.name!=="jd2jSignal") continue;
     const event=r.params.payload;
-    if (!/^(ready|pair-[A-Z2-7]{10}|configured|paused|aliased|mapped|transferring|detached|failed-[a-z-]+)$/.test(event)) return stop(false);
+    if (!/^(ready|pair-[A-Z2-7]{10}|configured|paused|aliased|mapped|transferring|detached|failed-[a-z-]+|failed-released-[0-9]{3})$/.test(event)) return stop(false);
     console.log(event);
     if (event==="detached" || event.startsWith("failed-")) stop(event==="detached");
   }
