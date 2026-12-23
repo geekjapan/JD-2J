@@ -120,7 +120,7 @@ func TestNativeLeaveNotice(t *testing.T) {
 
 // A daemon without the bounded list sends every job. 37,500 of them pass the 8 MiB reply limit.
 func TestNativeLongHistoryFromOldDaemon(t *testing.T) {
-	const count = 45000
+	count := 100
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/pair":
@@ -148,6 +148,10 @@ func TestNativeLongHistoryFromOldDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.leave()
+	if err := c.act(t.Context(), command{id: idle}); err != nil || c.role != "operator" || strings.Contains(c.message, "更新") {
+		t.Fatal("short history", err, c.message)
+	}
+	count = 45000
 	if err := c.act(t.Context(), command{id: idle}); err != nil || c.role != "operator" {
 		t.Fatal("window gave up on a long history", err)
 	}

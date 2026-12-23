@@ -166,10 +166,6 @@ func (c *controller) update(ctx context.Context, reload bool) error {
 	if !displayable(jobs) {
 		return consoleclient.ErrRemote
 	}
-	if outdated && !c.outdated {
-		c.message = "履歴が多く、古い版のデーモンでは一部しか表示できません。デーモンを更新してください。"
-	}
-	c.outdated = outdated
 	if !reload && c.prefs.Settings.Notify && c.plan == nil && c.latest != nil {
 		previous := make(map[string]string, len(c.latest))
 		for _, j := range c.latest {
@@ -182,6 +178,11 @@ func (c *controller) update(ctx context.Context, reload bool) error {
 			}
 		}
 	}
+	// The job that makes the list too long has usually just finished. This matters more than its notice.
+	if outdated && !c.outdated {
+		c.message = "履歴が多く、古い版のデーモンでは一部しか表示できません。デーモンを更新してください。"
+	}
+	c.outdated = outdated
 	c.latest, c.counts = jobs, window.Counts
 	if !c.past {
 		c.jobs, c.older = jobs, window.Older
