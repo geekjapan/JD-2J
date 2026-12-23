@@ -61,6 +61,18 @@ async function add(path,name,approve=true) {
   click(form.querySelector(".primary"));
   await review(name, approve);
 }
+async function browse() {
+  if (id("pages").hidden) return;
+  const names=()=>[...document.querySelectorAll("#jobs strong")].map(name=>name.textContent);
+  const newest=names();
+  click(id("older"));
+  await until("older",()=>id("totals").textContent.includes("以前"));
+  check(newest.length===50 && names().length===50 && !names().some(name=>newest.includes(name)));
+  check(id("newest").getAttribute("aria-disabled")!=="true");
+  click(id("newest"));
+  await until("newest",()=>id("totals").textContent.includes("新しい"));
+  check(names()[0]===newest[0]);
+}
 async function run() {
   check(id("address").textContent===location.origin);
   check(id("connect").offsetWidth && getComputedStyle(id("workspace")).display==="none");
@@ -92,7 +104,7 @@ async function run() {
       const list=id("jobs");
       if (![list.firstElementChild,list.lastElementChild].some(li=>li?.querySelector("strong").textContent==="last.bin")) return;
       clearInterval(ends);
-      signal("drawn-last");
+      signal("drawn-last").then(browse).then(()=>signal("paged")).catch(()=>signal("failed-"+stage));
     },500);
     return;
   }

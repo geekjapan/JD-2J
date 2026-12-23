@@ -45,7 +45,7 @@
       <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>JD-2J</div>
       <nav aria-label="メイン">
         <button data-page="queue" aria-current="page"><svg aria-hidden="true"><use href="#inbox"/></svg>キュー<span id="count"></span></button>
-        <button data-page="done"><svg aria-hidden="true"><use href="#check"/></svg>完了<span id="finished"></span></button>
+        <button data-page="done"><svg aria-hidden="true"><use href="#check"/></svg>完了・中止<span id="finished"></span></button>
         <button data-page="plugins"><svg aria-hidden="true"><use href="#plug"/></svg>プラグイン</button>
         <button data-page="settings" hidden><svg aria-hidden="true"><use href="#adjust"/></svg>設定</button>
         <button data-page="history" hidden><svg aria-hidden="true"><use href="#history"/></svg>操作ログ</button>
@@ -97,6 +97,7 @@
           <p id="empty-text">リンクを追加すると、ここで進捗を確認できます。</p>
         </div>
         <ul id="jobs"></ul>
+        <div class="actions" id="pages" hidden><button type="button" id="newest">最新へ</button><button type="button" id="older">以前の50件</button></div>
       </section>
       <section id="plugins" hidden>
         <p>許可した配信元の /item/識別子 を /file/識別子 に変換します。リンク追加時に選択してください。files.example は試行専用です。</p>

@@ -375,6 +375,8 @@ def compatible(root, runner, binaries, old):
         eventually(lambda: len(snapshot(peer)['jobs']) == 1000, 'old window lost the list of the new daemon')
         close_native(peer, daemon, code)
         result['old_window_rows'] = 1000
+    if 'wails' in binaries:
+        result['page'] = wails(root, runner, dict(binaries, daemon=old['daemon']), 1000, 'old', 'bench')
     return result
 
 
@@ -389,6 +391,8 @@ def misfits(found):
         ):
             if not ok:
                 problems.append(f"old daemon {r['jobs']}: {name}")
+    if not found.get('page', {}).get('live', True):
+        problems.append('old daemon: page stopped')
     return problems + [f'released: {k}' for k, v in found['released'].items() if v is False]
 
 
@@ -510,10 +514,10 @@ def wails(root, runner, binaries, count, trial, mode):
                     time.sleep(8)
             require(peer.proc.poll() is None, 'WebView exited')
             list_bytes = (remote.call('jobs'), remote.size)[1]
-            # The page reports the newest completed row it draws, so a live list names this job.
+            # The page names this job once it draws it, then opens an older page and comes back.
             remote.add(runner.origin, 'last.bin', '/small')
             try:
-                live = peer.line() == 'drawn-last'
+                live = [peer.line(), peer.line()] == ['drawn-last', 'paged']
             except (RuntimeError, queue.Empty):
                 live = False
             daemon.send('revoke ' + code)

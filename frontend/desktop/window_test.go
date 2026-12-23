@@ -25,6 +25,9 @@ func TestWindowBoundary(t *testing.T) {
 			w.Header().Set("Refresh", "0; url="+redirect.URL)
 			w.Header().Set("Set-Cookie", "untrusted=true")
 			io.WriteString(w, "[]")
+		case "/v1/events", "/v1/queue/events", "/v1/queue":
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {}\n\n")
 		case "/v1/settings":
 			w.Header().Set("Content-Type", "text/html")
 			io.WriteString(w, "<script>untrusted()</script>")
@@ -41,7 +44,7 @@ func TestWindowBoundary(t *testing.T) {
 	for _, item := range []struct {
 		path   string
 		status int
-	}{{"/", 200}, {"/app.js", 200}, {"/v1/session", 502}, {"/v1/settings", 502}, {"/v1/jobs", 200}, {"/v1/jobs?url=other", 403}} {
+	}{{"/", 200}, {"/app.js", 200}, {"/v1/session", 502}, {"/v1/settings", 502}, {"/v1/jobs", 200}, {"/v1/events", 200}, {"/v1/queue/events", 200}, {"/v1/queue", 502}, {"/v1/jobs?url=other", 403}} {
 		res, err := ts.Client().Get(ts.URL + item.path)
 		if err != nil {
 			t.Fatal(err)
@@ -52,7 +55,7 @@ func TestWindowBoundary(t *testing.T) {
 			t.Fatal("unsafe response", item.path, res.StatusCode)
 		}
 	}
-	if calls.Load() != 3 {
+	if calls.Load() != 6 {
 		t.Fatal("requested external page or script")
 	}
 }
