@@ -767,7 +767,7 @@ func (e *Engine) commit(w *write) {
 	results := make([]error, len(queue))
 	if err == nil {
 		start := time.Now()
-		err = apply(tx, queue, results)
+		err = e.apply(tx, queue, results)
 		q.ended = time.Now()
 		q.took = min(q.ended.Sub(start), maxShare)
 	}
@@ -779,7 +779,7 @@ func (e *Engine) commit(w *write) {
 	}
 }
 
-func apply(tx *sql.Tx, queue []*write, results []error) error {
+func (e *Engine) apply(tx *sql.Tx, queue []*write, results []error) error {
 	defer tx.Rollback()
 	for i, w := range queue {
 		if w.ctx.Err() != nil {
@@ -796,7 +796,7 @@ func apply(tx *sql.Tx, queue []*write, results []error) error {
 			results[i] = ErrState
 		}
 	}
-	if tx.Commit() != nil {
+	if e.point("before-commit") != nil || tx.Commit() != nil {
 		return ErrDisk
 	}
 	return nil

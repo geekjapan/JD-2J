@@ -691,6 +691,59 @@ func TestRateCreditsSlowWork(t *testing.T) {
 	}
 }
 
+// Every flush takes 10 ms here, and a commit takes five. Only a few of them may hold up the network.
+func TestSlowFlushesFitTheLimit(t *testing.T) {
+	const flush = 10 * time.Millisecond
+	data := make([]byte, 32*blockSize)
+	for _, test := range []struct{ jobs, files, rate int }{{1, 1, 16 << 20}, {4, 4, 16 << 20}, {2, 4, 32 << 20}} {
+		t.Run(fmt.Sprint(test.jobs, test.files), func(t *testing.T) {
+			dir := private(t)
+			synctest.Test(t, func(t *testing.T) {
+				e := openTest(t, dir, &httptest.Server{}, Options{Jobs: test.jobs, BytesPerSecond: int64(test.rate)})
+				served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) { serveRange(w, r, data, `"a"`) })
+				e.wrapStage = func(f *os.File) stage { return slowDisk{File: f, sync: flush} }
+				e.fault = func(phase string) error {
+					if phase == "before-commit" {
+						time.Sleep(5 * flush)
+					}
+					return nil
+				}
+				for i := range test.files {
+					add(t, e, Spec{URL: "https://example.invalid/", Name: "file" + strconv.Itoa(i)})
+				}
+				start := time.Now()
+				if err := e.Run(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+				used := float64(test.files*len(data)) / time.Since(start).Seconds() / float64(test.rate)
+				if used < 0.9 || used > 1.0001 {
+					t.Fatalf("used %.3f of the limit", used)
+				}
+			})
+		})
+	}
+}
+
+// A change that another commit included must not wait for a commit of its own.
+func TestCommittedChangeReturnsAtOnce(t *testing.T) {
+	dir := private(t)
+	synctest.Test(t, func(t *testing.T) {
+		e := openTest(t, dir, &httptest.Server{}, Options{})
+		e.fault = func(string) error { time.Sleep(40 * time.Millisecond); return nil }
+		for i := range 20 {
+			insert := "INSERT INTO withheld(slot,item) VALUES(?,?)"
+			first := e.enlist(t.Context(), insert, "slot", 2*i)
+			if err := e.write(t.Context(), urgent, insert, "slot", 2*i+1); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if err := e.settle(first, nil); err != nil || time.Since(start) > 0 {
+				t.Fatalf("waited %s: %v", time.Since(start), err)
+			}
+		}
+	})
+}
+
 // The blocks held for a slow disk depend on the connections, not on the number of jobs.
 func TestSlowDiskBoundsBlocks(t *testing.T) {
 	const jobs, connections, size = 12, 4, 8 * blockSize
@@ -801,6 +854,109 @@ func TestNextJobReadsDuringPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// The first job needs only the disk once it has read everything. The next one may then ask for its first block, but it
+// neither counts as running nor touches a file before the first job stops running, and a control can still remove it.
+func TestNextJobReadsDuringVerification(t *testing.T) {
+	for _, action := range []string{"", "pause", "cancel", "retry"} {
+		t.Run(action, func(t *testing.T) {
+			dir := private(t)
+			synctest.Test(t, func(t *testing.T) {
+				e := openTest(t, dir, &httptest.Server{}, Options{Jobs: 1, Retries: 1})
+				var jobs [2]Job
+				second := make(chan struct{})
+				var asked atomic.Int32
+				served(e, func(int) {}, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/file1" && asked.Add(1) == 1 {
+						close(second)
+						if action == "retry" {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+					}
+					serveRange(w, r, []byte("data"), `"a"`)
+				})
+				var once sync.Once
+				e.fault = func(phase string) error {
+					if phase == "before-check" {
+						once.Do(func() {
+							select {
+							case <-second:
+							case <-time.After(time.Minute):
+								t.Error("the next job waited for the verification")
+								return
+							}
+							time.Sleep(time.Second)
+							waiting, err := e.Get(jobs[1].ID)
+							_, stage := os.Lstat(filepath.Join(dir, stageName(jobs[1].ID)))
+							if err != nil || waiting.State != "queued" || !errors.Is(stage, os.ErrNotExist) {
+								t.Error("the next job began before the first one ended", waiting, err, stage)
+							}
+							if action == "pause" || action == "cancel" {
+								if _, err := e.Control(jobs[1].ID, action); err != nil {
+									t.Error(err)
+								}
+							}
+						})
+					}
+					return nil
+				}
+				for i := range jobs {
+					name := "file" + strconv.Itoa(i)
+					jobs[i] = add(t, e, Spec{URL: "https://example.invalid/" + name, Name: name, Priority: 1 - i})
+				}
+				if err := e.Run(t.Context(), ""); err != nil {
+					t.Fatal(err)
+				}
+				state(t, e, jobs[0].ID, "complete")
+				state(t, e, jobs[1].ID, map[string]string{"": "complete", "retry": "complete", "pause": "paused", "cancel": "cancelled"}[action])
+				absent(t, filepath.Join(dir, stageName(jobs[1].ID)))
+			})
+		})
+	}
+}
+
+// A storage failure counts even if the shutdown that it meets was reported first.
+func TestStorageFailureAfterShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	first, second := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, blockSize))
+		w.(http.Flusher).Flush()
+		<-first
+		_, _ = w.Write(make([]byte, blockSize))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	e := openTest(t, private(t), srv, Options{})
+	add(t, e, Spec{URL: srv.URL, Name: "output"})
+	var syncs atomic.Int32
+	e.fault = func(phase string) error {
+		switch phase {
+		case "after-sync":
+			if syncs.Add(1) == 1 {
+				close(first)
+				return nil
+			}
+			close(second)
+			<-ctx.Done()
+		case "after-checkpoint":
+			select {
+			case <-second:
+			case <-ctx.Done():
+			}
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+			return ErrDisk
+		}
+		return nil
+	}
+	if err := e.Run(ctx, ""); syncs.Load() != 2 || !errors.Is(err, ErrDisk) {
+		t.Fatal(syncs.Load(), err)
+	}
 }
 
 func TestRateAfterIdle(t *testing.T) {
