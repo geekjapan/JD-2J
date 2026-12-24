@@ -29,6 +29,8 @@ from native import DIGEST, Origin, Runner, TOTAL, require
 from tools.distribution import ROOT, gui_environment
 
 LIMIT = 150_000_000
+# Set just above measured peaks, OS WebView included. They catch growth and are not a size goal. See ADR 0008.
+WAILS_LIMIT = dict(Darwin=300_000_000, Linux=750_000_000, Windows=450_000_000)
 ENDED_ROWS = 50
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
 
@@ -390,8 +392,12 @@ def misfits(found):
 
 
 def judge(result):
-    """List every way the measured histories break the promise that their length does not matter."""
+    """List every peak above its limit and every way a longer history costs more."""
     problems = []
+    for stage, limit in (('startup', LIMIT), ('transfer', LIMIT), ('wails', WAILS_LIMIT[result['os']])):
+        for r in result.get(stage, []):
+            if r['peak'] > limit:
+                problems.append(f"{stage} peak {r['peak']} above {limit}")
     rows = result.get('history', [])
     for r in rows:
         shown = min(r['jobs'], ENDED_ROWS)
