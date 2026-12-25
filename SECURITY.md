@@ -2,9 +2,9 @@
 
 ## 脆弱性を報告する
 
-問題を見つけたら、[管理者 geekjapan](https://github.com/geekjapan) に非公開で報告してください。公開の Issue や PR に、脆弱性の詳細や機密情報を書かないでください。
+問題を見つけたら、GitHub の[非公開の報告フォーム](https://github.com/geekjapan/JD-2J/security/advisories/new)から報告してください。GitHub へのログインが必要です。報告の内容は公開されず、[管理者 geekjapan](https://github.com/geekjapan) に届きます。公開の Issue や PR に、脆弱性の詳細や機密情報を書かないでください。
 
-非公開の連絡先が分からない場合は、[Issue](https://github.com/geekjapan/JD-2J/issues/new) に「非公開の報告先を希望」とだけ書き、連絡方法の案内を待ってください。
+フォームを使えない場合は、[Issue](https://github.com/geekjapan/JD-2J/issues/new) に「非公開の報告先を希望」とだけ書き、連絡方法の案内を待ってください。
 
 報告には次の内容を含めてください。
 
