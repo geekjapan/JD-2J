@@ -1,5 +1,7 @@
 # M0 脅威モデル
 
+M0 の調査時に作成した。図の破線は、当時まだ実装していなかった機能を表す。「検証と残る課題」の M1 以降の記述も、当時の計画である。現在の構成は[アーキテクチャ](ARCHITECTURE.md)、試験の結果は[検証記録](README.md#検証結果を調べる)を参照。
+
 守る対象はローカルのファイル、認証情報、利用者のアカウントと課金、サービスの利用制限、更新鍵、ビルド成果物、プラグインの来歴である。上流もサイトも侵害され得る。URL、レスポンス、プラグインと UI の指示はすべて入力として検証する。
 
 ## 境界とデータの流れ
@@ -29,9 +31,13 @@ flowchart TD
 
 ## 実験で許可する範囲
 
-[実験ランチャー](../tools/m0/run_lab.py) は外部の専用領域、ローカルの Unix ソケット、一般ユーザー、固定した4件のソースハッシュを要求する。ビルドはキーワード展開後のツリーも照合し、後続ジョブはローカルビルドの全ファイルを再照合する。初期の未認証 SVN 取得には、別の取得結果、UUID、版、ハッシュ、ライセンスの確認を重ねた。[調査上の限界](verification/M0-UPSTREAM.md)を残す。出所が異なるバイナリ、既存のプロファイル、利用者のデータは入力にできない。
+[実験ランチャー](../tools/m0/run_lab.py) は外部の専用領域、ローカルの Unix ソケット、一般ユーザー、固定した4件のソースハッシュを要求する。ビルドはキーワード展開後のツリーも照合し、後続ジョブはローカルビルドの全ファイルを再照合する。
 
-Linux コンテナは外部通信なし、ポート公開なし、読み取り専用ルート、全 capability 削除、権限昇格禁止、seccomp フィルター有効。入力・実験コード・既存ビルドは読み取り専用で、書込み先は専用の空の出力先と一時領域に限る。4 CPU、5 GiB、512 PID、1ジョブ900秒。中の [guard.py](../tools/m0/lab/guard.py) がルート権限、書込み可能なルート、外向き経路、想定外のホスト領域や資源上限の欠落を検出したら、上流を起動しない。
+初期の未認証 SVN 取得には、別の取得結果、UUID、版、ハッシュ、ライセンスの確認を重ねた。[調査上の限界](verification/M0-UPSTREAM.md)を残す。出所が異なるバイナリ、既存のプロファイル、利用者のデータは入力にできない。
+
+Linux コンテナは外部通信なし、ポート公開なし、読み取り専用ルート、全 capability 削除、権限昇格禁止、seccomp フィルター有効。入力・実験コード・既存ビルドは読み取り専用で、書込み先は専用の空の出力先と一時領域に限る。4 CPU、5 GiB、512 PID、1ジョブ900秒。
+
+中の [guard.py](../tools/m0/lab/guard.py) がルート権限、書込み可能なルート、外向き経路、想定外のホスト領域や資源上限の欠落を検出したら、上流を起動しない。
 
 許可する実験は固定版のビルド、メタデータ抽出、型解析、合成した入力によるメソッド試験、隔離したローカル転送に限る。JDK のコンパイラは注釈処理を無効化する。テスト用 JVM の終了試験だけが固定の子プロセスを起動する。実サービスへの接続、第三者コンテンツの保存、実アカウント、認証回避、支払いは扱わない。
 
@@ -58,6 +64,8 @@ Linux コンテナは外部通信なし、ポート公開なし、読み取り�
 | Windows | 専用 AppContainer、ACL、Job Object とネットワーク制御 | 管理者権限なしでホーム、他プロセス、子の逸脱、送信とファイル共有を拒否 |
 | macOS | 署名した専用ヘルパーと App Sandbox、限定した IPC | 権限継承、ユーザーファイル、通信と子プロセスの回収、署名配布後の挙動を検査 |
 
-3 OS とも製品版の Legacy は既定で無効とする。専用領域、認証付き IPC、実行制限、子の回収、通信遮断のいずれかを満たせない場合は有効化しない。Java Security Manager に依存しない。実験用 Docker には同一コンテナ内のループバック通信と出力領域の共有が残る。内部の出力容量、同一 UID の干渉、コンテナ基盤の脆弱性を製品の隔離で解決したとは扱わない。
+3 OS とも製品版の Legacy は既定で無効とする。専用領域、認証付き IPC、実行制限、子の回収、通信遮断のいずれかを満たせない場合は有効化しない。Java Security Manager に依存しない。
+
+実験用 Docker には同一コンテナ内のループバック通信と出力領域の共有が残る。内部の出力容量、同一 UID の干渉、コンテナ基盤の脆弱性を製品の隔離で解決したとは扱わない。
 
 設計根拠は [OWASP SSRF 対策](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)、[Docker のネットワーク分離](https://docs.docker.com/engine/network/drivers/none/)、[Go のルート制限](https://go.dev/blog/osroot)、[TUF 仕様](https://theupdateframework.github.io/specification/latest/)、[Landlock](https://docs.kernel.org/userspace-api/landlock.html)、[AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation)、[App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) による。
