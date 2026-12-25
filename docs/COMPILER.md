@@ -1,6 +1,6 @@
 # Java から観測用 DSL まで
 
-JDownloader の Java メソッドを、比較用の [DSL](DSL_SPEC.md) に変換する開発用ツールの説明。通常のダウンロードと配布物では、この変換を使わない。結果の集計は[互換性の確認](COMPATIBILITY.md)にある。
+JDownloader の Java メソッドを、比較用の [DSL](DSL_SPEC.md) などに変換する開発用ツールの説明。利用者の環境では、この変換を実行しない。配布候補の ZIP に、上流の変換結果は含めない。結果の集計は[互換性の確認](COMPATIBILITY.md)にある。
 
 対象は自作の [Local.java](../tests/fixtures/fixture/Local.java) と [M0 の固定5メソッド](verification/M0-POC.md)。任意の Java プログラムを受け付ける変換器ではない。入力の出所、呼出すメソッド、初期状態と比較項目をあらかじめ限定する。[ADR 0006](adr/0006-typed-translation.md) で版と停止条件を定めた。
 

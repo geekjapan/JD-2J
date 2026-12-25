@@ -112,7 +112,8 @@ pluginctl inspect -runtime wasm < check.json
 |---|---|---|
 | 200 | `ok` | 真 |
 | 429 | `temporary` | 偽 |
-| その他 | `unsupported` として停止 | |
+
+その他の最終応答では、結果の JSON を返しません。`unsupported` と表示し、0以外で終わります。
 
 ## 合成応答の再生
 

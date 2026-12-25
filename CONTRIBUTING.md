@@ -19,12 +19,12 @@
 
 次のパッケージを、対象の OS に合わせて入れます。
 
-| 用途 | CI で使う版 |
-|---|---|
-| [Python](https://www.python.org/downloads/) | 3.13.17 |
-| [JDK](https://adoptium.net/temurin/releases/?version=21) | Temurin 21.0.13 系。JRE には javac がないので使えません |
-| [Go](https://go.dev/dl/) | 1.26.12 |
-| Git | 指定なし |
+| パッケージ | 必要な版 | CI で使う版 |
+|---|---|---|
+| [Python](https://www.python.org/downloads/) | 3.13 | 3.13.17 |
+| [JDK](https://adoptium.net/temurin/releases/?version=21) | 21。JRE には javac がないので使えません | Temurin 21.0.13 系 |
+| [Go](https://go.dev/dl/) | 1.26 | 1.26.12 |
+| Git | 指定なし | ランナーに付属の版 |
 
 PATH に `python3`、`java`、`javac`、`go`、`gofmt`、`git` を通します。Windows では `python3` を `python` に読み替えてください。
 
@@ -39,14 +39,14 @@ python3 scripts/test/core.py --bench
 python3 scripts/test/check.py
 ```
 
-PR を検証するときは、対象のブランチかコミットを選んでから実行します。初回は Go のモジュールとチェックサムを取得します。取得した後は、環境変数 `GOPROXY=off` を付けて再試験できます。通常のテストには、JDownloader のソース、Docker、実アカウントは不要です。
+PR を検証するときは、対象のブランチかコミットを選んでから実行します。初回は Go のモジュールとチェックサムを取得します。取得した後は、環境変数 `GOPROXY=off` を付けて再試験できます。通常のテストには、[上流](docs/README.md#用語)のソース、Docker、実アカウントは不要です。
 
 - [core.py](scripts/test/core.py) は Java を使わずにビルドし、合成配信元で CLI を別プロセスから操作します。短時間で済ませるときは `--bench` を外します。
-- [check.py](scripts/test/check.py) は次の順に検査します。
-  1. Python のコンパイル、合成データの単体テストと統合テスト
-  2. Java の警告をエラーとして扱う解析ツールのコンパイル、候補の抽出と変換の成功と拒否
-  3. 文書のリンクと依存関係
-  4. CGO と Go workspace を無効にした gofmt、モジュールの照合、`go vet`、`go test`、依存ファイルの差分
+- [check.py](scripts/test/check.py) は次を検査します。Go の検査は最後に行います。
+  - Python のコンパイル、合成データの単体テストと統合テスト
+  - Java の警告をエラーとして扱う解析ツールのコンパイル、候補の抽出と変換の成功と拒否
+  - 文書のリンクと依存関係
+  - CGO と Go workspace を無効にした gofmt、モジュールの照合、`go vet`、`go test`、依存ファイルの差分
 
   POSIX 以外では、非公開台帳の作成を拒否することも試します。
 - CGO を使える環境では、`CGO_ENABLED=1 go test -race ./...` で競合も調べます。
@@ -82,7 +82,7 @@ Linux では Subversion を入れて、`python3 scripts/test/updates_svn.py` も
 
 CI は使い捨ての試験鍵だけで、署名と拒否を検証します。[候補の確認範囲と復旧](docs/BETA.md)と[更新手順](docs/UPDATES.md)も参照してください。
 
-配布試験は、展開した実物で [Java なしの転送と検査](tests/portable/portable_test.go)も実行します。この部分だけを試すときは、検証済みの `jd2j` と `pluginctl` を置いたディレクトリの絶対パスを `BIN_DIR` に指定します。
+配布試験は、展開した実物で [Java なしの転送と検査](tests/portable/portable_test.go)も実行します。この部分だけを試すときは、検証済みの `jd2j` と `pluginctl` を置いたディレクトリの絶対パスを `BIN_DIR` に指定します。上流のソースやサイトへの接続は不要です。
 
 ```sh
 go test -v -count=1 -tags portable_check ./tests/portable -args -bin-dir "$BIN_DIR"
@@ -124,14 +124,14 @@ gitleaks dir --redact=100 --no-banner .
 [GitHub Actions](.github/workflows/m0.yml) は、公開リポジトリの `main` 宛ての PR と `main` の更新を対象に、標準の Linux、macOS、Windows ランナーで `core.py`、`check.py`、画面試験、配布試験を実行します。Linux では `updates_svn.py` も実行します。
 
 - Action はコミット単位で固定します。権限は contents の読取りだけで、checkout の認証は保持しません。
-- JDownloader のソースの取得、付属物のアップロード、本番署名、配布は行いません。
+- 上流のソースの取得、付属物のアップロード、本番署名、配布は行いません。
 
 ## 非公開の比較試験
 
 次の試験は、隔離と権利審査が済んだローカル環境だけで行います。通常のテストに非公開の入力は不要です。提出するときは、全コミットの由来と差分を確認してください。
 
 - [固定版の実験手順](docs/verification/M0-LAB.md)
-- [Legacy の検証手順](docs/LEGACY.md)。自作の Java を使う部分は、`core.py` と `check.py` に含まれます。
+- [Legacy の検証手順](docs/LEGACY.md)。通常の回帰試験は、`core.py` と `check.py` に含まれます。自作の Java を使うのは `check.py` です。
 - [第2期の作業と受入条件](docs/PROJECT_PLAN_V2.md)にある、ローカルの[個別比較](docs/COMPATIBILITY.md#study)。自作データを使う CI とは分けて扱います。
 
 中間表現を拡張するときは、旧版が新しい表現を拒否することと、DSL と WASM の結果が一致することを両方確認します。
