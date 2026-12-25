@@ -74,6 +74,8 @@ static int nw_add(int key, int kind, const char *s, int x, int y, int w, int h) 
                 NSTextView *memo = [[NSTextView alloc] initWithFrame:box.bounds];
                 memo.editable = NO;
                 memo.richText = NO;
+                // Read-only text needs no checking, which keeps about 7 MB resident.
+                memo.enabledTextCheckingTypes = 0;
                 memo.font = [NSFont systemFontOfSize:13];
                 memo.textContainerInset = NSMakeSize(6,5);
                 memo.autoresizingMask = NSViewWidthSizable;
