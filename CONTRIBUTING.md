@@ -23,7 +23,7 @@
 |---|---|---|
 | [Python](https://www.python.org/downloads/) | 3.13 | 3.13.17 |
 | [JDK](https://adoptium.net/temurin/releases/?version=21) | 21。JRE には javac がないので使えません | Temurin 21.0.13 系 |
-| [Go](https://go.dev/dl/) | 1.26 | 1.26.12 |
+| [Go](https://go.dev/dl/) | 1.26。[配布試験](#配布物を試験する)には 1.26.12 が必要です | 1.26.12 |
 | Git | 指定なし | ランナーに付属の版 |
 
 PATH に `python3`、`java`、`javac`、`go`、`gofmt`、`git` を通します。Windows では `python3` を `python` に読み替えてください。

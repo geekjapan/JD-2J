@@ -102,7 +102,7 @@ pluginctl inspect -runtime wasm < check.json
 
 ### `crawl_links`
 
-リダイレクトには追従しません。302 の絶対 URL を、入力元か、指定した `output_origin` に限って返します。200、404、Location のない302は `not-found` です。
+リダイレクトには追従しません。302 の絶対 URL を、入力元か、指定した `output_origin` に限って返します。200、404、Location のない302は `not-found` です。その他の応答では、結果の JSON を返しません。`unsupported` と表示し、0以外で終わります。
 
 ### `check_availability`
 

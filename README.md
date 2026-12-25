@@ -44,7 +44,7 @@ JD-2J は、Windows、macOS、Linux で動くダウンロードマネージャ�
    ./jd2j get -dir downloads -parts 4 https://example.org/data.bin
    ```
 
-Windows では、PowerShell で次のように実行します。保存先には、ユーザープロファイル内に作った自分専用の NTFS フォルダーを使ってください。
+Windows では、手順1の `git clone` と `cd` を済ませてから、PowerShell で次のように実行します。保存先には、ユーザープロファイル内に作った自分専用の NTFS フォルダーを使ってください。
 
 ```powershell
 go build -o jd2j.exe ./cmd/jd2j
