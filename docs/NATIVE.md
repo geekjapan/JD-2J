@@ -1,10 +1,24 @@
-# Java なしで利用できる機能
+# 検査ガイド
 
-直接取得できるファイルには [jd2j の GET とキュー](CLI.md) を使う。URL の候補、メタデータ、応答状態を調べる場合は `pluginctl inspect` を使う。検査結果の URL は未確認の入力として扱う。検査はファイルを保存せず、キューにも送らない。
+`pluginctl inspect` は、URL の候補、メタデータ、リンク、応答の状態を調べます。Java は不要です。ファイルは保存せず、キューにも送りません。検査結果の URL は、未確認の入力として扱ってください。
+
+ファイルを取得する場合は、[jd2j](CLI.md) を使います。
+
+## 用意する
+
+リポジトリの直下でビルドします。
+
+```sh
+go build -o pluginctl ./cmd/pluginctl
+```
+
+以下の例では、`pluginctl` が PATH にあるものとします。URL とファイルの情報は試験用の例です。実サイトのアカウント、Cookie、署名付き URL は入力しないでください。
 
 ## 通信せずに試す
 
-以下の JSON を `check.json` に保存する。URL とファイル情報は試験用の例で、実サイトのアカウント、Cookie、署名付き URL は入力しない。
+### メタデータを調べる
+
+次の JSON を `check.json` に保存します。
 
 ```json
 {
@@ -22,14 +36,18 @@
 }
 ```
 
+同じ入力を、2つの実行方式で試せます。既定は `dsl` です。
+
 ```sh
 pluginctl inspect < check.json
 pluginctl inspect -runtime wasm < check.json
 ```
 
-既定は `dsl`。どちらも `result.url` が `https://target.example/item`、`candidate` が `https://files.example/doc/group/item/v1`、`transfer_allowed` が `false` になる。候補の存在をネットワークで確認したわけではない。
+どちらの結果も、`result.url` が `https://target.example/item`、`candidate` が `https://files.example/doc/group/item/v1`、`transfer_allowed` が `false` になります。候補が実在するかどうかを、ネットワークで確認したわけではありません。
 
-同じコマンドで次の入力も試せる。1回の GET に対する合成応答から、エスケープ表現を保った `https://target.example/a%2Fb` を `result.links` に返す。
+### リンクを抽出する
+
+1回の GET に対する合成応答から、エスケープ表現を保った `https://target.example/a%2Fb` を `result.links` に返します。
 
 ```json
 {
@@ -45,7 +63,9 @@ pluginctl inspect -runtime wasm < check.json
 }
 ```
 
-次の例では同じオリジンで Cookie を再送し、429 に対して `temporary` と `retry_after_ms=3600000` を返す。実際には待機も再試行もしない。
+### 応答の状態を調べる
+
+同じオリジンで Cookie を再送し、429 に対して `temporary` と `retry_after_ms=3600000` を返します。実際には、待機も再試行もしません。
 
 ```json
 {
@@ -61,16 +81,65 @@ pluginctl inspect -runtime wasm < check.json
 }
 ```
 
-## 入力と結果
+## 入力の規則
 
-- 標準入力は1 MiB 以下の UTF-8 JSON 1件。未知の項目、重複キー、キーの大文字表記、`null`、ペアを成さないサロゲートのエスケープを拒否する。任意項目の値がないときは項目自体を省く。入力の `url` は HTTP/HTTPS で、認証情報、クエリ、フラグメントを含めない。オリジンは小文字のスキームとホスト、必要ならポートを含め、末尾の `/` を省く。
-- `fetch_metadata` は同じスキームの `output_origin` にホストを置換する。`previous_name` と `previous_size` があればそれぞれ優先する。サイズはバイト単位。`base` は HTTPS。候補の作成で短縮される連続スラッシュや `.`・`..` の区間は拒否する。残る3要素は区切りやエスケープ不要の識別子。識別子の欠落は `not-found`、危険な要素や不正なファイル名はエラーになる。`exclusive`、`follow`、`available` は入力情報に基づくセッション方針・後続処理の可否で、転送の許可を与えない。
-- `crawl_links` は追従せず、302 の絶対 URL を入力元か指定した `output_origin` に限って返す。200、404、302 の Location 欠落は `not-found`。`check_availability` は同一オリジンで最大4要求、200 は `ok` で `available` が真、429 は上記の一時エラーで偽。その他の最終応答は `unsupported` として停止する。
-- `replay` を指定すると [Broker](COMPATIBILITY.md) が合成応答の順序と Cookie を確認する。再生 URL の日本語パスは送信時と同じ表記に変換する。`%2F` と `/` は区別する。`requests` と `cookie` は再生時だけ読む。`replay: false` の場合、通信履歴や Cookie の観測値は提供しない。出力は転送先やパスを含み得るため公開ログに流さない。
-- 結果のある検査は終了コード0。`result.status` で成否を区別する。入力不正、権限不足、再生の不一致、未対応や上限超過は非ゼロで終了する。別ランタイムへの再試行は行わない。
+標準入力から、1 MiB 以下の UTF-8 の JSON を1件受け取ります。
+
+- 未知の項目、重複するキー、キーの大文字表記、`null`、ペアを成さないサロゲートのエスケープを拒否します。任意の項目に値がないときは、項目自体を省いてください。
+- `url` は HTTP または HTTPS です。認証情報、クエリ、フラグメントを含めないでください。
+- オリジンには、小文字のスキームとホスト、必要ならポートを書きます。末尾の `/` は省きます。
+
+## 操作ごとの動作
+
+### `fetch_metadata`
+
+ホストを、同じスキームの `output_origin` に置き換えます。
+
+- `previous_name` と `previous_size` があれば、それぞれを優先します。サイズの単位はバイトです。
+- `base` は HTTPS です。候補を作るときに短縮される連続スラッシュや、`.` と `..` の区間は拒否します。残る3要素には、区切りやエスケープが不要な識別子を使います。
+- 識別子が欠けている場合は `not-found`、危険な要素や不正なファイル名はエラーになります。
+- `exclusive`、`follow`、`available` は、入力した情報に基づくセッションの方針と後続処理の可否です。転送の許可を与えるものではありません。
+
+### `crawl_links`
+
+リダイレクトには追従しません。302 の絶対 URL を、入力元か、指定した `output_origin` に限って返します。200、404、Location のない302は `not-found` です。その他の応答では、結果の JSON を返しません。`unsupported` と表示し、0以外で終わります。
+
+### `check_availability`
+
+同じオリジンに、最大4回の要求を送ります。
+
+| 最終応答 | `result.status` | `available` |
+|---|---|---|
+| 200 | `ok` | 真 |
+| 429 | `temporary` | 偽 |
+
+その他の最終応答では、結果の JSON を返しません。`unsupported` と表示し、0以外で終わります。
+
+## 合成応答の再生
+
+`replay` を指定すると、[Broker](COMPATIBILITY.md) が合成応答の順序と Cookie を確認します。
+
+- 再生する URL の日本語のパスは、送信時と同じ表記に変換します。`%2F` と `/` は区別します。
+- 結果の `requests` と `cookie` は、再生したときだけ読んでください。`replay` が `false` の結果には、通信履歴や Cookie の観測値がありません。
+
+## 結果と終了コード
+
+- 結果がある検査は、終了コード0で終わります。成否は `result.status` で区別します。
+- 入力の不正、権限の不足、再生の不一致、未対応、上限の超過では、0以外で終わります。別の実行方式での再試行は行いません。
+- 出力には、転送先やパスが含まれることがあります。公開のログに流さないでください。
 
 ## 許可済みの接続先を調べる
 
-`crawl_links` と `check_availability` に限り、利用権限を確認した公開先で `replay` を省き、`pluginctl inspect -live "$ORIGIN" < check.json` と指定する。`ORIGIN` は入力の URL と同じオリジンを1回だけ指定する。再生との併用や空の値、`"replay": null` は通信前に拒否する。パスは JSON の `url` に含め、送信前に確認する。`output_origin` はリンクの返却用で、別のサーバーへの追従許可には使わない。自動試験では実サイトに接続しない。
+利用する権限を確認した公開の接続先は、実際の通信で調べられます。対象は `crawl_links` と `check_availability` です。JSON から `replay` を省き、`-live` で接続先を指定します。
 
-[実行上限と命令](DSL_SPEC.md)・[設計判断](adr/0010-native-inspection.md)・[検証済み範囲の集計](COMPATIBILITY.md) を参照。
+```sh
+pluginctl inspect -live "$ORIGIN" < check.json
+```
+
+- `ORIGIN` には、入力の URL と同じオリジンを1回だけ指定します。`replay` との併用、空の値、`"replay": null` は、通信する前に拒否します。
+- パスは JSON の `url` に含めます。送信する前に確認してください。
+- `output_origin` はリンクを返すときに使います。別のサーバーへの追従を許可するものではありません。
+
+自動試験では、実サイトに接続しません。
+
+[実行の上限と命令](DSL_SPEC.md)、[設計の判断](adr/0010-native-inspection.md)、[検証済みの範囲](COMPATIBILITY.md)も参照してください。
