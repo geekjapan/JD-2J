@@ -64,6 +64,8 @@ jd2j cancel -dir downloads JOB_ID
 
 `resume` は、一時停止したジョブか失敗したジョブを登録し直します。ワーカーが常駐していなければ、続けて `run` を起動してください。
 
+失敗した `get` や `add` は、同じコマンドをもう一度実行しても再試行できます。URL、保存名、`-size`、`-sha256`、`-parts`、`-priority` がすべて同じなら、失敗したジョブを登録し直します。どれかが違う場合は、その名前を使っているジョブの ID と、中止するコマンドを表示します。
+
 | 状態 | 意味 |
 |---|---|
 | `pausing`、`cancelling` | 停止の要求を受け付けた状態 |
@@ -77,7 +79,9 @@ jd2j cancel -dir downloads JOB_ID
 
 | 表示 | 原因 |
 |---|---|
-| `destination already exists` | 保存名の衝突 |
+| `destination already exists` | 保存名の衝突。保存先の同名のファイルか、その名前を使っている未完了のジョブの ID を示します |
+| `unsafe name or storage path` | 保存先を使えない。存在しない、ディレクトリではない、リンクである、ほかのアカウントが所有しているか書き込めるなど、続けて理由と対処を示します |
+| `network policy denied request` | ローカル、プライベート、リンクローカルなど、公開されていないアドレスへの接続。リダイレクト先も対象です。[接続先の制限](#接続先の制限)を参照してください |
 | `content verification failed` | サイズか SHA-256 が指定値と一致しない。または、転送中のファイルが保存先で変更された |
 | `HTTP 503` などの 429・5xx、`transfer interrupted` | 再試行を打ち切った |
 | `source connection rejected` | 証明書を検証できない場合など、再試行しない接続の失敗 |

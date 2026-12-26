@@ -62,6 +62,7 @@ func scroll(end int) int   { return int(C.nw_scroll(C.int(queue), C.int(end))) }
 func selection(id int) int { return int(C.nw_selection(C.int(id))) }
 func choose(id, at int)    { C.nw_select(C.int(id), C.int(at)) }
 func poll() int            { return int(C.nw_poll()) }
+func wait(ms int)          { C.nw_wait(C.int(ms)) }
 func openWindow() bool     { return C.nw_open(940, 636) != 0 }
 func present() bool        { return C.nw_show() != 0 }
 func press(id int) int     { return int(C.nw_press(C.int(id))) }

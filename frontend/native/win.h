@@ -103,6 +103,8 @@ static int nw_poll(void) {
     }
     return IsWindow(panel) ? action : -1;
 }
+// Messages sent from another process, such as UI Automation queries, run only while this thread pumps. Wake for them at once.
+static void nw_wait(int ms) { MsgWaitForMultipleObjectsEx(0,NULL,ms,QS_ALLINPUT,MWMO_INPUTAVAILABLE); }
 static void nw_set(int id,const char *s) {
     wchar_t *text=wide(s);
     if (text) SetWindowTextW(widgets[id],text);

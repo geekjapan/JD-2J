@@ -52,6 +52,25 @@ func Reason(failure string) string {
 	return "transfer"
 }
 
+// UnsafeDir tells why a download directory or its private data was refused. It matches ErrName.
+type UnsafeDir struct {
+	Path    string
+	Problem string // missing, file, link, owner, shared (others may write) or exposed (others may access private data)
+	Who     string // who owns or may change it, for owner and shared
+}
+
+func (u *UnsafeDir) Error() string { return ErrName.Error() }
+func (u *UnsafeDir) Unwrap() error { return ErrName }
+
+// at names the refused path on a problem from checkPath.
+func at(path string, err error) error {
+	var u *UnsafeDir
+	if errors.As(err, &u) && u.Path == "" {
+		u.Path = path
+	}
+	return err
+}
+
 const privateDir = ".jd2j"
 
 type storage struct {
@@ -65,11 +84,19 @@ func openStorage(dir string, fresh bool) (*storage, error) {
 		return nil, ErrName
 	}
 	info, err := os.Lstat(abs)
-	if err != nil || !info.IsDir() {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, &UnsafeDir{Path: abs, Problem: "missing"}
+	case err != nil:
 		return nil, ErrName
+	// Windows reports a junction or another reparse point that is not a symbolic link as irregular.
+	case info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0:
+		return nil, &UnsafeDir{Path: abs, Problem: "link"}
+	case !info.IsDir():
+		return nil, &UnsafeDir{Path: abs, Problem: "file"}
 	}
 	if err = checkPath(abs, info, false); err != nil {
-		return nil, err
+		return nil, at(abs, err)
 	}
 	root, err := os.OpenRoot(abs)
 	if err != nil {
@@ -97,7 +124,7 @@ func openStorage(dir string, fresh bool) (*storage, error) {
 		return nil, ErrName
 	}
 	if e = checkPath(filepath.Join(abs, privateDir), meta, true); e != nil {
-		return nil, e
+		return nil, at(filepath.Join(abs, privateDir), e)
 	}
 	ok = true
 	return &storage{root, abs}, nil

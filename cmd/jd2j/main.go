@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"runtime"
 	"time"
 
 	"github.com/geekjapan/JD-2J/internal/download"
@@ -151,6 +152,9 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	switch action {
 	case "get", "add":
 		job, err := db.Add(spec)
+		if errors.Is(err, download.ErrCollision) {
+			job, err = retry(db, spec, *dir)
+		}
 		if err != nil {
 			return err
 		}
@@ -223,8 +227,48 @@ func batches(ctx context.Context, db *download.Engine, r io.Reader, w io.Writer,
 	}
 }
 
+// collision names what keeps the output name: a file in dir, or the unfinished job.
+type collision struct {
+	dir, name string
+	job       download.Job
+}
+
+func (c collision) Error() string { return download.ErrCollision.Error() }
+func (c collision) Unwrap() error { return download.ErrCollision }
+
+// retry lets the same get or add run again after a failure. Any other request leaves the name with its holder.
+func retry(db *download.Engine, spec download.Spec, dir string) (download.Job, error) {
+	job, err := db.Retry(spec)
+	if !errors.Is(err, download.ErrState) {
+		return job, err
+	}
+	c := collision{dir: dir, name: spec.Name}
+	if holder, err := db.Holder(spec.Name); err == nil {
+		c.job = holder
+	} else if !errors.Is(err, download.ErrState) {
+		return download.Job{}, err
+	}
+	return download.Job{}, c
+}
+
 // The error names the cause. Add the next step where the user can fix it.
 func explain(err error) string {
+	var c collision
+	if errors.As(err, &c) {
+		if c.job.ID == "" {
+			return fmt.Sprintf("%v. %s already exists in %s. Choose another -name. The existing file is unchanged.", err, c.name, c.dir)
+		}
+		return fmt.Sprintf(`%v. Job %s (%s) uses the name %s. Choose another -name, or cancel that job with: jd2j cancel -dir "%s" %s`,
+			err, c.job.ID, c.job.State, c.name, c.dir, c.job.ID)
+	}
+	var refused *download.UnsafeDir
+	if errors.As(err, &refused) {
+		return err.Error() + ". " + explainDir(refused)
+	}
+	// A job reports its stored failure text, so compare the text as download.Reason does.
+	if errors.Is(err, network.ErrDenied) || err.Error() == network.ErrDenied.Error() {
+		return err.Error() + ". JD-2J connects only to public addresses. It refuses local, private and link-local addresses, also after a redirect."
+	}
 	switch download.Reason(err.Error()) {
 	case "collision":
 		return err.Error() + ". Choose another -name. The existing file or job is unchanged."
@@ -234,6 +278,27 @@ func explain(err error) string {
 		return err.Error() + ". The source did not answer properly and no retries remain. Resume the job and run it later."
 	}
 	return err.Error()
+}
+
+func explainDir(u *download.UnsafeDir) string {
+	switch u.Problem {
+	case "missing":
+		return u.Path + " does not exist. Create it, then run the command again."
+	case "file":
+		return u.Path + " is not a directory. Give -dir a directory."
+	case "link":
+		return u.Path + " is a link, junction or other reparse point, such as a cloud file placeholder. Use an ordinary local directory."
+	case "owner":
+		return u.Path + " is owned by " + u.Who + ". Use a directory that you own."
+	case "shared":
+		if runtime.GOOS == "windows" {
+			return u.Path + " can be changed by " + u.Who + ". Use a folder that only you, Administrators and SYSTEM can change, such as a new folder in your user profile."
+		}
+		return u.Path + " can be changed by " + u.Who + ". Remove their write access with chmod go-w, or use a new directory in your home directory."
+	case "exposed":
+		return u.Path + " can be accessed by " + u.Who + ". JD-2J keeps this data private to you. Restore its permissions, or use a new download directory."
+	}
+	return u.Path
 }
 
 func main() {
