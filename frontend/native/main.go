@@ -67,9 +67,10 @@ func layout() {
 	create(connect, button, "接続", 764, 12, 152, 36)
 
 	title(heading, "新しいダウンロード", 24, 66, 420)
+	// Windows names a control after the label created just before it, so each label precedes its control.
 	title(label, "取得方法", 24, 101, 246)
-	title(label, "サイト設定", 282, 101, 158)
 	create(source, choice, "取得方法", 24, 130, 248, 36)
+	title(label, "サイト設定", 282, 101, 158)
 	create(site, choice, "サイト設定", 282, 130, 162, 36)
 	title(label, "URL", 24, 176, 72)
 	create(address, secret, "取得先 URL（非表示）", 104, 172, 340, 36)
@@ -100,10 +101,10 @@ func layout() {
 	create(cancelJob, button, "中止", 776, 345, 140, 36)
 	title(heading, "既定の設定", 476, 402, 426)
 	title(label, "分割数  1–16", 476, 436, 130)
-	title(label, "優先度  −10–10", 618, 436, 144)
-	title(label, "通知", 776, 436, 140)
 	create(parts, entry, "分割数", 476, 468, 130, 36)
+	title(label, "優先度  −10–10", 618, 436, 144)
 	create(priority, entry, "優先度", 618, 468, 144, 36)
+	title(label, "通知", 776, 436, 140)
 	create(notify, choice, "通知", 776, 468, 140, 36)
 	fill(notify, []string{"オフ", "オン"}, 0)
 	create(save, button, "設定を保存", 476, 528, 440, 38)
@@ -359,7 +360,7 @@ func run(origin string) bool {
 				s.buttons()
 			}
 		}
-		time.Sleep(16 * time.Millisecond)
+		wait(16)
 	}
 }
 

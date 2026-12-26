@@ -36,8 +36,11 @@ func checkPath(path string, info os.FileInfo, private bool) error {
 
 func checkACL(sd *windows.SECURITY_DESCRIPTOR, info os.FileInfo, private bool) error {
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
-	if !ok || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if !ok {
 		return ErrName
+	}
+	if attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return &UnsafeDir{Problem: "link"}
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -50,8 +53,11 @@ func checkACL(sd *windows.SECURITY_DESCRIPTOR, info os.FileInfo, private bool) e
 	if err != nil {
 		return ErrDisk
 	}
-	if owner == nil || !trusted(owner) {
+	if owner == nil {
 		return ErrName
+	}
+	if !trusted(owner) {
+		return &UnsafeDir{Problem: "owner", Who: account(owner)}
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
@@ -75,10 +81,26 @@ func checkACL(sd *windows.SECURITY_DESCRIPTOR, info os.FileInfo, private bool) e
 		}
 		who := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		if (private || ace.Mask&writes != 0) && !trusted(who) && !who.IsWellKnown(windows.WinCreatorOwnerRightsSid) {
-			return ErrName
+			problem := "shared"
+			if private {
+				problem = "exposed"
+			}
+			return &UnsafeDir{Problem: problem, Who: account(who)}
 		}
 	}
 	return nil
+}
+
+// account names a SID as DOMAIN\name, or as its string form when it has no name.
+func account(s *windows.SID) string {
+	name, domain, _, err := s.LookupAccount("")
+	switch {
+	case err != nil:
+		return s.String()
+	case domain == "":
+		return name
+	}
+	return domain + `\` + name
 }
 
 // Windows does not expose directory fsync. Reconcile process interruption by file identity.

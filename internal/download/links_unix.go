@@ -15,8 +15,15 @@ func checkPath(_ string, info os.FileInfo, private bool) error {
 	if private {
 		mask = 0077
 	}
-	if !ok || st.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&mask != 0 {
+	switch {
+	case !ok:
 		return ErrName
+	case st.Uid != uint32(os.Geteuid()):
+		return &UnsafeDir{Problem: "owner", Who: "another user"}
+	case info.Mode().Perm()&mask != 0 && private:
+		return &UnsafeDir{Problem: "exposed", Who: "the group or other users"}
+	case info.Mode().Perm()&mask != 0:
+		return &UnsafeDir{Problem: "shared", Who: "the group or other users"}
 	}
 	return nil
 }

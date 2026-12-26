@@ -26,6 +26,11 @@ func TestPrivatePermissions(t *testing.T) {
 		if _, err = Open(dir, Options{}); !errors.Is(err, ErrName) {
 			t.Fatalf("unsafe permissions allowed for %s: %v", name, err)
 		}
+		want := map[string]string{".": "shared", privateDir: "exposed"}[name]
+		var refused *UnsafeDir
+		if want != "" && (!errors.As(err, &refused) || refused.Problem != want || refused.Path != filepath.Join(dir, name)) {
+			t.Fatalf("the refusal of %s does not name the problem: %+v", name, refused)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,6 +77,82 @@ func TestExplainChangedPartialFile(t *testing.T) {
 	}
 	if text := explain(err); download.Reason(err.Error()) != "integrity" || !strings.Contains(text, "partial file") || !strings.Contains(text, "cancel") {
 		t.Errorf("a changed partial file is explained as %q", text)
+	}
+}
+
+// Running the same get again retries the failed job. A different request names the job that keeps the name.
+func TestSameGetRetriesFailedJob(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+	down.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			w.WriteHeader(503)
+		}
+		_, _ = w.Write([]byte("jd2j"))
+	}))
+	defer srv.Close()
+	get := func(more ...string) error {
+		args := append([]string{"get", "-dir", dir, "-fixture-origin", srv.URL, "-retries", "0", "-name", "a"}, more...)
+		return run(t.Context(), append(args, srv.URL+"/file"), io.Discard)
+	}
+	if err := get(); err == nil {
+		t.Fatal("an unavailable source was saved")
+	}
+	failed := jobs(t, dir)
+	if text := explain(get("-sha256", strings.Repeat("0", 64))); !strings.Contains(text, failed[0].ID+" (failed)") || !strings.HasSuffix(text, `jd2j cancel -dir "`+dir+`" `+failed[0].ID) {
+		t.Errorf("a different request is explained as %q", text)
+	}
+	down.Store(false)
+	if err := get(); err != nil {
+		t.Fatal("the same get did not retry:", explain(err))
+	}
+	if after := jobs(t, dir); len(after) != 1 || after[0].ID != failed[0].ID || after[0].State != "complete" {
+		t.Fatalf("the retry left %+v", after)
+	}
+	if text := explain(get()); !strings.Contains(text, "a already exists in "+dir) {
+		t.Errorf("an existing file is explained as %q", text)
+	}
+}
+
+func jobs(t *testing.T, dir string) []download.Job {
+	t.Helper()
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"list", "-dir", dir}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var list []download.Job
+	if err := json.Unmarshal(out.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func TestExplainRefusedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{filepath.Join(dir, "missing"): "does not exist. Create it", file: "is not a directory"} {
+		err := run(t.Context(), []string{"list", "-dir", path}, io.Discard)
+		if text := explain(err); !errors.Is(err, download.ErrName) || !strings.Contains(text, path+" "+want) {
+			t.Errorf("-dir %s is explained as %q", path, text)
+		}
+	}
+}
+
+func TestExplainLocalAddress(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	err := run(t.Context(), []string{"get", "-dir", dir, "http://127.0.0.1:9/file"}, io.Discard)
+	if text := explain(err); !strings.Contains(text, "only to public addresses") {
+		t.Errorf("a loopback URL is explained as %q", text)
 	}
 }
 

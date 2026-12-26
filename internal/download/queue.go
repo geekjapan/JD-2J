@@ -904,6 +904,10 @@ func (e *Engine) Control(id, action string) (Job, error) {
 	default:
 		return Job{}, ErrState
 	}
+	return e.control(id, action, expr)
+}
+
+func (e *Engine) control(id, action, expr string) (Job, error) {
 	request, err := e.controlLock(context.Background())
 	if err != nil {
 		return Job{}, err
@@ -935,6 +939,29 @@ func (e *Engine) Control(id, action string) (Job, error) {
 		err = e.discard(id)
 	}
 	return j, err
+}
+
+// Holder reads the unfinished job that keeps name. It returns ErrState when no job does.
+func (e *Engine) Holder(name string) (Job, error) {
+	return scan(e.reads.QueryRow(jobColumns+"WHERE name=? AND state NOT IN ('cancelled','complete')", name))
+}
+
+// Retry requeues the failed job that made exactly this request, as resume does. It returns ErrState when there is none.
+func (e *Engine) Retry(spec Spec) (Job, error) {
+	if spec.Parts == 0 {
+		spec.Parts = 1
+	}
+	var id string
+	err := e.reads.QueryRow(`SELECT id FROM jobs WHERE name=? AND state='failed' AND url=? AND expected=? AND size IS ? AND priority=? AND parts=?`,
+		spec.Name, spec.URL, strings.ToLower(spec.SHA256), spec.Size, spec.Priority, spec.Parts).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, ErrState
+	}
+	if err != nil {
+		return Job{}, storageFault("read job", err)
+	}
+	// Only the first of two identical retries requeues the job. The other finds it no longer failed.
+	return e.control(id, "resume", `SET state='queued',failure='',retries=0 WHERE id=? AND state='failed'`)
 }
 
 // A pending control holds this signal while waiting for SQLite and until its commit. Workers take it to start a

@@ -3,6 +3,7 @@ package download
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"unsafe"
@@ -26,6 +27,19 @@ func TestMissingStageACL(t *testing.T) {
 	err = checkPath(name, info, true)
 	if !errors.Is(err, ErrDisk) || stageError(err) != ErrIntegrity {
 		t.Fatal("lost path classification", err)
+	}
+}
+
+func TestJunctionNamedAsLink(t *testing.T) {
+	target := private(t)
+	link := filepath.Join(private(t), "junction")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Skip("mklink /J unavailable:", err, string(out))
+	}
+	_, err := Open(link, Options{})
+	var refused *UnsafeDir
+	if !errors.As(err, &refused) || refused.Problem != "link" || refused.Path != link {
+		t.Fatalf("a junction is refused as %+v: %v", refused, err)
 	}
 }
 
@@ -87,8 +101,13 @@ func TestPrivateAccessList(t *testing.T) {
 	if err = windows.CreateDirectory(p, &sa); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Open(dir, Options{}); !errors.Is(err, ErrName) {
+	_, err = Open(dir, Options{})
+	var refused *UnsafeDir
+	if !errors.As(err, &refused) || !errors.Is(err, ErrName) {
 		t.Fatalf("world-writable metadata directory allowed: %v", err)
+	}
+	if refused.Problem != "exposed" || refused.Path != path || refused.Who == "" {
+		t.Fatalf("the refusal does not say who can change %s: %+v", path, refused)
 	}
 	absent(t, filepath.Join(path, "queue.db"))
 	safe := private(t)
